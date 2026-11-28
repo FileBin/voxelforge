@@ -32,6 +32,10 @@ pub struct VfDispatch {
     pub groups: [u32; 3],
     /// Номер стадии для диагностики (ядро возвращает его с таймстемпом).
     pub stage: u32,
+    /// Окно дескриптора на биндинг (NULL — весь буфер). Нужно для буферов
+    /// больше `maxStorageBufferRange`: см. `GpuSim::build_meshes`.
+    pub buf_off: *const u64,
+    pub buf_range: *const u64,
 }
 
 unsafe extern "C" {
@@ -40,6 +44,9 @@ unsafe extern "C" {
     /// создаёт девайс с графикой и swapchain — под окно.
     pub fn vf_init_for_window(out: *mut *mut c_void) -> VfStatus;
     pub fn vf_buffer_handle(b: *mut c_void) -> *mut c_void;
+    /// Предел диапазона одного дескриптора SSBO и его выравнивание.
+    pub fn vf_max_storage_range(c: *mut c_void) -> u64;
+    pub fn vf_storage_offset_align(c: *mut c_void) -> u64;
     pub fn vf_idle(c: *mut c_void) -> VfStatus;
     pub fn vf_shutdown(c: *mut c_void);
     pub fn vf_device_info(c: *mut c_void, name: *mut c_char, len: usize, api: *mut u32) -> VfStatus;
@@ -345,7 +352,7 @@ pub const MAX_CELL_TETS: usize = 1048576;
 /// до 512, если хватает памяти), а такт считает только занятые слоты
 /// (`Live` сообщает их через `GpuSim::set_active`).
 ///
-/// Память при 512 слотах: SDF-пул 512 × 65536 × 4 = 128 МБ, геометрия
+/// Память при 512 слотах: SDF-пул 513 × 65024 × 4 ≈ 133 МБ, геометрия
 /// 500 К тетов = 32 МБ, кандидаты 16 МБ, ячейки 8 МБ, пары 2 МБ — всего
 /// ≈ 190 МБ. Это укладывается в бюджет 300 МБ. Дальше (1024 слота) уже
 /// 260 МБ только под SDF — не поднимать без пересчёта.
@@ -384,10 +391,20 @@ const PAIR_STAGE_IDS: [u32; 6] = [
     P_TETPAIRSFLAT as u32,
 ];
 /// Слов поля SDF на слот тела в общем пуле. Фактические размеры: плита —
-/// 59319 узлов, осколок — до ~52 000, шар-снаряд — ~7 000. Память при
-/// ёмкости 512: 512 × 65536 × 4 Б = 128 МБ (совпадает с SDF_STRIDE в
-/// sdf_contact.comp). Это и есть главный расход при подъёме ёмкости.
-pub const SDF_STRIDE: usize = 65536;
+/// 59319 узлов, осколок — до ~52 000, шар-снаряд — ~7 000. Это и есть главный
+/// расход памяти при подъёме ёмкости.
+///
+/// ВЕЛИЧИНА ОГРАНИЧЕНА СНИЗУ `VkPhysicalDeviceLimits::maxStorageBufferRange`:
+/// дескриптор SSBO нельзя связать с диапазоном больше этого предела (гарантия
+/// спеки — 2^27 = 128 МиБ, ровно столько даёт llvmpipe/lavapipe). Пул —
+/// ОДИН буфер на все слоты: `SDF_SLOTS × SDF_STRIDE × 4` обязан уложиться в
+/// предел, иначе слой валидации даёт VUID-VkWriteDescriptorSet-
+/// descriptorType-00333, а шейдер индексирует за пределами законного
+/// диапазона (тот же мусор в буферах). 513 × 65024 × 4 = 133 429 248 Б —
+/// укладывается с запасом 0.8 МБ, и 65024 > 59319 (самое большое поле).
+/// Совпадает с SDF_STRIDE в sdf_contact.comp / ccd.comp / shard_field.comp /
+/// marching_tets.comp (проверяет `shader_caps_match_sim`).
+pub const SDF_STRIDE: usize = 65024;
 /// Слотов в таблице SDF: по слоту на тело плюс ОДИН служебный.
 ///
 /// Служебный слот нужен расколу: осколок №0 наследует слот родителя, а
@@ -465,9 +482,17 @@ impl BakeFail {
     }
 }
 
-/// Слов под претензии CCD: пары (64×64) и следом тела (по одному на слот).
-/// Совпадает с PAIR_SLOTS в ccd.comp и сбрасывается в нули перед каждым тактом.
-pub const CCD_PAIR_SLOTS: usize = 4096;
+/// Слов под претензии CCD: таблица `тело × тело` (по слову на пару) и следом
+/// тела (по одному на слот). Совпадает с PAIR_SLOTS в ccd.comp и сбрасывается в
+/// нули перед каждым тактом.
+///
+/// Размер обязан быть `MAX_BODIES * MAX_BODIES`: индекс пары в шейдере —
+/// `min(i,j) * MAX_BODIES + max(i,j)`. Прежние 4096 (64×64) при ёмкости тел 512
+/// давали запись на 114 КБ ЗА буфер, как только в сцене становилось больше 64
+/// тел (то есть после серии расколов) — atomicCompSwap по чужой памяти, на RADV
+/// GPUVM fault и потеря устройства. Пары `max_bodies` проверяет
+/// `shader_caps_match_sim`.
+pub const CCD_PAIR_SLOTS: usize = MAX_BODIES * MAX_BODIES;
 
 /// Потоки submit'ов ядра (см. `vf_run_stream`): такт — compute с приоритетом
 /// 0.0, кадр — graphics с приоритетом 1.0.
@@ -665,6 +690,9 @@ pub struct GpuSim {
     mesh_verts: *mut c_void,
     mesh_idx: *mut c_void,
     mesh_cmd: *mut c_void,
+    /// Треугольников, отброшенных марчером из-за переполнения слота вершин
+    /// (считается при VF_DEBUG, см. `build_meshes`).
+    mesh_drops: u64,
     /// Готовые нули под сброс претензий (не аллоцируем каждый такт).
     ccd_zero: Vec<u8>,
     lcount: *mut c_void,
@@ -1065,6 +1093,7 @@ impl GpuSim {
             mesh_verts,
             mesh_idx,
             mesh_cmd,
+            mesh_drops: 0,
             lcount,
             cellcnt,
             starts,
@@ -1449,7 +1478,9 @@ impl GpuSim {
             push_bytes: 80,
             groups: [((self.n as u32) + WG - 1) / WG, 1, 1],
             stage: P_FRAMEREAD as u32,
-        };
+                    buf_off: std::ptr::null(),
+            buf_range: std::ptr::null(),
+};
         let waits = [VfSemWait {
             stream: VF_STREAM_TICK,
             value: wait_value,
@@ -1862,7 +1893,9 @@ impl GpuSim {
                 } else {
                     s.pipe as u32
                 },
-            })
+                            buf_off: std::ptr::null(),
+                buf_range: std::ptr::null(),
+})
             .collect();
         let wait_ptr = if waits.is_empty() { std::ptr::null() } else { waits.as_ptr() };
         let wait_n = waits.len() as u32;
@@ -2051,7 +2084,9 @@ impl GpuSim {
                 } else {
                     s.pipe as u32
                 },
-            })
+                            buf_off: std::ptr::null(),
+                buf_range: std::ptr::null(),
+})
             .collect();
         unsafe { check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "vf_run") };
     }
@@ -2424,7 +2459,9 @@ impl GpuSim {
             push_bytes: 80,
             groups: [scan_groups, nj as u32, 1],
             stage: P_SHARDFIELD as u32,
-        };
+                    buf_off: std::ptr::null(),
+            buf_range: std::ptr::null(),
+};
         unsafe {
             check_status(vf_run(self.ctx, &mut d, 1), "shard_scan");
         }
@@ -2575,7 +2612,9 @@ impl GpuSim {
             push_bytes: 80,
             groups: [bake_groups, keep.len() as u32, 1],
             stage: P_SHARDFIELD as u32,
-        };
+                    buf_off: std::ptr::null(),
+            buf_range: std::ptr::null(),
+};
         unsafe {
             check_status(vf_run(self.ctx, &mut d2, 1), "shard_bake");
         }
@@ -2745,23 +2784,127 @@ impl GpuSim {
             self.mesh_idx,
             self.mesh_cmd,
         ];
-        let push = self.push(0.0, 0);
-        let mut d = VfDispatch {
-            pipeline: self.pipes[P_MESH],
-            buffers: bufs.as_mut_ptr(),
-            n_buffers: 5,
-            push: &push as *const Push as *const c_void,
-            push_bytes: 80,
-            groups: [
-                cells_max.min(MAX_MESH_CELLS).div_ceil(64).max(1),
-                self.n as u32,
-                1,
-            ],
-            stage: P_MESH as u32,
-        };
-        unsafe {
-            check_status(vf_run(self.ctx, &mut d, 1), "build_meshes");
+        let mut push = self.push(0.0, 0);
+        /* Бит 4 в `hi.w` — «считать отброшенные треугольники» (пишутся в
+         * firstInstance indirect-команды). Только по VF_DEBUG: в обычном
+         * прогоне поле остаётся нулём, как его ставит хост. */
+        let dbg = std::env::var("VF_DEBUG").is_ok();
+        if dbg {
+            push.hi[3] += 4.0;
         }
+        /* --- ОКНО ДЕСКРИПТОРА ---------------------------------------------
+         * Пул мешей — один SSBO на все слоты: 512 × 98304 вершин × 24 Б =
+         * 1.2 ГБ. Дескриптор SSBO нельзя связать с диапазоном больше
+         * `maxStorageBufferRange` (гарантия спеки 128 МиБ; llvmpipe ровно
+         * столько и даёт). Поэтому диспатч идёт КУСКАМИ по столько слотов,
+         * сколько влезает в предел, а биндинги оконные: шейдер индексирует
+         * буферы от начала окна и прибавляет номер слота из `pc.grid.x`. */
+        let limit = unsafe { vf_max_storage_range(self.ctx) };
+        let align = unsafe { vf_storage_offset_align(self.ctx) }.max(1);
+        let per_slot_v = (MAX_MESH_VERTS * 6 * 4) as u64;
+        let per_slot_i = (MAX_MESH_VERTS * 4) as u64;
+        let fit = |per_slot: u64| -> u64 {
+            if limit == 0 || per_slot == 0 {
+                1
+            } else {
+                (limit / per_slot).max(1)
+            }
+        };
+        let mut chunk = fit(per_slot_v).min(fit(per_slot_i)).min(self.n as u64) as u32;
+        if chunk == 0 {
+            chunk = 1;
+        }
+        let verts_chunk = (chunk as u64) * per_slot_v;
+        let idx_chunk = (chunk as u64) * per_slot_i;
+        if verts_chunk % align != 0 || idx_chunk % align != 0 {
+            chunk = chunk.saturating_sub(1).max(1); /* окно обязано быть выровнено */
+        }
+        let nbody = self.n as u32;
+        let groups_x = cells_max.min(MAX_MESH_CELLS).div_ceil(64).max(1);
+        /* Окна и пуш-константы раскладываем ЗАРАНЕЕ и в векторы с готовой
+         * ёмкостью: `VfDispatch` держит на них сырые указатели, и рост вектора
+         * после их выдачи оставил бы указатели висеть. */
+        let n_chunks = nbody.div_ceil(chunk.max(1)) as usize;
+        let mut pushes: Vec<Push> = Vec::with_capacity(n_chunks);
+        let mut offs_all: Vec<[u64; 5]> = Vec::with_capacity(n_chunks);
+        let mut lens_all: Vec<[u64; 5]> = Vec::with_capacity(n_chunks);
+        let mut base = 0u32;
+        while base < nbody {
+            let cnt = chunk.min(nbody - base);
+            let mut push_k = push;
+            /* grid.x в марчинге не используется (диспатч идёт только по .y),
+             * поэтому база окна едет в нём: шейдер прибавляет её к номеру
+             * рабочей группы. */
+            push_k.grid[0] = base as i32;
+            let mut ofs = [0u64; 5];
+            let mut len = [0u64; 5];
+            /* 0,1 — SDF (пул маленький), 2 — вершины, 3 — индексы, 4 — команды */
+            ofs[2] = (base as u64) * per_slot_v;
+            len[2] = verts_chunk;
+            ofs[3] = (base as u64) * per_slot_i;
+            len[3] = idx_chunk;
+            ofs[4] = (base as u64) * 5 * 4;
+            len[4] = (cnt as u64) * 5 * 4;
+            pushes.push(push_k);
+            offs_all.push(ofs);
+            lens_all.push(len);
+            base += cnt;
+        }
+        let mut steps: Vec<VfDispatch> = pushes
+            .iter()
+            .enumerate()
+            .map(|(k, pp)| VfDispatch {
+                pipeline: self.pipes[P_MESH],
+                buffers: bufs.as_mut_ptr(),
+                n_buffers: 5,
+                push: pp as *const Push as *const c_void,
+                push_bytes: 80,
+                groups: [
+                    groups_x,
+                    (nbody - (offs_all[k][4] / 20) as u32).min(chunk),
+                    1,
+                ],
+                stage: P_MESH as u32,
+                buf_off: &offs_all[k] as *const [u64; 5] as *const u64,
+                buf_range: &lens_all[k] as *const [u64; 5] as *const u64,
+            })
+            .collect();
+        unsafe {
+            if !steps.is_empty() {
+                check_status(
+                    vf_run(self.ctx, steps.as_mut_ptr(), steps.len() as u32),
+                    "build_meshes",
+                );
+            }
+        }
+        if dbg {
+            /* Сколько треугольников НЕ влезло в слот вершины: молчаливая
+             * потеря геометрии должна быть видна числом. */
+            let mut c = vec![0u32; self.n * 5];
+            unsafe {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.mesh_cmd,
+                        0,
+                        c.as_mut_ptr() as *mut c_void,
+                        c.len() * 4,
+                    ),
+                    "mesh cmd read (drops)",
+                )
+            };
+            let drops: u64 = (0..self.n).map(|b| c[b * 5 + 4] as u64).sum();
+            self.mesh_drops = drops;
+            if drops > 0 {
+                println!("[mesh] отброшено треугольников из-за слота вершин: {drops}");
+            }
+        }
+    }
+
+    /// Сколько треугольников марчер отбросил из-за переполнения слота вершин
+    /// (обновляется при VF_DEBUG в `build_meshes`).
+    pub fn mesh_drops(&self) -> u64 {
+        self.mesh_drops
     }
 
     /// Сколько индексов нарисовать у тела (из indirect-команды) — для сверок.
@@ -2975,7 +3118,9 @@ impl GpuSim {
                 } else {
                     s.pipe as u32
                 },
-            })
+                            buf_off: std::ptr::null(),
+                buf_range: std::ptr::null(),
+})
             .collect();
         unsafe {
             check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "run_tet_count");
@@ -3058,7 +3203,9 @@ impl GpuSim {
                 } else {
                     s.pipe as u32
                 },
-            })
+                            buf_off: std::ptr::null(),
+                buf_range: std::ptr::null(),
+})
             .collect();
         unsafe {
             check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "run_tet_grid");
@@ -3093,7 +3240,9 @@ impl GpuSim {
                     push_bytes: 80,
                     groups: s.groups,
                     stage: s.pipe as u32,
-                })
+                                    buf_off: std::ptr::null(),
+                    buf_range: std::ptr::null(),
+})
                 .collect();
             unsafe {
                 check_status(
@@ -3274,7 +3423,9 @@ impl GpuSim {
                 } else {
                     s.pipe as u32
                 },
-            })
+                            buf_off: std::ptr::null(),
+                buf_range: std::ptr::null(),
+})
             .collect();
         let t0 = std::time::Instant::now();
         unsafe {
@@ -3404,7 +3555,9 @@ impl GpuSim {
                 push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: s.groups,
                 stage: s.pipe as u32,
-            })
+                            buf_off: std::ptr::null(),
+                buf_range: std::ptr::null(),
+})
             .collect();
         unsafe {
             check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "run_sat");
@@ -3570,7 +3723,9 @@ impl GpuSim {
             push_bytes: 80,
             groups: [((n as u32) + 15) / 16, 1, 1],
             stage: P_BODYINIT as u32,
-        };
+                    buf_off: std::ptr::null(),
+            buf_range: std::ptr::null(),
+};
         unsafe {
             check_status(vf_run(self.ctx, &mut d, 1), "write_slots");
         }
@@ -3716,6 +3871,27 @@ impl Drop for GpuSim {
                 self.sdf_vals,
                 self.sdf_pairs,
                 self.sdf_paircnt,
+                /* Раньше этот список был НЕПОЛНЫМ: cellid, tetsums, bslots,
+                 * bstage, work, cand, static_score/win, ccd_claim, банки,
+                 * draw и все три мешевых буфера жили до vkDestroyDevice и
+                 * утекали (валидация: VUID-vkDestroyDevice-device-05137, 30
+                 * объектов). Мелочь по памяти, но это ровно тот случай, когда
+                 * «прогон чистый» перестаёт быть правдой. */
+                self.cellid,
+                self.tetsums,
+                self.bslots,
+                self.bstage,
+                self.work,
+                self.cand,
+                self.static_score,
+                self.static_win,
+                self.ccd_claim,
+                self.mesh_verts,
+                self.mesh_idx,
+                self.mesh_cmd,
+                self.draw,
+                self.bank[0],
+                self.bank[1],
             ] {
                 vf_buffer_free(self.ctx, b);
             }
@@ -3796,7 +3972,9 @@ impl GpuSim {
             push_bytes: std::mem::size_of::<SdfPush>() as u32,
             groups: [(n as u32).div_ceil(64), 1, 1],
             stage: P_SDFFILL as u32,
-        }];
+                    buf_off: std::ptr::null(),
+            buf_range: std::ptr::null(),
+}];
         unsafe {
             check_status(vf_run(self.ctx, ds.as_mut_ptr(), 1), "sdf_fill");
         }
@@ -4213,7 +4391,9 @@ impl GpuSim {
                 push_bytes: std::mem::size_of::<PartsPush>() as u32,
                 groups: [(elems as u32).div_ceil(64).max(1), 1, 1],
                 stage: P_COMPONENTS as u32,
-            })
+                            buf_off: std::ptr::null(),
+                buf_range: std::ptr::null(),
+})
             .collect();
         unsafe {
             check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "components");
@@ -4303,7 +4483,12 @@ impl GpuSim {
         let bpart = mk(n * 4, false);
         let bmeta = mk(crate::convex::MAX_PARTS * 16 * 4, false);
         let bglob = mk(8 * 4, true);
-        let bstage = mk(n * 4, true);
+        /* staging: сюда шейдер кладёт и поле (n слов, режим 8), и ОПИСАНИЯ
+         * частей (MAX_PARTS*16 слов, режим 7). Буфер «по размеру поля» на
+         * маленьком поле (n < MAX_PARTS*16) был меньше того, что пишет режим 7,
+         * — запись за границу буфера. */
+        let stage_words = n.max(crate::convex::MAX_PARTS * 16);
+        let bstage = mk(stage_words * 4, true);
         let blist = mk(n * 4, false);
         let mut bufs = [bval, bpart, bmeta, bglob, bstage, blist];
         let grid = [nx as u32, ny as u32, nz as u32, n as u32];
@@ -4336,7 +4521,9 @@ impl GpuSim {
                 push_bytes: std::mem::size_of::<ConvexPush>() as u32,
                 groups: [elems.div_ceil(64).max(1), 1, 1],
                 stage: P_CONVEX as u32,
-            });
+                            buf_off: std::ptr::null(),
+                buf_range: std::ptr::null(),
+});
         };
         let maxp = crate::convex::MAX_PARTS as u32;
         push_d(&mut pushes, &mut ds, 8, n as u32); /* UPLOAD поля */
@@ -4433,7 +4620,9 @@ impl GpuSim {
                 push_bytes: std::mem::size_of::<ConvexPush>() as u32,
                 groups: [(n as u32).div_ceil(64).max(1), 1, 1],
                 stage: P_CONVEX as u32,
-            };
+                            buf_off: std::ptr::null(),
+                buf_range: std::ptr::null(),
+};
             unsafe {
                 check_status(vf_run(ctx, &mut d, 1), "convex: labels");
                 check_status(
@@ -4489,16 +4678,22 @@ mod shader_caps {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders")
     }
 
-    /// `const uint NAME = 123u;` → 123.
+    /// `const uint NAME = 123u;` (и `const int NAME = 123;`) → 123.
+    /// Хвостовой комментарий после точки с запятой отрезается.
     fn const_uint(file: &str, name: &str) -> Option<usize> {
         let text = std::fs::read_to_string(shader_dir().join(file)).ok()?;
         for line in text.lines() {
             let line = line.trim();
-            let Some(rest) = line.strip_prefix("const uint ") else { continue };
+            let rest = match line.strip_prefix("const uint ").or_else(|| line.strip_prefix("const int ")) {
+                Some(r) => r,
+                None => continue,
+            };
             let Some((lhs, rhs)) = rest.split_once('=') else { continue };
             if lhs.trim() != name {
                 continue;
             }
+            let rhs = rhs.split("//").next().unwrap_or(rhs);
+            let rhs = rhs.split("/*").next().unwrap_or(rhs);
             let val = rhs.trim().trim_end_matches(';').trim().trim_end_matches('u');
             return val.parse().ok();
         }
@@ -4507,13 +4702,27 @@ mod shader_caps {
 
     #[test]
     fn shader_caps_match_sim() {
-        let cases: [(&str, &str, usize); 6] = [
+        /* Каждая пара — «буфер в Rust ↔ потолок в шейдере». Без пары в этой
+         * таблице потолок живёт сам по себе: расхождение либо теряет работу
+         * молча, либо пишет за буфер (GPUVM fault на RADV, мусор в соседях).
+         *
+         * МЕШЕВЫЕ лимиты здесь были ОТСУТСТВОВАЛИ: MAX_VERTS (вершин на тело),
+         * потолок событий CCD, претензии CCD и точный бюджет поля —
+         * ровно те числа, которые при правке одной стороны разъезжаются. */
+        let cases: [(&str, &str, usize); 13] = [
             ("common.glsl", "MAX_SDF_PAIRS", MAX_SDF_PAIRS),
+            ("common.glsl", "MAX_EVENTS", MAX_EVENTS),
+            ("common.glsl", "CAP", CAP),
             ("tet_pairs.comp", "MAX_PAIRS", MAX_PAIRS),
             ("tet_pairs_flat.comp", "MAX_PAIRS", MAX_PAIRS),
             ("tet_fill.comp", "MAX_ENTRIES", MAX_CELL_TETS),
             ("tet_pairs_flat.comp", "MAX_CELL_TETS", MAX_CELL_TETS),
             ("sdf_contact.comp", "SDF_STRIDE", SDF_STRIDE),
+            ("ccd.comp", "SDF_STRIDE", SDF_STRIDE),
+            ("shard_field.comp", "SDF_STRIDE", SDF_STRIDE),
+            ("marching_tets.comp", "SDF_STRIDE", SDF_STRIDE),
+            ("marching_tets.comp", "MAX_VERTS", MAX_MESH_VERTS),
+            ("ccd.comp", "MAX_BODIES", MAX_BODIES),
         ];
         let mut bad = Vec::new();
         for (file, name, want) in cases {
@@ -4524,6 +4733,37 @@ mod shader_caps {
             }
         }
         assert!(bad.is_empty(), "потолки шейдеров разошлись с sim.rs:\n{}", bad.join("\n"));
+    }
+
+    /// Пул SDF — ОДИН SSBO на все слоты, и дескриптор нельзя связать с
+    /// диапазоном больше `maxStorageBufferRange`. Гарантия спеки — 2^27 Б
+    /// (ровно столько даёт lavapipe), поэтому пул обязан в неё укладываться,
+    /// иначе VUID-VkWriteDescriptorSet-descriptorType-00333 и индексирование
+    /// за пределами законного диапазона. Проверяем АРИФМЕТИКОЙ: на GPU для
+    /// этого нужен девайс с маленьким лимитом.
+    #[test]
+    fn sdf_pool_fits_max_storage_buffer_range() {
+        const SPEC_MIN_RANGE: usize = 1 << 27; /* 128 МиБ, минимум по спеке */
+        let pool = SDF_SLOTS * SDF_STRIDE * 4;
+        assert!(
+            pool <= SPEC_MIN_RANGE,
+            "пул SDF {pool} Б > гарантированного maxStorageBufferRange {SPEC_MIN_RANGE} Б: \
+             дескриптор невалиден на любом драйвере с минимальным лимитом"
+        );
+        /* И самое большое поле (плита 39³ = 59319 узлов) обязано влезать в слот. */
+        assert!(59319 <= SDF_STRIDE, "поле плиты не влезает в слот {SDF_STRIDE}");
+    }
+
+    /// Претензии CCD индексируются как `ia * MAX_BODIES + ib`: ёмкость буфера
+    /// обязана быть `MAX_BODIES² ` слов, иначе у сцены с 65+ телами запись
+    /// уходит за буфер (на RADV это GPUVM fault и потеря устройства).
+    #[test]
+    fn ccd_claim_table_covers_every_pair() {
+        let last = (MAX_BODIES - 1) * MAX_BODIES + (MAX_BODIES - 1);
+        assert!(
+            last < CCD_PAIR_SLOTS,
+            "индекс пары {last} не влезает в {CCD_PAIR_SLOTS} слов претензий"
+        );
     }
 
     /// Диспатч марчинга обязан покрывать ВСЕ ячейки поля. Регресс, который это

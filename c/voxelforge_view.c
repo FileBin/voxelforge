@@ -148,6 +148,15 @@ struct vf_view {
      * переиспользовать, не дожидаясь present. */
     VkSemaphore sem_done_img[MAX_SWAP];
     VkDescriptorSet dset_fif[VF_FIF];
+    /* Дескриптор буфера тел в наборе slots. Обновлять набор МОЖНО только когда
+     * команды, записанные с ним, уже исполнились: иначе валидация даёт
+     * VUID-vkUpdateDescriptorSets-None-03047, а драйвер вправе прочитать
+     * дескриптор в момент обновления — вершины уезжают в чужую память (на
+     * экране мусор). Поэтому: запомнили желаемый буфер, применили к тем слотам,
+     * чей fence уже закрыт, а остальным — в начале их кадра (fence только что
+     * дождались). */
+    VkBuffer body_buf_want;
+    int body_dirty[VF_FIF];
     VkBuffer ubo_slot[VF_FIF];
     VkDeviceMemory ubo_mem_slot[VF_FIF];
     void *ubo_ptr_slot[VF_FIF];
@@ -1206,6 +1215,32 @@ static void push_frame_phases(vf_view *v) {
     if (now_ms() - v->ph_w0 >= 1000.0) ph_close_window(v);
 }
 
+/* Записать дескриптор буфера тел в набор одного слота кольца. */
+static void write_body_binding(vf_view *v, int slot) {
+    VkBuffer want = v->body_buf_want ? v->body_buf_want : v->body_buf;
+    if (!want) return;
+    VkDescriptorBufferInfo dbi = {want, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet wd;
+    memset(&wd, 0, sizeof(wd));
+    wd.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    wd.dstSet = v->dset_fif[slot];
+    wd.dstBinding = 1;
+    wd.descriptorCount = 1;
+    wd.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    wd.pBufferInfo = &dbi;
+    vf_ctx_lock(v->core);
+    vkUpdateDescriptorSets(v->dev, 1, &wd, 0, NULL);
+    vf_ctx_unlock(v->core);
+    v->body_dirty[slot] = 0;
+}
+
+/* Набор слота: перед использованием применяем отложенное обновление буфера
+ * тел — fence этого слота только что дождались, значит его набор свободен. */
+static VkDescriptorSet dset_fif_of(vf_view *v, int slot) {
+    if (v->body_dirty[slot]) write_body_binding(v, slot);
+    return v->dset_fif[slot];
+}
+
 void vf_view_begin(vf_view *v, float r, float g, float b) {
     double t_begin = now_ms();
     int slot = v->fif;
@@ -1234,7 +1269,7 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
     v->fence = fen;
     v->sem_ready = v->sem_ready_fif[slot];
     v->ubo_ptr = v->ubo_ptr_slot[slot];
-    v->dset = v->dset_fif[slot];
+    v->dset = dset_fif_of(v, slot);
 
     uint32_t img = 0;
     t = now_ms();
@@ -1330,21 +1365,16 @@ void vf_view_tick_ready(vf_view *v, uint64_t value, uint32_t bank) {
 void vf_view_set_bodies(vf_view *v, void *buffer, uint32_t count) {
     if (!v || !buffer) return;
     v->body_buf = (VkBuffer)buffer;
+    v->body_buf_want = (VkBuffer)buffer;
     v->body_n = count;
-    VkDescriptorBufferInfo dbi = {v->body_buf, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet wd[VF_FIF];
-    memset(wd, 0, sizeof(wd));
+    /* Набор можно менять, только если его команды уже исполнились. Слоты, чей
+     * fence ещё не закрыт, обновим в начале ИХ кадра (см. vf_view_begin). */
     for (int i = 0; i < VF_FIF; i++) {
-        wd[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        wd[i].dstSet = v->dset_fif[i];
-        wd[i].dstBinding = 1;
-        wd[i].descriptorCount = 1;
-        wd[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        wd[i].pBufferInfo = &dbi;
+        v->body_dirty[i] = 1;
+        if (v->fence_fif[i] && vkGetFenceStatus(v->dev, v->fence_fif[i]) == VK_SUCCESS) {
+            write_body_binding(v, i);
+        }
     }
-    vf_ctx_lock(v->core);
-    vkUpdateDescriptorSets(v->dev, VF_FIF, wd, 0, NULL);
-    vf_ctx_unlock(v->core);
 }
 
 /* Меш, который целиком лежит в буферах ядра: вершины и индексы пишет

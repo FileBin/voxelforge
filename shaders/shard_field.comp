@@ -29,7 +29,7 @@
 layout(local_size_x = 64) in;
 
 /* Слов на слот в пуле значений — как `sim::SDF_STRIDE`. */
-const uint SDF_STRIDE = 65536u;
+const uint SDF_STRIDE = 65024u;
 /* Плоскостей на осколок в буфере работ (у Вороного их n−1, у нас n ≤ 64). */
 const uint MAX_PLANES = 64u;
 

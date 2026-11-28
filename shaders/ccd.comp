@@ -32,7 +32,7 @@
 layout(local_size_x = 64) in;
 
 /* Слов на слот в пуле значений — как `sim::SDF_STRIDE`. */
-const uint SDF_STRIDE = 65536u;
+const uint SDF_STRIDE = 65024u;
 /* Пробных точек на тело: столько же, сколько PROBE_POINTS на CPU. */
 const uint PROBES = 256u;
 const uint PER_LANE = PROBES / 64u;
@@ -41,8 +41,17 @@ const uint TRACE_STEPS = 64u;
 const uint SCAN_STEPS = 48u;
 const uint MAX_BISECT = 12u;
 const float T_TOL = 1e-3;
-/* Слов под претензии пар: 64 тела → 64*64 возможных пар. Тела лежат следом. */
-const uint PAIR_SLOTS = 4096u;
+/* Слов под претензии пар: таблица `тело × тело`, поэтому ёмкость тел входит
+ * в САМ индекс (`ia * MAX_BODIES + ib`). Раньше здесь стояло 64 (64*64 = 4096
+ * слов), а индекс строился как `ia * 64 + ib` при ёмкости тел 512: у сцены с
+ * 65+ телами `pid` уезжал до 33215 — на 114 КБ ЗА буфер претензий (18 КБ), то
+ * есть atomicCompSwap бил в чужую память. На RADV это GPUVM fault и потеря
+ * устройства (рабочий стол в треугольниках). Чекаст на число тел тут не
+ * поможет: размер буфера и потолок обязаны совпадать.
+ * `sim::CCD_PAIR_SLOTS` = MAX_BODIES * MAX_BODIES (проверяет
+ * `shader_caps_match_sim`). */
+const uint MAX_BODIES = 512u;
+const uint PAIR_SLOTS = MAX_BODIES * MAX_BODIES;
 
 layout(std430, set = 0, binding = 0) buffer Bodies { Body b[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Descs { SdfDesc descs[]; };
@@ -342,7 +351,8 @@ void main() {
         if (lane == 0u) {
             uint ia = min(i, j);
             uint ib = max(i, j);
-            uint pid = ia * 64u + ib;
+            /* Индекс пары — по ёмкости тел, а не по «64»: см. PAIR_SLOTS. */
+            uint pid = ia * MAX_BODIES + ib;
             bool ok = atomicCompSwap(claim[pid], 0u, 1u) == 0u;
             ok = ok && atomicCompSwap(claim[PAIR_SLOTS + ia], 0u, 1u) == 0u;
             ok = ok && atomicCompSwap(claim[PAIR_SLOTS + ib], 0u, 1u) == 0u;

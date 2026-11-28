@@ -33,7 +33,7 @@
 layout(local_size_x = 64) in;
 
 /* Слов на слот в пуле значений (sim::SDF_STRIDE). */
-const uint SDF_STRIDE = 65536u;
+const uint SDF_STRIDE = 65024u;
 /* Затравок на пару: одна рабочая группа, каждому потоку — свой кусок сетки. */
 const uint SEEDS = 64u;
 

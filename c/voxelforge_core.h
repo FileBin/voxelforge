@@ -36,9 +36,28 @@ typedef struct {
     uint32_t push_bytes;
     uint32_t groups[3];
     uint32_t stage;
+    /* ОКНО ДЕСКРИПТОРА на биндинг (NULL — весь буфер, offset 0, range
+     * WHOLE_SIZE). Нужно, когда буфер больше
+     * `VkPhysicalDeviceLimits::maxStorageBufferRange`: связать с ним дескриптор
+     * нельзя (VUID-VkWriteDescriptorSet-descriptorType-00333), а разрезать
+     * работу по кускам можно — тогда шейдер индексирует от начала окна.
+     * `buf_off[i]` обязан быть кратен minStorageBufferOffsetAlignment. */
+    const uint64_t *buf_off;
+    const uint64_t *buf_range;
 } vf_dispatch;
 
 vf_status vf_init(vf_ctx **out);
+
+/* Сколько сообщений слоя валидации накопилось (VF_VALIDATION=1): ошибки и
+ * предупреждения. Возвращает число ошибок. Прогон без слоя даёт нули. */
+int vf_validation_counts(int *errors, int *warns);
+
+/* `VkPhysicalDeviceLimits::maxStorageBufferRange` — потолок диапазона ОДНОГО
+ * дескриптора SSBO. Буфер больше него можно связать только куском (см.
+ * vf_dispatch.buf_off/buf_range). */
+uint64_t vf_max_storage_range(vf_ctx *c);
+/* `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment`. */
+uint64_t vf_storage_offset_align(vf_ctx *c);
 
 /* Ядро владеет девайсом: окно работает на нём же, поэтому буферы тел,
  * контактов и геометрии видны и compute, и графике. inst_ext — расширения
