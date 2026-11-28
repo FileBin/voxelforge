@@ -17,8 +17,13 @@ layout(set = 0, binding = 0) uniform Frame {
 } fr;
 
 /* Раскладка Body из common.glsl: 9 vec4 (pos_r, vel_m, ang_i, quat, misc,
- * anchor, half_shape, prev_pos_r, prev_quat). */
-layout(std430, set = 0, binding = 1) buffer Bodies { vec4 b[]; } bodies;
+ * anchor, half_shape, prev_pos_r, prev_quat).
+ *
+ * `readonly`: вершинный шейдер только читает. Без него валидация требует
+ * включённого vertexPipelineStoresAndAtomics (VUID-RuntimeSpirv-NonWritable-
+ * 06341), иначе биндинг формально невалиден — а нам записи из вершинника не
+ * нужны. */
+layout(std430, set = 0, binding = 1) readonly buffer Bodies { vec4 b[]; } bodies;
 
 layout(location = 0) out vec3 vN;
 layout(location = 1) out vec3 vW;
