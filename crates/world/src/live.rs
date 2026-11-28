@@ -67,6 +67,9 @@ pub struct CcdStat {
     pub p99_total_ms: f32,
     /// Строка для оверлея в окне.
     pub line: String,
+    /// Событий CCD за последнее окно (сумма, а не среднее: 3 события на 50
+    /// тактов — это 3, а не 0.06, которое среднее округлило бы в ноль).
+    pub events: u64,
 }
 
 impl CcdStat {
@@ -81,6 +84,7 @@ impl CcdStat {
             max_total_ms: 0.0,
             p99_total_ms: 0.0,
             line: String::new(),
+            events: 0,
         }
     }
 
@@ -96,6 +100,26 @@ impl CcdStat {
         }
         self.window_start = now;
         self.finish_window();
+    }
+
+    /// Печатается ли строка `[ccd]` (только при VF_PERF=1).
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Такт CCD, посчитанный НА УСТРОЙСТВЕ (`ccd.comp`).
+    ///
+    /// CPU-фаз прохода больше нет — их сделал шейдер, — но строка `[ccd]`
+    /// осталась: время берётся из стадии `ccd` таблицы (`ccd_stage_ms`,
+    /// 0 без VF_PERF), события — из кольца устройства. Так min/mean/max/p99
+    /// и «событий N» продолжают печататься после переноса CCD на GPU.
+    pub fn record_gpu(&mut self, total_us: u32, events: u32, now: std::time::Instant) {
+        let ph = CcdPhases {
+            pairs: events,
+            total_us,
+            ..CcdPhases::default()
+        };
+        self.record(ph, now);
     }
 
     /// Закрыть окно: средние по фазам, max и p99 полного времени.
@@ -127,6 +151,7 @@ impl CcdStat {
         sum.pairs = (acc[5] / k as f64) as u32;
         sum.total_us = (acc[6] / k as f64) as u32;
         self.mean = sum;
+        self.events = acc[5] as u64;
         self.max_total_ms = mx * 1e-3;
         /* p99: 99-й процентиль полного времени прохода. */
         let mut s: Vec<f32> = tot[..self.n].to_vec();
@@ -134,9 +159,12 @@ impl CcdStat {
         let idx = ((s.len() as f32 * 0.99) as usize).min(s.len() - 1);
         self.p99_total_ms = s[idx] * 1e-3;
 
+        /* Строка оверлея — ЛАТИНИЦЕЙ: шрифт окна (C-вью) знает только ASCII,
+         * и кириллица выводилась как `??????`. Консольная печать ниже —
+         * по-русски, там шрифт терминала. */
         self.line = format!(
-            "ccd: событий {}  чтение {:.2} ms  total {:.2} ms",
-            sum.pairs,
+            "ccd: events {}  mean {:.2} ms  total {:.2} ms",
+            self.events,
             sum.trace_us as f32 * 1e-3,
             sum.total_us as f32 * 1e-3,
         );
@@ -145,7 +173,7 @@ impl CcdStat {
             sum.total_us as f32 * 1e-3,
             self.max_total_ms,
             self.p99_total_ms,
-            sum.pairs,
+            self.events,
         );
     }
 }
@@ -868,6 +896,13 @@ impl Live {
                     self.last_ccd = 0;
                 }
                 self.last_ccd_ms = t_ev.elapsed().as_secs_f64() as f32 * 1e3;
+                /* Строка `[ccd]` после переноса прохода на GPU: время — стадия
+                 * `ccd` таблицы (без VF_PERF меток нет, тогда ноль), события —
+                 * из кольца. Формат средн/макс/p99 живёт в `CcdStat`. */
+                if self.ccd_stat.enabled() {
+                    let us = (self.gpu.ccd_stage_ms() * 1e3) as u32;
+                    self.ccd_stat.record_gpu(us, self.last_ccd, std::time::Instant::now());
+                }
             } else {
                 let t = Instant::now();
                 let contacts = self.gpu.read_contacts();

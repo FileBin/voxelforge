@@ -329,7 +329,6 @@ const PIPE_BUFNS: [u32; 41] = [
     1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 7, 8, 6, 5, 1, 2, 3, 2, 2, 4, 9, 1, 7, 5, 6,
     5, 6, 2, 2, 12, 6, 5, 5, 6,
 ];
-];
 /// Ячеек на блок в параллельном скане (совпадает с 16 * 64 в шейдере).
 pub const SCAN_BLOCK: usize = 1024;
 /// Потолок изменений тел за одно событие (спавн/деспавн).
@@ -1086,6 +1085,12 @@ impl GpuSim {
         self.perf.set_rates(r);
     }
 
+    /// Время стадии `ccd` последнего такта, мс (0 без VF_PERF: меток нет).
+    /// Нужно строке `[ccd]` в `Live`: сам проход теперь целиком на устройстве.
+    pub fn ccd_stage_ms(&self) -> f32 {
+        self.perf.last_stage_sum_ms(&[P_CCD as u32])
+    }
+
     /// Забрать таймстемпы последнего ЗАКРЫТОГО такта и раз в секунду напечатать
     /// таблицу. Вызывать сразу после ожидания fence и ДО любого нового submit:
     /// таймстемпы живут в слоте кольца и перезаписываются следующим тактом.
@@ -1768,7 +1773,10 @@ impl GpuSim {
                 /* Три прохода контактов со статикой (work/tie/emit) помечаем
                  * стадией `static_contacts`, чтобы таблица F3/VF_PERF=1
                  * показывала стадию ОДНОЙ суммой, как при одном диспатче. */
-                stage: if s.pipe >= P_STATWORK {
+                /* Четыре шага статики идут под одним номером `static_contacts`;
+                 * всё остальное (включая `components`=36 и новые
+                 * ccd/shard_field/marching_tets/convex=37..40) — своим. */
+                stage: if (P_STATWORK..=P_STATEMIT).contains(&s.pipe) {
                     P_STATIC as u32
                 } else {
                     s.pipe as u32
@@ -1950,7 +1958,10 @@ impl GpuSim {
                 /* Три прохода контактов со статикой (work/tie/emit) помечаем
                  * стадией `static_contacts`, чтобы таблица F3/VF_PERF=1
                  * показывала стадию ОДНОЙ суммой, как при одном диспатче. */
-                stage: if s.pipe >= P_STATWORK {
+                /* Четыре шага статики идут под одним номером `static_contacts`;
+                 * всё остальное (включая `components`=36 и новые
+                 * ccd/shard_field/marching_tets/convex=37..40) — своим. */
+                stage: if (P_STATWORK..=P_STATEMIT).contains(&s.pipe) {
                     P_STATIC as u32
                 } else {
                     s.pipe as u32
@@ -2857,7 +2868,10 @@ impl GpuSim {
                 /* Три прохода контактов со статикой (work/tie/emit) помечаем
                  * стадией `static_contacts`, чтобы таблица F3/VF_PERF=1
                  * показывала стадию ОДНОЙ суммой, как при одном диспатче. */
-                stage: if s.pipe >= P_STATWORK {
+                /* Четыре шага статики идут под одним номером `static_contacts`;
+                 * всё остальное (включая `components`=36 и новые
+                 * ccd/shard_field/marching_tets/convex=37..40) — своим. */
+                stage: if (P_STATWORK..=P_STATEMIT).contains(&s.pipe) {
                     P_STATIC as u32
                 } else {
                     s.pipe as u32
@@ -2937,7 +2951,10 @@ impl GpuSim {
                 /* Три прохода контактов со статикой (work/tie/emit) помечаем
                  * стадией `static_contacts`, чтобы таблица F3/VF_PERF=1
                  * показывала стадию ОДНОЙ суммой, как при одном диспатче. */
-                stage: if s.pipe >= P_STATWORK {
+                /* Четыре шага статики идут под одним номером `static_contacts`;
+                 * всё остальное (включая `components`=36 и новые
+                 * ccd/shard_field/marching_tets/convex=37..40) — своим. */
+                stage: if (P_STATWORK..=P_STATEMIT).contains(&s.pipe) {
                     P_STATIC as u32
                 } else {
                     s.pipe as u32
@@ -3150,7 +3167,10 @@ impl GpuSim {
                 push: &push_keep[k] as *const Push as *const c_void,
                 push_bytes: 80,
                 groups: s.groups,
-                stage: if s.pipe >= P_STATWORK {
+                /* Четыре шага статики идут под одним номером `static_contacts`;
+                 * всё остальное (включая `components`=36 и новые
+                 * ccd/shard_field/marching_tets/convex=37..40) — своим. */
+                stage: if (P_STATWORK..=P_STATEMIT).contains(&s.pipe) {
                     P_STATIC as u32
                 } else {
                     s.pipe as u32
