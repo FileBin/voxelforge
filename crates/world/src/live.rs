@@ -753,6 +753,14 @@ impl Live {
                 }
             }
             let p = self.bodies[s].pos;
+            let finite = p.iter().all(|x| x.is_finite()) && lo.iter().all(|x| x.is_finite()) && hi.iter().all(|x| x.is_finite());
+            if !finite {
+                /* Тело без тетов (lo=MAX, hi=MIN) или с NaN-позой: бокс
+                 * смысла не имеет, в расталкивании не участвует. Раньше это
+                 * давало ov = NaN и панику на unwrap в min_by. */
+                boxes.push([f64::NAN; 6]);
+                continue;
+            }
             boxes.push([p[0] + lo[0], p[1] + lo[1], p[2] + lo[2], p[0] + hi[0], p[1] + hi[1], p[2] + hi[2]]);
         }
 
@@ -773,8 +781,12 @@ impl Live {
                     if !ok {
                         continue;
                     }
-                    // расталкиваем по оси наименьшего перекрытия
-                    let axis = (0..3).min_by(|x, y| ov[*x].partial_cmp(&ov[*y]).unwrap()).unwrap();
+                    // расталкиваем по оси наименьшего перекрытия;
+                    // NaN (тело без тетов/с NaN-позой) — пара пропускается
+                    let axis = (0..3)
+                        .filter(|k| ov[*k].is_finite())
+                        .min_by(|x, y| ov[*x].total_cmp(&ov[*y]));
+                    let Some(axis) = axis else { continue };
                     let step = (0.5 * ov[axis]).min(0.02);
                     let dir = if self.bodies[slots[a]].pos[axis] <= self.bodies[slots[b]].pos[axis] { -1.0 } else { 1.0 };
                     for k in 0..2 {
