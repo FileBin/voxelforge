@@ -477,6 +477,19 @@ impl Sim {
                 last = now;
                 let awake = live.awake();
                 let mut fresh: Vec<(u64, MeshData)> = Vec::new();
+                /* Геометрию отдаём окну СРАЗУ и безусловно. Раньше этот
+                 * обход стоял ТОЛЬКО внутри «мир проснулся»: спящий мир не
+                 * делает шага, и начальная плита оставалась невидимой до
+                 * первого удара — в кадре пусто, пока не расколешь. */
+                for i in 0..live.bodies.len() {
+                    if !live.bodies[i].alive || live.bodies[i].mesh >= 0 {
+                        continue;
+                    }
+                    if let Some(m) = mesh_of(&live, i) {
+                        fresh.push((live.bodies[i].id, m));
+                        live.bodies[i].mesh = 0;
+                    }
+                }
                 if awake {
                     acc += dt;
                     let mut steps = 0;
