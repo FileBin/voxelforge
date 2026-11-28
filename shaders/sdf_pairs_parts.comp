@@ -1,0 +1,158 @@
+#version 450
+#include "common.glsl"
+
+/* Широкий проход SDF-коллизий по ПАРАМ ВЫПУКЛЫХ ЧАСТЕЙ.
+ *
+ * Прошлый проход (`sdf_pairs.comp`) строил пары ТЕЛ по AABB тел. Для осколков
+ * этого мало: поле осколка — ПОДСЕТКА поля родителя, и у тонкого скола она
+ * покрывает кусок пустоты родителя. Габарит поля у скола в разы больше самого
+ * скола, поэтому пара тел проходила отсев, а контакт перебирал кубометры
+ * пустых узлов (только чтобы прочитать в каждом заведомо положительное
+ * значение чужого поля).
+ *
+ * Части — это габариты по ЗАНЯТЫМ узлам (их публикует `convex.comp` режимом
+ * PUBLISH): пер-часть бокс уже поля и у выпуклых кусков почти не пересекается
+ * с соседями. Пара ссылается на часть, поэтому контакт перебирает лишь
+ * пересечение ДВУХ ЧАСТЕЙ, а не двух полей.
+ *
+ * Отсев — три уровня, от дешёвого к точному:
+ *   1. AABB тела (с запасом на путь за такт, `body_aabb.comp`) — как раньше;
+ *   2. описанные сферы частей: |c_a − c_b| ≤ r_a + r_b + marg (у двух длинных
+ *      частей боксы могут пересечься по диагонали, а тела — нет);
+ *   3. AABB частей в мире (8 углов узлового бокса через позу тела) с той же
+ *      маржой, что берёт контакт: 3 шага узла + относительный путь за подшаг.
+ *      Маржа обязательна и здесь: контакт ищет спекулятивные пары ДО удара, и
+ *      без неё пара «части в 2 см» отсеялась бы на широком проходе, а контакт
+ *      её уже не увидит.
+ *
+ * Один вызов на тело, перебор j > i: тело с k частями даёт k·k_j проверок, при
+ * 55 телах и 2 частях — это единицы тысяч сравнений, дешевле любой сетки.
+ * Пара пишется один раз: порядок задаёт (i, j), а не геометрия.
+ *
+ * Ёмкость — MAX_SDF_PAIRS, тот же буфер, что у прохода по телам: контакт
+ * читает пары ОДНИМ форматом (`part_pack`), поэтому A/B (`VF_CONTACT_PARTS=0`)
+ * переключает только этот проход.
+ */
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Bodies { Body b[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Aabb { vec4 aabb[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Descs { SdfDesc descs[]; };
+/* Постоянная таблица частей: 4 vec4 на часть, строка (слот*64 + часть)*4. */
+layout(std430, set = 0, binding = 3) readonly buffer PartsT { vec4 ptab[]; };
+/* Число частей по слоту: 0 — разложения нет, тело = одна часть во весь габарит. */
+layout(std430, set = 0, binding = 4) readonly buffer PartCnt { uint pcnts[]; };
+layout(std430, set = 0, binding = 5) buffer Pairs { uvec2 pairs[]; };
+layout(std430, set = 0, binding = 6) buffer PairCount { uint pcnt[]; };
+
+vec3 qrot(vec4 q, vec3 v) {
+    vec3 u = q.yzw;
+    float w = q.x;
+    vec3 t = 2.0 * cross(u, v);
+    return v + w * t + cross(u, t);
+}
+
+/* Сколько частей у слота (0 в таблице — одна «вся» часть). */
+uint parts_of(uint slot) {
+    uint c = pcnts[slot];
+    return c == 0u ? 1u : min(c, PART_WHOLE);
+}
+
+/* Габарит и центроид части — в АБСОЛЮТНЫХ индексах узлов поля этого слота.
+ * У «всей» части (PART_WHOLE) это габарит поля: ровно то, что перебирал
+ * прежний контакт по телам. */
+void part_of(uint slot, uint part, out vec3 plo, out vec3 phi, out vec3 ctr, out float rad) {
+    if (part == PART_WHOLE) {
+        SdfDesc d = descs[slot];
+        plo = vec3(d.lo_dims.xyz);
+        phi = plo + vec3(sdf_dims(d) - ivec3(1));
+        ctr = 0.5 * (plo + phi);
+        /* запас в один узел: поверхность лежит на полушаге от узла */
+        rad = 0.5 * length(phi - plo + vec3(1.0));
+        return;
+    }
+    uint base = (slot * PARTS_PER_BODY + part) * 4u;
+    vec4 r0 = ptab[base + 0u];
+    vec4 r1 = ptab[base + 1u];
+    vec4 r2 = ptab[base + 2u];
+    plo = r0.xyz;
+    rad = r0.w;
+    phi = r1.xyz;
+    ctr = r2.xyz;
+}
+
+/* Часть в МИРЕ: габарит по 8 углам (поза тела), центр описанной сферы и её
+ * радиус в метрах. Центр — ЦЕНТРОИД узлов части, а не центр бокса. */
+void part_world(uint slot, uint part, out vec3 wlo, out vec3 whi, out vec3 wctr, out float wrad) {
+    vec3 plo, phi, ctr;
+    float rad;
+    part_of(slot, part, plo, phi, ctr, rad);
+    SdfDesc d = descs[slot];
+    Body bd = b[slot];
+    float st = d.step_pad.x;
+    wlo = vec3(1e30);
+    whi = vec3(-1e30);
+    for (int c = 0; c < 8; c++) {
+        vec3 nn = vec3((c & 1) != 0 ? phi.x : plo.x,
+                       (c & 2) != 0 ? phi.y : plo.y,
+                       (c & 4) != 0 ? phi.z : plo.z);
+        vec3 w = qrot(bd.quat, d.shift.xyz + nn * st) + bd.pos_r.xyz;
+        wlo = min(wlo, w);
+        whi = max(whi, w);
+    }
+    wctr = qrot(bd.quat, d.shift.xyz + ctr * st) + bd.pos_r.xyz;
+    wrad = rad * st;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint n = uint(pc.grid.w);
+    if (i >= n) return;
+
+    /* тело без запечённого поля (пустой слот, осколок без поля) контактов по
+     * SDF не даёт — и его AABB, посчитанный по пустому пулу тетов, указывает в
+     * начало координат. Без этой проверки такие тела давали ложные пары. */
+    if (!sdf_has_field(descs[i])) return;
+
+    vec3 alo = aabb[i * 2u].xyz;
+    vec3 ahi = aabb[i * 2u + 1u].xyz;
+    bool sleep_a = b[i].misc.y > 0.5;
+    uint ka = parts_of(i);
+    float step_a = descs[i].step_pad.x;
+
+    for (uint j = i + 1u; j < n; j++) {
+        if (!sdf_has_field(descs[j])) continue;
+        /* обе спят — решать нечего (как в sat.comp и в проходе по телам) */
+        if (sleep_a && b[j].misc.y > 0.5) continue;
+        vec3 blo = aabb[j * 2u].xyz;
+        vec3 bhi = aabb[j * 2u + 1u].xyz;
+        if (any(greaterThan(alo, bhi)) || any(greaterThan(blo, ahi))) continue;
+
+        /* Маржа — ТА ЖЕ, что у контакта: 3 шага узла (затравки дискретны) +
+         * относительный путь за подшаг (пара обязана найтись ДО удара). */
+        float pad = 3.0 * min(step_a, descs[j].step_pad.x)
+                  + length(b[i].vel_m.xyz - b[j].vel_m.xyz) * pc.prm0.x;
+        uint kb = parts_of(j);
+
+        for (uint pa = 0u; pa < ka; pa++) {
+            /* у тела без разложения таблицы нет — часть одна и она «вся» */
+            uint ida = pcnts[i] == 0u ? PART_WHOLE : pa;
+            vec3 alo_p, ahi_p, ac, ar;
+            part_world(i, ida, alo_p, ahi_p, ac, ar);
+            for (uint pb = 0u; pb < kb; pb++) {
+                uint idb = pcnts[j] == 0u ? PART_WHOLE : pb;
+                vec3 blo_p, bhi_p, bc, br;
+                part_world(j, idb, blo_p, bhi_p, bc, br);
+                if (any(greaterThan(alo_p - vec3(pad), bhi_p))
+                    || any(greaterThan(blo_p - vec3(pad), ahi_p))) continue;
+                /* описанные сферы: у длинных частей боксы пересекаются по
+                 * диагонали, а тела стоят далеко */
+                float reach = ar + br + pad;
+                if (reach > 0.0 && distance(ac, bc) > reach) continue;
+
+                uint slot = atomicAdd(pcnt[0], 1u);
+                if (slot >= MAX_SDF_PAIRS) continue;
+                pairs[slot] = uvec2(part_pack(i, ida), part_pack(j, idb));
+            }
+        }
+    }
+}

@@ -709,6 +709,10 @@ pub struct GpuSim {
     pub last_parts_ms: f32,
     /// Сколько тел реально получили части (счётчик для отчёта).
     pub parts_built: u32,
+    /// Отпечаток поля, для которого уже опубликованы части (по слоту): заливка
+    /// шлёт ВСЕ тела на каждый раскол, а раскладывать надо только изменившиеся.
+    /// 0 — частей нет (сброс).
+    parts_stamp: Vec<u64>,
     /// Контакты считает `sdf_contact` по полям вместо `sat` (VF_COLLIDE=sdf).
     pub sdf_collide: bool,
     /// CCD по SDF на устройстве (по умолчанию включён; VF_CCD=0 выключает).
@@ -1151,6 +1155,7 @@ impl GpuSim {
             sdf_parts: !matches!(std::env::var("VF_CONTACT_PARTS").as_deref(), Ok("0")),
             last_parts_ms: 0.0,
             parts_built: 0,
+            parts_stamp: vec![0u64; MAX_BODIES],
             /* По умолчанию — контакты по SDF-полям. Тет-путь (SAT) остаётся за
              * VF_COLLIDE=gpu: он «жидкий», тела проходят друг сквозь друга. */
             sdf_collide: !matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("gpu")),
@@ -1784,8 +1789,22 @@ impl GpuSim {
                 groups: [g_body, 1, 1],
             });
             steps.push(Step {
-                pipe: P_SDFPAIRS,
-                bufs: vec![a, self.baabb, self.sdf_pairs, self.sdf_paircnt, self.sdf_desc],
+                pipe: if self.sdf_parts { P_SDFPAIRSP } else { P_SDFPAIRS },
+                bufs: if self.sdf_parts {
+                    /* Пары ЧАСТЕЙ: габарит части по занятым узлам уже габарита
+                     * поля, поэтому у осколка перебор контакта режется в разы. */
+                    vec![
+                        a,
+                        self.baabb,
+                        self.sdf_desc,
+                        self.part_tab,
+                        self.part_cnt,
+                        self.sdf_pairs,
+                        self.sdf_paircnt,
+                    ]
+                } else {
+                    vec![a, self.baabb, self.sdf_pairs, self.sdf_paircnt, self.sdf_desc]
+                },
                 push,
                 groups: [g_body, 1, 1],
             });
@@ -1818,6 +1837,8 @@ impl GpuSim {
                         self.list,
                         self.lcount,
                         self.sdf_paircnt,
+                        self.part_tab,
+                        self.part_cnt,
                     ],
                     push,
                     groups: [g_sdf.max(1), 1, 1],
@@ -2268,8 +2289,12 @@ impl GpuSim {
             }
             self.bytes_up += (n * 4) as u64;
             /* Новое поле — старые части мусор: тело считается одной частью,
-             * пока разложение не опубликует свои. */
-            self.forget_parts(i);
+             * пока разложение не опубликует свои. Сбрасываем ТОЛЬКО если поле
+             * правда другое: заливка зовётся на каждый раскол и шлёт все тела,
+             * а сброс отпечатка заставил бы раскладывать их заново. */
+            if self.parts_stamp[i] != field_stamp(f) {
+                self.forget_parts(i);
+            }
         }
         unsafe {
             check_status(
@@ -2692,6 +2717,13 @@ impl GpuSim {
             check_status(vf_run(self.ctx, &mut d2, 1), "shard_bake");
         }
         self.bytes_up += (jbuf2.len() * 16 + pbuf2.len() * 16 + keep.len() * 64) as u64;
+        /* У запёкшихся слотов поле новое, а таблица частей — от прежнего:
+         * части этих слотов публикуются заново на заливке (`bake_parts`), а до
+         * тех пор слот обязан считаться «одной частью» (счётчик 0), иначе
+         * контакт перебирал бы боксы старого поля. */
+        for &sl in &gpu_dst {
+            self.forget_parts(sl);
+        }
         if std::env::var("VF_BAKE_TIME").is_ok() {
             eprintln!("[bake] запекание {:?} ({} работ, {} групп)", t_bake0.elapsed(), keep.len(), bake_groups);
         }
@@ -3090,6 +3122,9 @@ impl GpuSim {
         if slot >= MAX_BODIES {
             return;
         }
+        if slot < self.parts_stamp.len() {
+            self.parts_stamp[slot] = 0;
+        }
         unsafe {
             check_status(
                 vf_buffer_write(
@@ -3102,6 +3137,143 @@ impl GpuSim {
                 "part_cnt reset",
             );
         }
+    }
+
+    /// ВЫПУКЛОЕ РАЗЛОЖЕНИЕ полей НА УСТРОЙСТВЕ с публикацией в таблицу частей.
+    ///
+    /// Зовётся на ЗАЛИВКУ поля (спавн, раскол, сброс), а не в такте: цена — как
+    /// у `run_convex`, а читают таблицу широкий проход пар и контакт каждый
+    /// такт. Само поле уже лежит в слоте `sdf_vals` — разложение читает его
+    /// ОКНОМ дескриптора (`buf_off` = слот · SDF_STRIDE · 4), поэтому никуда
+    /// его не копирует и обратно на хост не забирает.
+    ///
+    /// Слот, чьё поле не изменилось (`parts_stamp`), пропускается: заливка
+    /// вызывается на КАЖДЫЙ раскол и шлёт все тела, а разложение нужно только
+    /// новым/изменённым полям.
+    ///
+    /// Диспатчи идут пачками (`BAKE_CHUNK` слотов), чтобы submit оставался
+    /// короче потолка меток производительности (`VF_PERF_MAX`): длинный submit
+    /// выключил бы сбор стадий на весь контекст.
+    pub fn bake_parts(&mut self, items: &[Option<(&crate::field::NodeField, [f32; 3])>]) {
+        /* Контакты по полям выключены (VF_COLLIDE=gpu) или части не нужны
+         * (VF_CONTACT_PARTS=0) — разложение некому читать. */
+        if !self.sdf_collide || !self.sdf_parts {
+            return;
+        }
+        /* 28 диспатчей на слот: CLEAR, INIT, BUILD_LIST, 4 раунда по 5,
+         * финальный замер из 3 и публикация из 2. */
+        const MODES_PER_SLOT: usize = 28;
+        /* Слоты в одной пачке: submit обязан остаться короче `VF_PERF_MAX`
+         * (2048 диспатчей), иначе сбор стадий выключится на весь контекст. */
+        const BAKE_CHUNK: usize = 24;
+        let t0 = std::time::Instant::now();
+        let cap = BAKE_CHUNK * MODES_PER_SLOT + MODES_PER_SLOT;
+        /* Ёмкость РЕЗЕРВИРУЕТСЯ: `VfDispatch` держит сырые указатели на push и
+         * на окна, и рост вектора посреди пачки сделал бы их висячими. */
+        let mut pushes: Vec<ConvexPush> = Vec::with_capacity(cap);
+        let mut offs_all: Vec<[u64; 8]> = Vec::with_capacity(cap);
+        let mut lens_all: Vec<[u64; 8]> = Vec::with_capacity(cap);
+        let mut ds: Vec<VfDispatch> = Vec::with_capacity(cap);
+        let mut seq: Vec<(u32, u32)> = Vec::with_capacity(MODES_PER_SLOT);
+        let mut done = 0u32;
+        let pipe = self.pipes[P_CONVEX];
+        let mut bufs: [*mut c_void; 8] = [
+            self.sdf_vals,
+            self.pb_part,
+            self.pb_meta,
+            self.pb_glob,
+            /* Stage (binding 4) в этих режимах не используется: публикация
+             * идёт прямо в таблицу частей, обмена с хостом нет. */
+            self.pb_glob,
+            self.pb_list,
+            self.part_tab,
+            self.part_cnt,
+        ];
+        let maxp = PARTS_PER_BODY as u32;
+        for (slot, item) in items.iter().enumerate().take(MAX_BODIES) {
+            let Some((f, _shift)) = item else { continue };
+            if f.dims.contains(&0) {
+                continue;
+            }
+            let n = f.dims[0] * f.dims[1] * f.dims[2];
+            if n == 0 || f.val.len() != n || n > SDF_STRIDE {
+                continue;
+            }
+            let stamp = field_stamp(f);
+            if self.parts_stamp[slot] == stamp && stamp != 0 {
+                continue;
+            }
+            let grid = [f.dims[0] as u32, f.dims[1] as u32, f.dims[2] as u32, n as u32];
+            let lo_bits = [f.lo[0] as u32, f.lo[1] as u32, f.lo[2] as u32, slot as u32];
+            let stride = crate::convex::sample_stride(n) as u32;
+            let mut ofs = [0u64; 8];
+            let mut len = [0u64; 8];
+            /* ОКНО на поле этого слота в пуле значений: шейдер индексирует от
+             * начала окна, как если бы поле было своим буфером. Смещение кратно
+             * 2048 байтам (слот · 65024 слов), то есть подходит под любое
+             * `minStorageBufferOffsetAlignment`. */
+            ofs[0] = (slot as u64) * (SDF_STRIDE as u64) * 4;
+            len[0] = (n as u64) * 4;
+            /* Тот же порядок режимов, что у `run_convex`, только без разгрузки
+             * на хост: публикация — режимы 12 (счётчик частей) и 11 (строки). */
+            seq.clear();
+            seq.push((0u32, maxp * 16)); /* CLEAR */
+            seq.push((1u32, n as u32)); /* INIT: часть 0 */
+            seq.push((10u32, n as u32)); /* список поверхностных узлов */
+            for _ in 0..crate::convex::MAX_ROUNDS {
+                seq.push((6u32, maxp)); /* RESET замеров */
+                seq.push((2u32, n as u32)); /* счётчики/габарит */
+                seq.push((3u32, n as u32)); /* дефект выпуклости */
+                seq.push((4u32, maxp)); /* решение о резке */
+                seq.push((5u32, n as u32)); /* резка */
+            }
+            /* Финальный замер: габариты и центроиды ПОСЛЕ последней резки. */
+            seq.push((6u32, maxp));
+            seq.push((2u32, n as u32));
+            seq.push((3u32, n as u32));
+            seq.push((12u32, 1)); /* PUBLISH_COUNT: число частей по слоту */
+            seq.push((11u32, maxp)); /* PUBLISH: строки частей */
+            for &(mode, elems) in seq.iter() {
+                pushes.push(ConvexPush {
+                    grid,
+                    par: [mode, 1, stride, 0],
+                    lo_slot: lo_bits,
+                });
+                offs_all.push(ofs);
+                lens_all.push(len);
+                let k = pushes.len() - 1;
+                ds.push(VfDispatch {
+                    pipeline: pipe,
+                    buffers: bufs.as_mut_ptr(),
+                    n_buffers: bufs.len() as u32,
+                    push: &pushes[k] as *const ConvexPush as *const c_void,
+                    push_bytes: std::mem::size_of::<ConvexPush>() as u32,
+                    groups: [elems.div_ceil(64).max(1), 1, 1],
+                    stage: P_CONVEX as u32,
+                    buf_off: &offs_all[k] as *const [u64; 8] as *const u64,
+                    buf_range: &lens_all[k] as *const [u64; 8] as *const u64,
+                });
+            }
+            self.parts_stamp[slot] = stamp;
+            done += 1;
+            if done as usize % BAKE_CHUNK == 0 {
+                unsafe {
+                    check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "bake_parts");
+                }
+                /* Указатели больше не нужны: `vf_run` ждёт fence. */
+                ds.clear();
+                pushes.clear();
+                offs_all.clear();
+                lens_all.clear();
+            }
+        }
+        if !ds.is_empty() {
+            unsafe {
+                check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "bake_parts");
+            }
+        }
+        self.parts_built = done;
+        self.last_parts_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
     /// Обратное чтение пула — только для проверок, в кадре не используется.
@@ -4499,6 +4671,40 @@ impl GpuSim {
     }
 }
 
+
+/// Отпечаток поля — для пропуска повторного разложения.
+///
+/// Заливка SDF зовётся на КАЖДЫЙ спавн и раскол и шлёт ВСЕ тела, а разложить
+/// заново нужно только изменившиеся поля: у 55 тел полное разложение — это
+/// десятки миллисекунд на ровном месте. Хэш дешёвый (FNV-1a), а не
+/// криптостойкий: он должен лишь отличать новое поле от прежнего. Значения
+/// берутся ПРОРЕЖЕННО (не больше 256 на поле) — на пару мегабайт узлов это
+/// 256 чтений вместо 470 тысяч.
+fn field_stamp(f: &crate::field::NodeField) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let put = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for a in 0..3 {
+        put(&mut h, f.dims[a] as u64);
+        put(&mut h, f.lo[a] as u32 as u64);
+    }
+    put(&mut h, f.step.to_bits() as u64);
+    put(&mut h, f.val.len() as u64);
+    let step = (f.val.len() / 256).max(1);
+    let mut v = 0usize;
+    while v < f.val.len() {
+        put(&mut h, f.val[v].to_bits() as u64);
+        v += step;
+    }
+    /* 0 — «частей нет», поэтому нулевой отпечаток обязан отличаться от него. */
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
 
 /// Push-константы `convex.comp` (32 байта, как у `components`).
 #[repr(C)]

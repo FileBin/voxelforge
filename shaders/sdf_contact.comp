@@ -31,9 +31,17 @@
  *      наклонную нормаль, моменты не сокращаются, и шар раскручивается от
  *      вертикального удара (измерено: спин −11.8 рад/с). SAT по той же причине
  *      берёт ОДНУ ось на пару.
+ *   6. ЧАСТИ. Пара ссылается на ЧАСТЬ тела (`part_pack`): перебор идёт по
+ *      пересечению габаритов ДВУХ ЧАСТЕЙ, а не двух полей. Габарит части — по
+ *      занятым узлам (его публикует `convex.comp`), поэтому у осколка, чьё поле
+ *      покрывает пустоту родителя, перебор режется в разы. Пара «вся часть»
+ *      (PART_WHOLE) — прежний путь по телам: габарит поля. Кусок сетки
+ *      ограничен габаритом ЧАСТИ-затравки, а чужой бокс для пересечения
+ *      берётся из габарита чужой ЧАСТИ.
  *
  * Раскладка буферов — как раньше (sim.rs GpuSim::upload_sdf): тела,
- * дескрипторы полей, значения полей, пары тел, список контактов, счётчики.
+ * дескрипторы полей, значения полей, пары тел, список контактов, счётчики,
+ * плюс таблица частей и счётчик частей.
  * Контакты пишутся в ТОТ ЖЕ список, что заполняет sat.comp, поэтому
  * contact_select / impact / depenetrate / солвер не меняются.
  */
@@ -51,6 +59,11 @@ layout(std430, set = 0, binding = 3) readonly buffer Pairs { uvec2 pairs[]; };
 layout(std430, set = 0, binding = 4) buffer Lists { C list[]; };
 layout(std430, set = 0, binding = 5) buffer ListCount { uint lc[]; };
 layout(std430, set = 0, binding = 6) readonly buffer PairCount { uint pcnt[]; };
+/* Постоянная таблица частей (её публикует `convex.comp`, режим PUBLISH) и
+ * счётчик частей по слоту. Строка части — (слот*64 + часть)*4 vec4:
+ * габарит в УЗЛАХ поля (абсолютные индексы), радиус, центроид, метки. */
+layout(std430, set = 0, binding = 7) readonly buffer PartsT { vec4 ptab[]; };
+layout(std430, set = 0, binding = 8) readonly buffer PartCnt { uint pcnts[]; };
 
 /* Общая память пары: кандидат каждого потока + признак «контакт есть».
  * Дальше пара живёт МАНИФЕСТОМ: одна нормаль, одна глубина, до 4 точек. */
@@ -156,6 +169,24 @@ vec3 grad_m(SdfDesc d, uint base, Body bd, vec3 w) {
     return qrot(bd.quat, gradient_node(d, base, n));
 }
 
+/* ---------- ЧАСТИ: габарит и центр в узлах поля ----------
+ * У «всей» части (PART_WHOLE) габарит — габарит ПОЛЯ: ровно то, что перебирал
+ * прежний контакт по телам, поэтому путь по телам и путь по частям — один код
+ * с разными боксами. */
+void part_box(uint slot, uint part, out vec3 plo, out vec3 phi, out vec3 ctr) {
+    SdfDesc d = descs[slot];
+    if (part == PART_WHOLE) {
+        plo = vec3(d.lo_dims.xyz);
+        phi = plo + vec3(dims_of(d) - ivec3(1));
+        ctr = 0.5 * (plo + phi);
+        return;
+    }
+    uint base = (slot * PARTS_PER_BODY + part) * 4u;
+    plo = ptab[base + 0u].xyz;
+    phi = ptab[base + 1u].xyz;
+    ctr = ptab[base + 2u].xyz;
+}
+
 /* Расстояние ВДОЛЬ dir от p до поверхности поля, со знаком: >0 — поверхность
  * впереди по dir, <0 — позади. Шар-трейсинг в ту сторону, где знак поля
  * меняется (изнутри — наружу), затем бисекция. Это и есть ОПОРА: у плоской
@@ -219,6 +250,8 @@ Best scan(
     SdfDesc ds, SdfDesc dt,
     Body Bs, Body Bt,
     uint base_s, uint base_t,
+    vec3 plo_s, vec3 phi_s,
+    vec3 plo_t, vec3 phi_t,
     uint lane, float marg
 ) {
     Best best;
@@ -233,13 +266,14 @@ Best scan(
     vec3 psum = vec3(0.0), ssum = vec3(0.0);
     float pcnt = 0.0, scnt = 0.0, pgap = 1e30, sgap = 1e30;
 
-    /* AABB партнёра в мире — из его сетки (8 углов) */
-    vec3 dmax = vec3(dims_of(dt) - ivec3(1));
+    /* AABB партнёра в мире — по 8 углам габарита его ЧАСТИ (у «всей» части это
+     * габарит поля, как было в проходе по телам) */
     vec3 tlo = vec3(1e30);
     vec3 thi = vec3(-1e30);
     for (int c = 0; c < 8; c++) {
-        vec3 n = vec3(float(c & 1), float((c >> 1) & 1), float((c >> 2) & 1)) * dmax
-               + vec3(dt.lo_dims.xyz);
+        vec3 n = vec3((c & 1) != 0 ? phi_t.x : plo_t.x,
+                      (c & 2) != 0 ? phi_t.y : plo_t.y,
+                      (c & 4) != 0 ? phi_t.z : plo_t.z);
         vec3 w = node_to_world(Bt, dt, n);
         tlo = min(tlo, w);
         thi = max(thi, w);
@@ -255,8 +289,8 @@ Best scan(
         slo = min(slo, n);
         shi = max(shi, n);
     }
-    vec3 flo = vec3(ds.lo_dims.xyz);
-    vec3 fhi = flo + vec3(dims_of(ds) - ivec3(1));
+    vec3 flo = max(vec3(ds.lo_dims.xyz), plo_s);
+    vec3 fhi = min(vec3(ds.lo_dims.xyz) + vec3(dims_of(ds) - ivec3(1)), phi_s);
     /* пересечение РАСШИРЯЕМ на маржу: у грубых полей боксы могут не
      * пересечься даже когда поверхности уже почти касаются (два шара r=0.14 с
      * зазором 2 см: боксы полей расходятся на 4 мм — и контактов не было). */
@@ -400,10 +434,15 @@ void main() {
     if (pair >= pcnt[0] || lane >= SEEDS) live = false;
 
     uint ia = 0u, ib = 0u, nbody = uint(pc.grid.w);
+    uint qa = PART_WHOLE, qb = PART_WHOLE;
     if (live) {
         uvec2 pr = pairs[pair];
-        ia = pr.x;
-        ib = pr.y;
+        /* Пара ссылается на ЧАСТИ: (слот << PART_BITS) | номер части. Путь по
+         * телам пишет PART_WHOLE — тогда габарит части равен габариту поля. */
+        ia = part_slot_of(pr.x);
+        ib = part_slot_of(pr.y);
+        qa = part_idx_of(pr.x);
+        qb = part_idx_of(pr.y);
         if (ia >= nbody || ib >= nbody || ia == ib) live = false;
     }
 
@@ -412,10 +451,20 @@ void main() {
     bool sleep_a = false, sleep_b = false;
     float marg = 0.0;
     bool a_seed = true;
+    /* Габариты ЧАСТЕЙ в узлах своих полей: по ним ограничен перебор. */
+    vec3 alo_p = vec3(0.0), ahi_p = vec3(0.0), actr = vec3(0.0);
+    vec3 blo_p = vec3(0.0), bhi_p = vec3(0.0), bctr = vec3(0.0);
     if (live) {
         da = descs[ia];
         db = descs[ib];
         if (!sdf_has_field(da) || !sdf_has_field(db)) live = false;
+    }
+    if (live) {
+        part_box(ia, qa, alo_p, ahi_p, actr);
+        part_box(ib, qb, blo_p, bhi_p, bctr);
+        /* Части вне своих полей не бывает, но пусть будет: пустой перебор
+         * дешевле чтения мусора из таблицы после сброса слотов. */
+        if (any(greaterThan(alo_p, ahi_p)) || any(greaterThan(blo_p, bhi_p))) live = false;
     }
     if (live) {
         A = b[ia];
@@ -445,7 +494,12 @@ void main() {
         SdfDesc dt = a_seed ? db : da;
         Body Bs = a_seed ? A : B;
         Body Bt = a_seed ? B : A;
-        best = scan(is, it, ds, dt, Bs, Bt, is * SDF_STRIDE, it * SDF_STRIDE, lane, marg);
+        vec3 plo_s = a_seed ? alo_p : blo_p;
+        vec3 phi_s = a_seed ? ahi_p : bhi_p;
+        vec3 plo_t = a_seed ? blo_p : alo_p;
+        vec3 phi_t = a_seed ? bhi_p : ahi_p;
+        best = scan(is, it, ds, dt, Bs, Bt, is * SDF_STRIDE, it * SDF_STRIDE,
+                    plo_s, phi_s, plo_t, phi_t, lane, marg);
     }
 
     /* Кусок сетки потока — в общую память: дальше пара собирается МАНИФЕСТОМ. */
@@ -507,9 +561,13 @@ void main() {
     }
     float step = ds_step(da, db);
     if (!fin) {
-        /* градиенты в центре сонаправлены (точка в толще одного тела) —
-         * нормаль по центрам тел, глубина — по зазору полей */
-        vec3 n = normalize(B.pos_r.xyz - A.pos_r.xyz + vec3(1e-9));
+        /* градиенты в центре сонаправлены (точка в толще одного тела) — нормаль
+         * по ЦЕНТРАМ ЧАСТЕЙ: у пары частей это честнее центра тела (у Г-образной
+         * части и у осколка с полем больше себя центроид не совпадает с позой),
+         * у «всей» части — центр габарита поля. Глубина — по зазору полей. */
+        vec3 ca = node_to_world(A, da, actr);
+        vec3 cb = node_to_world(B, db, bctr);
+        vec3 n = normalize(cb - ca + vec3(1e-9));
         push_contact(ia, ib, p0, n, -g0);
         push_contact(ib, ia, p0, -n, -g0);
         return;

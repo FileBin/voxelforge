@@ -14,6 +14,11 @@
  * Вывод — список uvec2{body_a, body_b} и счётчик. Пара пишется один раз:
  * нормаль контакта в SDF-проходе считается из градиентов, ей всё равно,
  * в каком порядке тела.
+ *
+ * Формат пары — ПОЛНЫЙ, как у прохода по частям (`sdf_pairs_parts.comp`):
+ * (слот << PART_BITS) | PART_WHOLE. Здесь части не различаются, поэтому шейдер
+ * контакта видит «одну часть во весь габарит поля» — ровно прежнее поведение,
+ * и A/B (`VF_CONTACT_PARTS=0`) идёт по тому же коду контакта.
  */
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) readonly buffer Bodies { Body b[]; };
@@ -61,6 +66,6 @@ void main() {
 
         uint slot = atomicAdd(pcnt[0], 1u);
         if (slot >= MAX_SDF_PAIRS) continue;
-        pairs[slot] = uvec2(i, j);
+        pairs[slot] = uvec2(part_pack(i, PART_WHOLE), part_pack(j, PART_WHOLE));
     }
 }

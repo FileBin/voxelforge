@@ -73,6 +73,22 @@ const uint MAX_EVENTS = 128u;
 const uint MAX_SDF_PAIRS = 130816u;
 const int GROUND = -1;
 
+/* ---------- ЧАСТИ ТЕЛА (выпуклое разложение) ----------
+ * Пара широкого прохода SDF ссылается на ЧАСТЬ, а не на тело:
+ * (слот << 7) | номер части. Номер PART_WHOLE означает «разложения нет» —
+ * тело считается одной частью во весь габарит своего поля. Тот же номер
+ * пишет и путь по ТЕЛАМ (`sdf_pairs.comp`), поэтому шейдер контакта разбирает
+ * оба прохода одинаково, и A/B идёт по одному коду.
+ * 7 бит на номер: 512 слотов · 128 = 65536, в uint с запасом. Номер части
+ * совпадает с `MAX_PARTS` в `convex.comp` / `sim::PARTS_PER_BODY`.
+ */
+const uint PARTS_PER_BODY = 64u;
+const uint PART_WHOLE = 64u;
+const uint PART_BITS = 7u;
+uint part_pack(uint slot, uint part) { return (slot << PART_BITS) | part; }
+uint part_slot_of(uint p) { return p >> PART_BITS; }
+uint part_idx_of(uint p) { return p & ((1u << PART_BITS) - 1u); }
+
 ivec3 cell_of(vec3 p, vec3 lo, float cell, ivec3 dim) {
     ivec3 c = ivec3(floor((p - lo) / cell));
     return clamp(c, ivec3(0), dim - 1);
