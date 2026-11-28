@@ -343,7 +343,7 @@ Best scan(
         /* спуск к паре ближайших точек поверхностей */
         vec3 p = w;
         bool bad = false;
-        for (int it2 = 0; it2 < 0; it2++) { /* EXPERIMENT: без спуска */
+        for (int it2 = 0; it2 < 4; it2++) {
             vec3 na = world_to_node(Bs, ds, p);
             vec3 nb = world_to_node(Bt, dt, p);
             /* спуск ушёл за сетку: там значения зажаты, дальше идти нельзя */
