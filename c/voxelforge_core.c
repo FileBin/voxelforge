@@ -7,10 +7,12 @@
  * с окном — это появится вместе с окном, а не раньше.
  */
 
-/* clock_gettime/CLOCK_MONOTONIC: -std=c11 без этого прячет POSIX-объявления в
- * glibc, и сборка падает на «implicit declaration». Определять ДО первого
- * системного заголовка. */
-#define _POSIX_C_SOURCE 199309L
+/* clock_gettime/CLOCK_MONOTONIC и setenv: -std=c11 без _POSIX_C_SOURCE прячет
+ * POSIX-объявления в glibc, и сборка падает на «implicit declaration»
+ * (с gcc 14 — уже ошибкой, а не предупреждением). setenv появился в POSIX
+ * 2001, поэтому просим 2008-й: clock_gettime он тоже покрывает. Определять ДО
+ * первого системного заголовка. */
+#define _POSIX_C_SOURCE 200809L
 
 #include "voxelforge_core.h"
 
@@ -232,10 +234,78 @@ static int has_instance_ext(const char *name) {
     return found;
 }
 
+/* -------------------------------------------------------------------------
+ * Кэш шейдеров Mesa — в свою папку, а не в общий ~/.cache/mesa_shader_cache.
+ *
+ * Mesa по умолчанию кладёт кэш скомпилированных пайплайнов в общий
+ * ~/.cache/mesa_shader_cache, и туда же пишут KWin/Plasma и Electron. Аварийное
+ * завершение посреди записи оставляет битую запись, композитор подхватывает
+ * испорченный пайплайн — и иконки/квады начинают рисоваться обрезанными
+ * треугольниками (у пользователя это уже было, без сброса GPU).
+ *
+ * Поэтому СВОЙ кэш: <XDG_CACHE_HOME|$HOME/.cache>/voxelforge-mesa. Переменную
+ * надо выставить ДО создания instance/device — Mesa читает её один раз, при
+ * первой компиляции пайплайна, и позже уже не перечитывает. Поэтому вызов
+ * стоит первым в vf_init_ext и vf_init_for_window (тот сам зовёт
+ * vkEnumerateInstanceExtensionProperties до vf_init_ext).
+ *
+ * Что не трогаем:
+ *  - уже заданный MESA_SHADER_CACHE_DIR (флейк, обёртки, ручной выбор);
+ *  - VF_MESA_CACHE_SHARED=1 — выключает изоляцию целиком (A/B, прогрев
+ *    общего кэша). Значение 0 — как «не задано».
+ * Один раз на процесс: pthread_once, без утечек и гонок между потоками.
+ * ------------------------------------------------------------------------- */
+static pthread_once_t g_mesa_cache_once = PTHREAD_ONCE_INIT;
+
+static void vf_mesa_cache_pick(void) {
+    int dbg = getenv("VF_DEBUG") != NULL;
+    const char *shared = getenv("VF_MESA_CACHE_SHARED");
+    if (shared && shared[0] && !(shared[0] == '0' && shared[1] == 0)) {
+        if (dbg) fprintf(stderr, "[cache] изоляция кэша Mesa выключена "
+                                 "(VF_MESA_CACHE_SHARED)\n");
+        return;
+    }
+    const char *have = getenv("MESA_SHADER_CACHE_DIR");
+    if (have && have[0]) {
+        if (dbg) fprintf(stderr, "[cache] MESA_SHADER_CACHE_DIR=%s (задан снаружи)\n", have);
+        return;
+    }
+    const char *base = getenv("XDG_CACHE_HOME");
+    char path[4096];
+    int n;
+    if (base && base[0]) {
+        n = snprintf(path, sizeof path, "%s/voxelforge-mesa", base);
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) {
+            if (dbg) fprintf(stderr, "[cache] ни XDG_CACHE_HOME, ни HOME — "
+                                     "кэш Mesa остаётся общим\n");
+            return;
+        }
+        n = snprintf(path, sizeof path, "%s/.cache/voxelforge-mesa", home);
+    }
+    if (n < 0 || (size_t)n >= sizeof path) {
+        fprintf(stderr, "[cache] путь к кэшу Mesa не влез в буфер — остаётся общий\n");
+        return;
+    }
+    if (setenv("MESA_SHADER_CACHE_DIR", path, 1) != 0) {
+        fprintf(stderr, "[cache] setenv(MESA_SHADER_CACHE_DIR) не удался — остаётся общий\n");
+        return;
+    }
+    if (dbg) fprintf(stderr, "[cache] MESA_SHADER_CACHE_DIR=%s\n", path);
+}
+
+/* Идемпотентно: первый вызов выбирает путь, следующие — ничего. */
+static void vf_mesa_cache_isolate(void) {
+    pthread_once(&g_mesa_cache_once, vf_mesa_cache_pick);
+}
+
 vf_status vf_init(vf_ctx **out) { return vf_init_ext(out, NULL, 0, 0); }
 
 vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
                       int windowed) {
+    /* До первого вызова Vulkan: instance и device ещё не созданы. */
+    vf_mesa_cache_isolate();
     vf_ctx *c = calloc(1, sizeof(*c));
     if (!c) return ERR(-1, "vmf: нет памяти под контекст");
     pthread_mutex_init(&c->lock, NULL);
@@ -583,6 +653,9 @@ void vf_shutdown(vf_ctx *c) {
 }
 
 vf_status vf_init_for_window(vf_ctx **out) {
+    /* Раньше vf_init_ext: has_instance_ext ниже уже зовёт Vulkan, а кэш Mesa
+     * надо выбрать до первого такого вызова. */
+    vf_mesa_cache_isolate();
     /* Окно нуждается в VK_KHR_surface и в расширении своей оконной системы.
      * Берём те, что реально есть в драйвере: на чистом Wayland нет xcb. */
     /* Имена строками, а не макросами: макросы оконных расширений требуют
