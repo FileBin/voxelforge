@@ -137,7 +137,77 @@ struct vf_ctx {
 
     char name[256];
     uint32_t api;
+    /* Пределы дескриптора SSBO: диапазон одного биндинга не может быть больше
+     * max_storage_range, а смещение — не меньше align. */
+    uint64_t max_storage_range;
+    uint64_t storage_align;
 };
+
+/* ---------------------------------------------------------------------------
+ * Слой валидации Khronos (VK_LAYER_KHRONOS_validation).
+ *
+ * Зачем он тут: шейдерные записи в SSBO проверяет не только глаз. Слой ловит
+ * VUID-ошибки API (дескрипторы, барьеры, границы диапазона при биндинге), а в
+ * режиме GPU-AV — и выход за границу буфера УЖЕ ИЗ ШЕЙДЕРА. Включается
+ * переменной окружения VF_VALIDATION=1 (или VK_INSTANCE_LAYERS), чтобы обычный
+ * прогон не платил за проверки.
+ *
+ * Сообщения печатаются в stderr строкой с префиксом [vuid], счётчики ошибок и
+ * предупреждений копятся и печатаются при завершении — по ним и сравнивается
+ * «было N, стало 0».
+ * ------------------------------------------------------------------------- */
+static int g_vuid_errors;
+static int g_vuid_warns;
+static VkDebugUtilsMessengerEXT g_vuid_messenger;
+static PFN_vkDestroyDebugUtilsMessengerEXT g_vuid_destroy;
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL vf_vuid_cb(
+    VkDebugUtilsMessageSeverityFlagBitsEXT sev,
+    VkDebugUtilsMessageTypeFlagsEXT type,
+    const VkDebugUtilsMessengerCallbackDataEXT *data,
+    void *user) {
+    (void)user;
+    const char *s = sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "error"
+                  : sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT ? "warn"
+                  : "info";
+    const char *t = type & VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT ? "validation"
+                  : type & VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT ? "perf"
+                  : "other";
+    if (s[0] == 'e') g_vuid_errors++;
+    else if (s[0] == 'w') g_vuid_warns++;
+    /* VUID-код сидит в pMessageIdName: его и печатаем без обрезки. */
+    fprintf(stderr, "[vuid] %s %s %s: %s\n", s, t,
+            data && data->pMessageIdName ? data->pMessageIdName : "-",
+            data && data->pMessage ? data->pMessage : "-");
+    return VK_FALSE;
+}
+
+/* Сколько VUID-ошибок/предупреждений увидел слой за всю жизнь контекста. */
+int vf_validation_counts(int *errors, int *warns) {
+    if (errors) *errors = g_vuid_errors;
+    if (warns) *warns = g_vuid_warns;
+    return g_vuid_errors;
+}
+
+/* Просили ли валидацию: VF_VALIDATION != 0. */
+static int vf_want_validation(void) {
+    const char *v = getenv("VF_VALIDATION");
+    return v && v[0] && !(v[0] == '0' && v[1] == 0);
+}
+
+static int has_instance_layer(const char *name) {
+    uint32_t n = 0;
+    vkEnumerateInstanceLayerProperties(&n, NULL);
+    if (!n) return 0;
+    VkLayerProperties *list = calloc(n, sizeof(*list));
+    vkEnumerateInstanceLayerProperties(&n, list);
+    int found = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (strcmp(list[i].layerName, name) == 0) { found = 1; break; }
+    }
+    free(list);
+    return found;
+}
 
 static uint32_t pick_memory(const vf_ctx *c, uint32_t bits, VkMemoryPropertyFlags want,
                             VkMemoryPropertyFlags avoid) {
@@ -184,14 +254,63 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
     app.pApplicationName = "voxelforge";
     app.apiVersion = VK_API_VERSION_1_3;
 
+    /* VF_VALIDATION=1 — instance со слоем Khronos и debug-мессенджером.
+     * Расширения, которые передал хост (окно), остаются: слой добавляется
+     * ПОВЕРХ них, а VK_EXT_debug_utils — его собственное. */
+    const char *lay[1];
+    uint32_t n_lay = 0;
+    int want_val = vf_want_validation() && has_instance_layer("VK_LAYER_KHRONOS_validation");
+    const char *ext_all[8];
+    uint32_t n_ext_all = 0;
+    for (uint32_t i = 0; i < n_ext && n_ext_all < 7; i++) ext_all[n_ext_all++] = inst_ext[i];
+    if (want_val) {
+        lay[n_lay++] = "VK_LAYER_KHRONOS_validation";
+        if (has_instance_ext("VK_EXT_debug_utils")) ext_all[n_ext_all++] = "VK_EXT_debug_utils";
+        fprintf(stderr, "[validation] слой VK_LAYER_KHRONOS_validation включён\n");
+    } else if (vf_want_validation()) {
+        fprintf(stderr, "[validation] VF_VALIDATION=1, но слой не найден в системе: "
+                        "проверки API выключены\n");
+    }
+
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
-    ici.enabledExtensionCount = n_ext;
-    ici.ppEnabledExtensionNames = n_ext ? inst_ext : NULL;
+    ici.enabledExtensionCount = n_ext_all;
+    ici.ppEnabledExtensionNames = n_ext_all ? ext_all : NULL;
+    ici.enabledLayerCount = n_lay;
+    ici.ppEnabledLayerNames = n_lay ? lay : NULL;
     if (vkCreateInstance(&ici, NULL, &c->instance) != VK_SUCCESS) {
         pthread_mutex_destroy(&c->lock);
         free(c);
         return ERR(-2, "vulkan: не удалось создать instance (нет ICD?)");
+    }
+    if (want_val) {
+        /* Мессенджер — на всё: ошибки, предупреждения, оба типа (validation
+         * и performance). GPU-AV приходит тем же путём. */
+        PFN_vkCreateDebugUtilsMessengerEXT mk =
+            (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(
+                c->instance, "vkCreateDebugUtilsMessengerEXT");
+        g_vuid_destroy = (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(
+            c->instance, "vkDestroyDebugUtilsMessengerEXT");
+        if (mk) {
+            VkDebugUtilsMessengerCreateInfoEXT mci = {
+                VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+            mci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT |
+                                  VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                                  VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT;
+            mci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                              VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT |
+                              VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT;
+            mci.pfnUserCallback = vf_vuid_cb;
+            if (mk(c->instance, &mci, NULL, &g_vuid_messenger) != VK_SUCCESS) {
+                g_vuid_messenger = VK_NULL_HANDLE;
+                fprintf(stderr, "[validation] debug-мессенджер не создался\n");
+            }
+        } else {
+            /* Слой печатает и сам (log_sink по умолчанию), но счётчиков не
+             * будет — об этом честно пишем. */
+            fprintf(stderr, "[validation] нет vkCreateDebugUtilsMessengerEXT: "
+                            "сообщения слоя идут в его собственный лог\n");
+        }
     }
 
     uint32_t n = 0;
@@ -289,6 +408,10 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
     vkGetPhysicalDeviceProperties(c->phys, &props);
     snprintf(c->name, sizeof(c->name), "%s", props.deviceName);
     c->api = props.apiVersion;
+    c->max_storage_range = props.limits.maxStorageBufferRange;
+    c->storage_align = props.limits.minStorageBufferOffsetAlignment
+                           ? props.limits.minStorageBufferOffsetAlignment
+                           : 1;
     vkGetPhysicalDeviceMemoryProperties(c->phys, &c->memp);
 
     /* Таймлайн-семафоры: без них два потока не связать «готово до такта N»
@@ -443,7 +566,17 @@ void vf_shutdown(vf_ctx *c) {
         if (c->q[s].pool) vkDestroyCommandPool(c->dev, c->q[s].pool, NULL);
     }
     if (c->dev) vkDestroyDevice(c->dev, NULL);
-    if (c->instance) vkDestroyInstance(c->instance, NULL);
+    if (c->instance) {
+        if (g_vuid_messenger && g_vuid_destroy) {
+            g_vuid_destroy(c->instance, g_vuid_messenger, NULL);
+            g_vuid_messenger = VK_NULL_HANDLE;
+        }
+        vkDestroyInstance(c->instance, NULL);
+    }
+    if (g_vuid_errors || g_vuid_warns) {
+        fprintf(stderr, "[validation] итог: ошибок %d, предупреждений %d\n",
+                g_vuid_errors, g_vuid_warns);
+    }
     pthread_mutex_destroy(&c->lock);
     for (uint32_t s = 0; s < VF_STREAMS; s++) pthread_mutex_destroy(&c->qlock[s]);
     free(c);
@@ -477,6 +610,9 @@ vf_status vf_idle(vf_ctx *c) {
     if (vkDeviceWaitIdle(c->dev) != VK_SUCCESS) return ERR(-11, "vulkan: устройство не затихло");
     return OK;
 }
+
+uint64_t vf_max_storage_range(vf_ctx *c) { return c ? c->max_storage_range : 0; }
+uint64_t vf_storage_offset_align(vf_ctx *c) { return c ? c->storage_align : 1; }
 
 void *vf_ctx_instance(vf_ctx *c) { return c->instance; }
 void *vf_ctx_phys(vf_ctx *c) { return c->phys; }
@@ -539,8 +675,15 @@ vf_status vf_buffer_new(vf_ctx *c, size_t bytes, int host_visible, vf_buffer **o
 
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = bytes ? bytes : 4;
+    /* STORAGE — compute; TRANSFER — заливка/чтение; VERTEX/INDEX/INDIRECT —
+     * окно рисует САМИ эти буферы (меш пишет marching_tets.comp прямо в буферы
+     * рендера, indirect-команду собирает шейдер). Без этих флагов валидация
+     * даёт VUID-vkCmdBindVertexBuffers-pBuffers-00627, -08784 и -02709: по
+     * спеке связывать буфер без флага нельзя, поведение драйвера не
+     * определено. */
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     /* Две очереди из РАЗНЫХ семейств: буфер, который читает кадр и пишет
      * такт, обязан быть CONCURRENT, иначе нужны передачи владения
      * (release/acquire) на каждой границе — и пропущенная передача даёт
@@ -777,8 +920,17 @@ static vf_status submit(vf_ctx *c, vf_dispatch *list, uint32_t count, uint32_t s
         memset(writes, 0, sizeof(writes));
         for (uint32_t i = 0; i < dp->n_buffers; i++) {
             infos[i].buffer = dp->buffers[i]->buf;
-            infos[i].offset = 0;
-            infos[i].range = VK_WHOLE_SIZE;
+            /* Окно биндинга: по умолчанию весь буфер, но у буфера больше
+             * maxStorageBufferRange это невалидный дескриптор — тогда хост
+             * задаёт смещение и длину куска явно. */
+            uint64_t off = dp->buf_off ? dp->buf_off[i] : 0;
+            uint64_t len = dp->buf_range ? dp->buf_range[i] : 0;
+            if (off > c->max_storage_range) return ERR(-9, "окно дескриптора за пределом устройства");
+            if (off % c->storage_align) return ERR(-10, "смещение окна не выровнено");
+            if (len && len > c->max_storage_range)
+                return ERR(-11, "длина окна больше maxStorageBufferRange");
+            infos[i].offset = off;
+            infos[i].range = len ? len : VK_WHOLE_SIZE;
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = set;
             writes[i].dstBinding = i;
