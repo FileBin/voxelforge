@@ -248,6 +248,9 @@ struct Shared {
     body_buf: u64,
     /// Две очереди: какой такт опубликован в этот банк (кадр ждёт его значение).
     pub_tick: u64,
+    /// Значение таймлайна, которым сигналит submit, записавший банк: его и
+    /// ждёт кадр. Не равно `pub_tick` — CCD/спавн добавляют submit'ы в поток.
+    pub_value: u64,
     pub_bank: u32,
     bodies: Vec<BSnap>,
     pending: Vec<(u64, MeshData)>,
@@ -303,8 +306,10 @@ struct SnapOut {
     body_buf: u64,
     /// Две очереди: значение такта и банк, из которого читает кадр.
     pub_tick: u64,
+    pub_value: u64,
     pub_bank: u32,
     bodies: Vec<BSnap>,
+    interval: f32,
     pending: Vec<(u64, MeshData)>,
     tick: f32,
     alpha: f32,
@@ -407,6 +412,7 @@ impl Sim {
         let shared = std::sync::Arc::new(std::sync::Mutex::new(Shared {
             body_buf: 0,
             pub_tick: 0,
+            pub_value: 0,
             pub_bank: 0,
             bodies: Vec::new(),
             pending: Vec::new(),
@@ -489,6 +495,7 @@ impl Sim {
                         if live.gpu.queues().4 {
                             let (pt, pb) = live.gpu.published_bank();
                             g.pub_tick = pt;
+                            g.pub_value = live.gpu.published_value();
                             g.pub_bank = pb as u32;
                             g.body_buf = live.gpu.bank_buffer(pb) as usize as u64;
                         } else {
@@ -648,7 +655,9 @@ impl Sim {
                         l.gpu.body_buffer() as usize as u64
                     },
                     pub_tick,
+                    pub_value: l.gpu.published_value(),
                     pub_bank: pub_bank as u32,
+                    interval: tick,
                     bodies: snap_of(l, &prev),
                     pending,
                     tick,
@@ -710,7 +719,9 @@ impl Sim {
                 SnapOut {
                     body_buf: g.body_buf,
                     pub_tick: g.pub_tick,
+                    pub_value: g.pub_value,
                     pub_bank: g.pub_bank,
+                    interval: g.interval,
                     bodies: g.bodies.clone(),
                     pending: std::mem::take(&mut g.pending),
                     tick: g.tick,
@@ -920,6 +931,17 @@ fn main() {
      * шейдер (mix(prev, cur, alpha)), и шаг между кадрами. Скачки назад после
      * шага вперёд = «перепутанные кадры»; их доля и есть число, которое ищем. */
     let dbg_steps = std::env::var("VF_STEPS").is_ok();
+    /* VF_JITTER=1 — трасса КАДРА, по которой видно «скачок туда-обратно»:
+     * номер кадра, монотонное время, прочитанный банк, номер опубликованного
+     * такта, alpha, измеренный интервал публикаций и длина кадра. Пропуск
+     * публикации (такт +2 за один кадр) печатается отдельной строкой — это
+     * ровно тот случай, когда кадр берёт пару не того такта. */
+    let dbg_jitter = std::env::var("VF_JITTER").is_ok();
+    let t_start = std::time::Instant::now();
+    let mut jitter_since_print = 0u64;
+    let mut jitter_skips = 0u64;
+    let mut jitter_bank_switches = 0u64;
+    let mut jitter_prev: (u64, u64, u32) = (0, 0, 0);
     let mut last_drawn: Option<[f32; 3]> = None;
     let mut last_step: [f32; 3] = [0.0; 3];
     let (mut moves, mut flips, mut max_step) = (0u32, 0u32, 0.0f32);
@@ -1065,6 +1087,40 @@ fn main() {
         }
         let out = sim.frame(tick, max_frames > 0, substeps_arg, iterations_arg);
 
+        if dbg_jitter {
+            let (pt, pv, pb) = (out.pub_tick, out.pub_value, out.pub_bank);
+            let (prev_tick, _prev_value, prev_bank) = jitter_prev;
+            if prev_tick > 0 && pt > prev_tick + 1 {
+                jitter_skips += 1;
+                println!(
+                    "[jitter] ПРОПУСК публикации: такт {} -> {} за один кадр \
+                     (банк {pb}, значение таймлайна {pv})",
+                    prev_tick, pt
+                );
+            }
+            if prev_tick > 0 && pb != prev_bank {
+                jitter_bank_switches += 1;
+            }
+            jitter_prev = (pt, pv, pb);
+            println!(
+                "[jitter] кадр {} t={:.1}мс банк {} такт {} alpha {:.3} интервал {:.1}мс кадр {:.1}мс",
+                frame_no,
+                t_start.elapsed().as_secs_f64() * 1e3,
+                pb as i64,
+                pt,
+                out.alpha,
+                out.interval * 1000.0,
+                frame_ms
+            );
+            jitter_since_print += 1;
+            if jitter_since_print % 240 == 0 {
+                println!(
+                    "[jitter] итог {jitter_since_print} кадров: смен банка {jitter_bank_switches}, \
+                     пропусков публикации {jitter_skips}"
+                );
+            }
+        }
+
         if dbg_steps && matches!(sim, Sim::Thread { .. }) {
             /* Позиция, которую видит шейдер = mix(prev, cur, alpha) по
              * опубликованной паре. Считаем её на CPU из снимка — так видно
@@ -1112,7 +1168,9 @@ fn main() {
                     seen_body_buf as usize as *mut c_void,
                     voxelforge_world::sim::MAX_BODIES as u32,
                 );
-                vf_view_tick_ready(view, out.pub_tick, out.pub_bank);
+                /* Ждать — значение таймлайна, а не номер такта: номер
+                 * считает публикации, значение — submit'ы (разные числа). */
+                vf_view_tick_ready(view, out.pub_value, out.pub_bank);
             };
         }
 
