@@ -780,6 +780,8 @@ impl GpuSim {
             push_bytes: 80,
             groups: [g_body.max(1), 1, 1],
             stage: P_PUBLISH as u32,
+            buf_off: std::ptr::null(),
+            buf_range: std::ptr::null(),
         };
         unsafe {
             /* Синхронно (wait=1): к первому кадру банк уже дозалит, и кадру
