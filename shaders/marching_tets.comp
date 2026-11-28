@@ -32,6 +32,9 @@
 layout(local_size_x = 64) in;
 
 const uint MAX_VERTS = 98304u;          /* вершин на тело (совпадает с sim.rs) */
+/* Слов на слот в пуле значений — как `sim::SDF_STRIDE`. Держится в пределе
+ * maxStorageBufferRange (см. комментарий у sim::SDF_STRIDE). */
+const uint SDF_STRIDE = 65024u;
 
 layout(std430, set = 0, binding = 0) readonly buffer Descs { SdfDesc descs[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Values { float vals[]; };
@@ -55,26 +58,53 @@ float at_node(SdfDesc d, uint base, ivec3 n) {
     return vals[base + i];
 }
 
-vec3 gradient_node(SdfDesc d, uint base, ivec3 n) {
+/* Трилинейная выборка в ДРОБНОЙ точке сетки (в узлах, как `NodeField::sample`
+ * на CPU). Нужна для нормали В ТОЧКЕ ВЕРШИНЫ: нормаль по узлу `gradient_node`
+ * постоянна в пределах ячейки, а на стыке среза и грани тела её направление
+ * скачет на десятки градусов — в кадре это «воксельные» квадраты затенения на
+ * геометрически правильной поверхности. */
+float at_f(SdfDesc d, uint base, vec3 n) {
     ivec3 dm = sdf_dims(d);
-    ivec3 c = clamp(n - d.lo_dims.xyz, ivec3(0), dm - ivec3(1));
-    ivec3 xp = clamp(c + ivec3(1, 0, 0), ivec3(0), dm - ivec3(1));
-    ivec3 xm = clamp(c - ivec3(1, 0, 0), ivec3(0), dm - ivec3(1));
-    ivec3 yp = clamp(c + ivec3(0, 1, 0), ivec3(0), dm - ivec3(1));
-    ivec3 ym = clamp(c - ivec3(0, 1, 0), ivec3(0), dm - ivec3(1));
-    ivec3 zp = clamp(c + ivec3(0, 0, 1), ivec3(0), dm - ivec3(1));
-    ivec3 zm = clamp(c - ivec3(0, 0, 1), ivec3(0), dm - ivec3(1));
-    uint sy = uint(dm.x) * uint(dm.y);
-    float gx = vals[base + uint(xp.z) * sy + uint(xp.y) * uint(dm.x) + uint(xp.x)]
-             - vals[base + uint(xm.z) * sy + uint(xm.y) * uint(dm.x) + uint(xm.x)];
-    float gy = vals[base + uint(yp.z) * sy + uint(yp.y) * uint(dm.x) + uint(yp.x)]
-             - vals[base + uint(ym.z) * sy + uint(ym.y) * uint(dm.x) + uint(ym.x)];
-    float gz = vals[base + uint(zp.z) * sy + uint(zp.y) * uint(dm.x) + uint(zp.x)]
-             - vals[base + uint(zm.z) * sy + uint(zm.y) * uint(dm.x) + uint(zm.x)];
+    vec3 rel = n - vec3(d.lo_dims.xyz);
+    vec3 fl = floor(rel);
+    vec3 t = rel - fl;
+    /* `at_node` принимает АБСОЛЮТНЫЕ узлы и сам вычитает lo — поэтому сюда
+     * возвращаем абсолютный индекс, иначе lo вычитается дважды. */
+    ivec3 i = ivec3(fl) + d.lo_dims.xyz;
+    float v000 = at_node(d, base, i + ivec3(0, 0, 0));
+    float v100 = at_node(d, base, i + ivec3(1, 0, 0));
+    float v010 = at_node(d, base, i + ivec3(0, 1, 0));
+    float v110 = at_node(d, base, i + ivec3(1, 1, 0));
+    float v001 = at_node(d, base, i + ivec3(0, 0, 1));
+    float v101 = at_node(d, base, i + ivec3(1, 0, 1));
+    float v011 = at_node(d, base, i + ivec3(0, 1, 1));
+    float v111 = at_node(d, base, i + ivec3(1, 1, 1));
+    float a = mix(mix(v000, v100, t.x), mix(v010, v110, t.x), t.y);
+    float c = mix(mix(v001, v101, t.x), mix(v011, v111, t.x), t.y);
+    return mix(a, c, t.z);
+}
+
+/* Градиент поля в дробной точке — ровно как `NodeField::gradient` на CPU
+ * (центральные разности с шагом пол-узла по трилинейной выборке). Так нормаль
+ * GPU совпадает с нормалью CPU-мешера, а не «одна на ячейку». */
+vec3 gradient_at(SdfDesc d, uint base, vec3 pn) {
+    const float h = 0.5;
+    float gx = at_f(d, base, pn + vec3(h, 0.0, 0.0)) - at_f(d, base, pn - vec3(h, 0.0, 0.0));
+    float gy = at_f(d, base, pn + vec3(0.0, h, 0.0)) - at_f(d, base, pn - vec3(0.0, h, 0.0));
+    float gz = at_f(d, base, pn + vec3(0.0, 0.0, h)) - at_f(d, base, pn - vec3(0.0, 0.0, h));
     return vec3(gx, gy, gz);
 }
 
-/* Одна вершина меша: номер слота, позиция в системе тела, нормаль. */
+/* Нормаль в точке вершины (pw — метры в системе тела, как pos[] ячейки). */
+vec3 normal_at(SdfDesc d, uint base, vec3 pw) {
+    vec3 pn = (pw - d.shift.xyz) / max(d.step_pad.x, 1e-9);
+    vec3 g = gradient_at(d, base, pn);
+    float l2 = dot(g, g);
+    if (l2 < 1e-24) return vec3(0.0);   /* вырожденный: решает геометрия */
+    return g / sqrt(l2);
+}
+
+/* Одна вершина меша: номер слота В ОКНЕ, позиция в системе тела, нормаль. */
 void put_vertex(uint slot, vec3 p, vec3 n, uint at) {
     uint o = (slot * MAX_VERTS + at) * 6u;
     vtx[o + 0u] = p.x;
@@ -87,8 +117,10 @@ void put_vertex(uint slot, vec3 p, vec3 n, uint at) {
 
 /* Индексы хранят ГЛОБАЛЬНЫЙ номер вершины: firstIndex рисует с начала слота,
  * vertexOffset = 0, поэтому значение индекса — адрес вершины в буфере. */
-void put_tri(uint slot, uint at) {
-    uint g = slot * MAX_VERTS + at;
+void put_tri(uint slot, uint gslot, uint at) {
+    /* Индексы хранят ГЛОБАЛЬНЫЙ номер вершины: firstIndex рисует с начала
+     * слота, поэтому база — номер слота ВО ВСЁМ пуле (не в окне). */
+    uint g = gslot * MAX_VERTS + at;
     idx[g + 0u] = g + 0u;
     idx[g + 1u] = g + 1u;
     idx[g + 2u] = g + 2u;
@@ -103,40 +135,73 @@ void put_tri(uint slot, uint at) {
  * вывернутым. На плите таких было 5100 из 23268 (22%): знаковый объём меша
  * взаимно уничтожался (шар r=1: 0.688 вместо 4.16), а нормали у двух вершин
  * принадлежали соседним — отсюда «изъеденная» поверхность. */
-void emit_tri(uint slot, vec3 pa, vec3 pb, vec3 pc, vec3 cen_in,
-              SdfDesc d, uint base, ivec3 na, ivec3 nb, ivec3 nc) {
-    vec3 n = cross(pb - pa, pc - pa);
-    vec3 mid = (pa + pb + pc) / 3.0 - cen_in;
+void emit_tri(uint slot, uint gslot, vec3 va, vec3 vb, vec3 vc, vec3 cen_in,
+              SdfDesc d, uint base) {
+    vec3 n = cross(vb - va, vc - va);
+    vec3 mid = (va + vb + vc) / 3.0 - cen_in;
     /* счётчик индексов двигаем ДО записи (нужна атомарная выдача слота), но
      * при переполнении возвращаем его назад: иначе окно по indirect-команде
      * прочитает неинициализированные вершины (иголки из нулевых позиций). */
     uint at = atomicAdd(cmd[slot * 5u], 3u);
     if (at + 3u > MAX_VERTS) {
         atomicAdd(cmd[slot * 5u], 0xFFFFFFFDu);   /* −3 */
+        /* Счётчик ОТБРОШЕННЫХ треугольников — в слово firstInstance этой же
+         * indirect-команды (хост держит его нулём, а диагностику заказывает
+         * флагом `pc.hi.w & 4`; см. `build_meshes`). Без счётчика переполнение
+         * слота выглядит просто «недорисованной поверхностью» — молчаливой
+         * потерей геометрии. */
+        if ((uint(pc.hi.w) & 4u) != 0u) atomicAdd(cmd[slot * 5u + 4u], 1u);
         return;
     }
     bool flip = dot(n, mid) < 0.0;
-    vec3 ga = normalize(gradient_node(d, base, na) + vec3(1e-9));
-    vec3 gb = normalize(gradient_node(d, base, nb) + vec3(1e-9));
-    vec3 gc = normalize(gradient_node(d, base, nc) + vec3(1e-9));
-    if (flip) {
-        put_vertex(slot, pa, ga, at + 0u);
-        put_vertex(slot, pc, gc, at + 1u);
-        put_vertex(slot, pb, gb, at + 2u);
-    } else {
-        put_vertex(slot, pa, ga, at + 0u);
-        put_vertex(slot, pb, gb, at + 1u);
-        put_vertex(slot, pc, gc, at + 2u);
+    /* НОРМАЛЬ — В ТОЧКЕ ВЕРШИНЫ: градиент поля, как у CPU-мешера. Раньше она
+     * бралась в узле `kn` (градиент «на воксель»), и на стыке среза с гранью
+     * тела направление скакало на десятки градусов (p99 67–91°, до 162° —
+     * то есть вывернутые): поверхность была верной, а затенение — квадратами. */
+    vec3 ga = normal_at(d, base, va);
+    vec3 gb = normal_at(d, base, vb);
+    vec3 gc = normal_at(d, base, vc);
+    /* Вырожденный градиент (плоское поле/край) — берём нормаль грани. */
+    if (dot(ga, ga) < 0.5) ga = vec3(0.0);
+    if (dot(gb, gb) < 0.5) gb = vec3(0.0);
+    if (dot(gc, gc) < 0.5) gc = vec3(0.0);
+    /* Геометрическая нормаль ПОСЛЕ выбора обхода — по ней же ориентируем
+     * нормали вершин: ни одна не может смотреть внутрь треугольника. */
+    vec3 gn = flip ? cross(vc - va, vb - va) : n;
+    float gl = dot(gn, gn);
+    if (gl > 1e-20) {
+        gn *= inversesqrt(gl);
+        if (dot(ga, gn) < 0.0) ga = -ga;
+        if (dot(gb, gn) < 0.0) gb = -gb;
+        if (dot(gc, gn) < 0.0) gc = -gc;
+        if (dot(ga, ga) < 0.5) ga = gn;
+        if (dot(gb, gb) < 0.5) gb = gn;
+        if (dot(gc, gc) < 0.5) gc = gn;
     }
-    put_tri(slot, at);
+    if (flip) {
+        put_vertex(slot, va, ga, at + 0u);
+        put_vertex(slot, vc, gc, at + 1u);
+        put_vertex(slot, vb, gb, at + 2u);
+    } else {
+        put_vertex(slot, va, ga, at + 0u);
+        put_vertex(slot, vb, gb, at + 1u);
+        put_vertex(slot, vc, gc, at + 2u);
+    }
+    put_tri(slot, gslot, at);
 }
 
 void main() {
-    uint slot = gl_WorkGroupID.y;
+    /* ОКНО ДЕСКРИПТОРА: буферы вершин/индексов/команд связаны куском на
+     * `chunk` слотов (иначе диапазон > maxStorageBufferRange, см.
+     * `build_meshes`). `s` — индекс ВНУТРИ окна, `slot` — глобальный номер
+     * тела; база окна приезжает в `pc.grid.x` (в остальных проходах там
+     * лежит nx, марчингу он не нужен). */
+    uint s = gl_WorkGroupID.y;
+    uint slot = s + uint(pc.grid.x);
     if (slot >= uint(pc.grid.w)) return;
     SdfDesc d = descs[slot];
     if (!sdf_has_field(d)) return;
-    uint base = slot * 65536u;   /* SDF_STRIDE */
+    uint base = slot * SDF_STRIDE;
     ivec3 dm = sdf_dims(d);
     ivec3 flo = d.lo_dims.xyz;
     ivec3 fhi = flo + dm - ivec3(1);
@@ -231,7 +296,7 @@ void main() {
         for (int q = 0; q < nin; q++) cen_in += pos[inside[q]] / float(nin);
 
         if (np == 3) {
-            emit_tri(slot, pts[0], pts[1], pts[2], cen_in, d, base, kn[0], kn[1], kn[2]);
+            emit_tri(s, slot, pts[0], pts[1], pts[2], cen_in, d, base);
         } else if (np == 4) {
             /* Порядок обхода — по углу вокруг нормали (как `order.sort_by` на
              * CPU): иначе на четырёх точках получается «бабочка». */
@@ -278,8 +343,8 @@ void main() {
             }
             vec3 rp[4];
             for (int q = 0; q < 4; q++) rp[q] = sp[(best + q) & 3];
-            emit_tri(slot, rp[0], rp[1], rp[2], cen_in, d, base, sa[best], sa[(best + 1) & 3], sa[(best + 2) & 3]);
-            emit_tri(slot, rp[0], rp[2], rp[3], cen_in, d, base, sa[best], sa[(best + 2) & 3], sa[(best + 3) & 3]);
+            emit_tri(s, slot, rp[0], rp[1], rp[2], cen_in, d, base);
+            emit_tri(s, slot, rp[0], rp[2], rp[3], cen_in, d, base);
         }
     }
 }
