@@ -112,6 +112,33 @@ fn main() {
             "РАСХОЖДЕНИЕ"
         }
     );
+    /* Сверка по частям: счётчики и дефект, GPU против CPU (по убыванию узлов). */
+    {
+        let mut gv: Vec<(usize, f32, f32)> = g.parts.iter().map(|p| (p.count, p.defect, p.frac)).collect();
+        gv.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut cv: Vec<(usize, f32, f32)> = cpu
+            .iter()
+            .map(|p| {
+                let m = {
+                    let part: Vec<u32> = p
+                        .label_map
+                        .iter()
+                        .map(|l| if *l == p.id { 0 } else { u32::MAX })
+                        .collect();
+                    convex::measure(&f, &part, 1)[0]
+                };
+                (p.count, m.defect, m.frac)
+            })
+            .collect();
+        cv.sort_by(|a, b| b.0.cmp(&a.0));
+        println!(
+            "выборка поверхности: GPU {} / CPU {}",
+            g.samples,
+            convex::sample_len(&f)
+        );
+        println!("части (узлы, дефект, доля): GPU {:?}", &gv[..gv.len().min(6)]);
+        println!("части (узлы, дефект, доля): CPU {:?}", &cv[..cv.len().min(6)]);
+    }
     /* Разбивка по частям: центры и счётчики — то, что читает хост. */
     for (i, p) in g.parts.iter().enumerate() {
         println!(

@@ -82,6 +82,8 @@ pub struct GpuConvex {
     pub step: f32,
     /// Номер части на узел (по запросу).
     pub labels: Vec<u32>,
+    /// Сколько поверхностных узлов попало в выборку замера.
+    pub samples: usize,
 }
 
 /// Часть тела: свои габарит и центр (центр масс по узлам), плюс карта меток
@@ -182,6 +184,28 @@ pub struct PartMeta {
     pub frac: f32,
     /// Сколько поверхностных узлов попало в замер.
     pub surface: usize,
+}
+
+/// Длина выборки поверхностных узлов — та же, что строит `convex.comp` (mode 10).
+/// Нужна для сверки с устройством: разное число выборок = разное решение.
+pub fn sample_len(f: &NodeField) -> usize {
+    let stride = sample_stride(f.val.len());
+    let (nx, ny) = (f.dims[0], f.dims[1]);
+    let mut n = 0;
+    for i in 0..f.val.len() {
+        let v = f.val[i];
+        if v >= 0.0 || v < -SURFACE_BAND {
+            continue;
+        }
+        let x = i % nx;
+        let y = (i / nx) % ny;
+        let z = i / (nx * ny);
+        if (x / stride + 3 * (y / stride) + 7 * (z / stride)) % 32 != 0 {
+            continue;
+        }
+        n += 1;
+    }
+    n
 }
 
 /// Шаг выборки узлов: тот же, что на устройстве (`stride = sqrt(n)/64`).

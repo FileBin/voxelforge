@@ -4106,6 +4106,7 @@ impl GpuSim {
             ms: t0.elapsed().as_secs_f32() * 1e3,
             step: f.step,
             labels,
+            samples: glob[6] as usize,
         };
         unsafe {
             for b in bufs {
