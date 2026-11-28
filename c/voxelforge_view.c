@@ -163,6 +163,12 @@ struct vf_view {
     uint64_t tl_wait;   /* значение такта, на котором стоит банк */
     uint64_t tl_value;  /* сколько кадров отмечено (значение своего таймлайна) */
     uint32_t bank;      /* какой банк читает этот кадр */
+    /* Есть ли ЧТО читать: `vf_view_tick_ready` вызывается КАЖДЫЙ кадр, и
+     * value == 0 значит «публикации ещё нет». Тогда банк не читается вовсе
+     * (пустая сцена), а не «ждём таймлайн на нуле» — ожидание нуля на Vulkan
+     * не ждёт ничего, и кадр рисовал недозалитый банк (невидимый куб на
+     * холодном старте). Одна очередь — всегда 1. */
+    int tl_ready;
     int recording;
     uint32_t cur_img;
 
@@ -713,6 +719,10 @@ vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *tit
     }
     vf_view *v = calloc(1, sizeof(vf_view));
     v->core = core;
+    /* Пока окно не знает о двух очередях (таймлайнов нет), кадр читает буфер
+     * физики напрямую и «готов» всегда. Двухочередной режим сбросит это в
+     * `vf_view_tick_ready`, как только получит значение публикации. */
+    v->tl_ready = 1;
     v->shader_dir = shader_dir;
     /* Девайс, очередь и семейство — ядра. Ядро уже создало instance с
      * расширениями окна (vf_init_ext), поэтому surface делается на нём же:
@@ -1296,10 +1306,24 @@ void vf_view_timelines(vf_view *v, void *tick_sem, void *frame_sem) {
 }
 
 /* Кадр читает банк, опубликованный тактом `value`: ждать его на GPU (обычно
- * уже выполнено — такт публикует на такт раньше). */
+ * уже выполнено — такт публикует на такт раньше).
+ *
+ * Вызывать КАЖДЫЙ кадр: значение может появиться в любой момент (первый такт
+ * приходит через период физики, а окно уже рисует). Однократной защёлки быть
+ * не должно — именно она оставляла окно на значении 0, и кадр читал банк, в
+ * который ещё никто не писал. value == 0 — публикации нет: банк не читается
+ * (пустая сцена), ждать нечего. */
 void vf_view_tick_ready(vf_view *v, uint64_t value, uint32_t bank) {
     if (!v) return;
-    v->tl_wait = v->tl_tick ? value : 0;
+    if (!v->tl_tick) {
+        /* Одна очередь: кадр читает буфер физики напрямую, ждать нечего. */
+        v->tl_wait = 0;
+        v->tl_ready = 1;
+        v->bank = bank;
+        return;
+    }
+    v->tl_wait = value;
+    v->tl_ready = value > 0;
     v->bank = bank;
 }
 
@@ -1343,6 +1367,10 @@ int32_t vf_view_add_gpu_mesh(vf_view *v, void *vbuf, void *ibuf, void *indirect,
 
 void vf_view_draw(vf_view *v, int32_t mesh, uint32_t body, float alpha, const float *tint) {
     if (!v->recording || mesh < 0 || mesh >= v->n_shapes) return;
+    /* Публикации ещё нет (value == 0): банк не читается — пропускаем меши.
+     * Кадр всё равно отправляется (clear + оверлей), сцена пустая до первой
+     * публикации, а не мусор из недозалитого банка. */
+    if (v->tl_tick && !v->tl_ready) return;
     gpu_shape *g = &v->shapes[mesh];
     if (g->is_lines) return;
     vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_mesh);
@@ -1868,8 +1896,10 @@ void vf_view_end(vf_view *v) {
     if (sres != VK_SUCCESS) return;
     if (tl_on) {
         /* Кадр читает этот банк на значении tl_value: такт ждёт его, прежде
-         * чем писать в этот банк снова. */
-        vf_note_bank_read(v->core, v->bank, v->tl_value);
+         * чем писать в этот банк снова. Пока публикации нет, банк НЕ читался
+         * (меши пропущены) — отмечать прочтение нельзя: такт тогда решил бы,
+         * что перезаписывает свободный банк. */
+        if (v->tl_ready) vf_note_bank_read(v->core, v->bank, v->tl_value);
     }
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;

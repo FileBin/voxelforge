@@ -867,7 +867,8 @@ fn main() {
     /* Две очереди (VF_SPLIT=1): окно ждёт тактовый таймлайн на значении
      * опубликованного банка и сигналит кадровый — по нему такт понимает,
      * что банк прочитан и его можно писать снова. */
-    if live.gpu.queues().4 {
+    let split_mode = live.gpu.queues().4;
+    if split_mode {
         unsafe {
             vf_view_timelines(
                 view,
@@ -1165,21 +1166,39 @@ fn main() {
             }
         }
 
-        if out.body_buf != 0
-            && (out.body_buf != seen_body_buf || out.pub_tick != seen_pub_tick)
-        {
-            seen_body_buf = out.body_buf;
-            seen_pub_tick = out.pub_tick;
+        /* Публикация спрашивается КАЖДЫЙ кадр, без однократной защёлки: значение
+         * может появиться в любой момент (первый такт — через период физики,
+         * а окно уже рисует), и до него окно обязано НЕ читать банк. Раньше
+         * вызов стоял под «значение изменилось» — окно один раз получало ноль
+         * и оставалось на банке, в который никто не писал. */
+        if out.body_buf != 0 {
+            let rebound = out.body_buf != seen_body_buf || out.pub_tick != seen_pub_tick;
             unsafe {
-                vf_view_set_bodies(
-                    view,
-                    seen_body_buf as usize as *mut c_void,
-                    voxelforge_world::sim::MAX_BODIES as u32,
-                );
+                if rebound {
+                    vf_view_set_bodies(
+                        view,
+                        out.body_buf as usize as *mut c_void,
+                        voxelforge_world::sim::MAX_BODIES as u32,
+                    );
+                }
                 /* Ждать — значение таймлайна, а не номер такта: номер
                  * считает публикации, значение — submit'ы (разные числа). */
                 vf_view_tick_ready(view, out.pub_value, out.pub_bank);
             };
+            seen_body_buf = out.body_buf;
+            seen_pub_tick = out.pub_tick;
+        }
+        /* Холодный старт: что получил ПЕРВЫЙ кадр окна. В двух очередях номер
+         * публикации и значение таймлайна обязаны быть не нулевыми — иначе
+         * кадр не читает банк (пустая сцена до первого такта). */
+        if frame_no == 0 {
+            println!(
+                "[start] кадр 1: публикация {}, значение таймлайна {}, банк {}, очередей: {}",
+                out.pub_tick,
+                out.pub_value,
+                out.pub_bank,
+                if split_mode { "две" } else { "одна" }
+            );
         }
 
         // новые формы (появились осколки) — залить в окно
