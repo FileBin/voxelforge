@@ -95,21 +95,34 @@ void put_tri(uint slot, uint at) {
 }
 
 /* Треугольник с обходом «наружу»: нормаль против направления к центроиду
- * внутренних углов тета (как `emit` в march_tet). */
+ * внутренних углов тета (как `emit` в march_tet).
+ *
+ * ВАЖНО: при развороте порядка меняются местами И ПОЗИЦИИ, и нормали. Раньше
+ * здесь менялись только нормали — геометрический обход оставался прежним, и
+ * треугольник, у которого `cross(b−a, c−a)` смотрел внутрь, рисовался
+ * вывернутым. На плите таких было 5100 из 23268 (22%): знаковый объём меша
+ * взаимно уничтожался (шар r=1: 0.688 вместо 4.16), а нормали у двух вершин
+ * принадлежали соседним — отсюда «изъеденная» поверхность. */
 void emit_tri(uint slot, vec3 pa, vec3 pb, vec3 pc, vec3 cen_in,
               SdfDesc d, uint base, ivec3 na, ivec3 nb, ivec3 nc) {
     vec3 n = cross(pb - pa, pc - pa);
     vec3 mid = (pa + pb + pc) / 3.0 - cen_in;
+    /* счётчик индексов двигаем ДО записи (нужна атомарная выдача слота), но
+     * при переполнении возвращаем его назад: иначе окно по indirect-команде
+     * прочитает неинициализированные вершины (иголки из нулевых позиций). */
     uint at = atomicAdd(cmd[slot * 5u], 3u);
-    if (at + 3u > MAX_VERTS) return;
+    if (at + 3u > MAX_VERTS) {
+        atomicAdd(cmd[slot * 5u], 0xFFFFFFFDu);   /* −3 */
+        return;
+    }
     bool flip = dot(n, mid) < 0.0;
     vec3 ga = normalize(gradient_node(d, base, na) + vec3(1e-9));
     vec3 gb = normalize(gradient_node(d, base, nb) + vec3(1e-9));
     vec3 gc = normalize(gradient_node(d, base, nc) + vec3(1e-9));
     if (flip) {
         put_vertex(slot, pa, ga, at + 0u);
-        put_vertex(slot, pb, gc, at + 1u);
-        put_vertex(slot, pc, gb, at + 2u);
+        put_vertex(slot, pc, gc, at + 1u);
+        put_vertex(slot, pb, gb, at + 2u);
     } else {
         put_vertex(slot, pa, ga, at + 0u);
         put_vertex(slot, pb, gb, at + 1u);
@@ -185,9 +198,16 @@ void main() {
                 if (val[b] < 0.0) continue;
                 float tt = val[a] / (val[a] - val[b]);
                 pts[np] = mix(pos[a], pos[b], tt);
-                /* канонический порядок пары — чтобы у соседей совпадало */
-                if ((a < b)) { ka[np] = nodes[a]; kb[np] = nodes[b]; kn[np] = nodes[a]; }
-                else { ka[np] = nodes[b]; kb[np] = nodes[a]; kn[np] = nodes[b]; }
+                /* канонический порядок пары — по НОМЕРАМ УЗЛОВ (x,y,z
+                 * лексикографически, как `pack()` на CPU), а НЕ по номеру
+                 * угла тета: один и тот же отрезок у соседних тетов имеет
+                 * разные номера углов, и ключи выходили разными. */
+                ivec3 na2 = nodes[a];
+                ivec3 nb2 = nodes[b];
+                bool ltn = (na2.x < nb2.x) || (na2.x == nb2.x && (na2.y < nb2.y
+                        || (na2.y == nb2.y && na2.z < nb2.z)));
+                if (ltn) { ka[np] = na2; kb[np] = nb2; kn[np] = na2; }
+                else     { ka[np] = nb2; kb[np] = na2; kn[np] = nb2; }
                 np++;
             }
         }
@@ -241,20 +261,25 @@ void main() {
                 sp[q] = pts[ord[q]];
                 sa[q] = kn[ord[q]];
             }
-            /* диагональ — по НОМЕРАМ вершин, а не по порядку обхода: соседний
+            /* диагональ — по НОМЕРАМ УЗЛОВ, а не по порядку обхода: соседний
              * тет режет ту же грань с другой вершины, и «по порядку» даёт
              * другую диагональ — щель между тетами. */
-            /* ключ — пара узлов, как pack() на CPU: сравниваем лексикографически */
-            bool d02 = (sa[0].x < sa[2].x)
-                    || (sa[0].x == sa[2].x && (sa[0].y < sa[2].y
-                    || (sa[0].y == sa[2].y && sa[0].z < sa[2].z)));
-            if (d02) {
-                emit_tri(slot, sp[0], sp[1], sp[2], cen_in, d, base, sa[0], sa[1], sa[2]);
-                emit_tri(slot, sp[0], sp[2], sp[3], cen_in, d, base, sa[0], sa[2], sa[3]);
-            } else {
-                emit_tri(slot, sp[0], sp[1], sp[3], cen_in, d, base, sa[0], sa[1], sa[3]);
-                emit_tri(slot, sp[1], sp[2], sp[3], cen_in, d, base, sa[1], sa[2], sa[3]);
+            /* Поворот цикла к МИНИМАЛЬНОМУ ключу ребра (каноническая пара узлов,
+             * как `pack()` на CPU). Правило обязано быть ИНВАРИАНТНО к тому, с
+             * какой вершины начат обход, иначе две стороны одной грани выберут
+             * разные диагонали. Ровно это же правило стоит в `march_tet`. */
+            int best = 0;
+            for (int q = 1; q < 4; q++) {
+                ivec3 x = sa[q];
+                ivec3 y = sa[best];
+                bool lt = (x.x < y.x) || (x.x == y.x && (x.y < y.y
+                        || (x.y == y.y && x.z < y.z)));
+                if (lt) best = q;
             }
+            vec3 rp[4];
+            for (int q = 0; q < 4; q++) rp[q] = sp[(best + q) & 3];
+            emit_tri(slot, rp[0], rp[1], rp[2], cen_in, d, base, sa[best], sa[(best + 1) & 3], sa[(best + 2) & 3]);
+            emit_tri(slot, rp[0], rp[2], rp[3], cen_in, d, base, sa[best], sa[(best + 2) & 3], sa[(best + 3) & 3]);
         }
     }
 }
