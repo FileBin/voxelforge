@@ -1888,13 +1888,14 @@ void vf_view_end(vf_view *v) {
                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
     VkSemaphore tl_ss[2] = {done, v->tl_frame};
     uint64_t tl_wv[2] = {0, v->tl_wait}; /* у бинарного значение игнорируется */
-    uint64_t tl_sv[2] = {0, v->tl_value + 1};
+    uint64_t tl_sv[2] = {0, 0};
     VkTimelineSemaphoreSubmitInfo tsi = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     int tl_on = v->tl_tick != NULL && v->tl_frame != NULL;
     if (tl_on) {
         v->tl_value++;
-        tsi.waitSemaphoreValueCount = 2;
-        tsi.pWaitSemaphoreValues = tl_wv;
+        /* Сигналим ровно то значение, которым отмечаем прочтение банка
+         * (vf_note_bank_read ниже): такт ждёт его, и разойтись они не должны. */
+        tl_sv[1] = v->tl_value;
         tsi.signalSemaphoreValueCount = 2;
         tsi.pSignalSemaphoreValues = tl_sv;
         si.pNext = &tsi;
@@ -1903,6 +1904,11 @@ void vf_view_end(vf_view *v) {
             si.pWaitSemaphores = tl_ws;
             si.pWaitDstStageMask = tl_wss;
         }
+        /* Значений ровно столько, сколько семафоров в ожидании: с публикацией
+         * (tl_wait != 0) — два, без неё — один бинарный. Лишнее значение в
+         * pWaitSemaphoreValues — нарушение VUID-…-waitSemaphoreValueCount-03240. */
+        tsi.waitSemaphoreValueCount = si.waitSemaphoreCount;
+        tsi.pWaitSemaphoreValues = tl_wv;
         si.signalSemaphoreCount = 2;
         si.pSignalSemaphores = tl_ss;
     }

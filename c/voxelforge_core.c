@@ -529,7 +529,12 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = nqci;
     dci.pQueueCreateInfos = qci;
-    if (c->split) dci.pNext = &f12;
+    /* timelineSemaphore просим ВСЕГДА, а не только при двух очередях:
+     * таймлайн-семафоры потоков создаются в обеих конфигурациях (в одной они
+     * просто не участвуют в submit). Создать такой семафор, не включив фичу, —
+     * прямое нарушение VUID-VkSemaphoreTypeCreateInfo-timelineSemaphore-03252;
+     * поведение драйвера на этом пути не определено. */
+    dci.pNext = &f12;
     const char *dev_ext[1] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     if (windowed) {
         dci.enabledExtensionCount = 1;

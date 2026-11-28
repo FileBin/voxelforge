@@ -6,10 +6,16 @@ LAYER=/nix/store/2p3ff6vbl8i2gyf2zvickc48k7hm9x0k-vulkan-validation-layers-1.4.3
 export VK_LAYER_PATH="$LAYER/share/vulkan/explicit_layer.d"
 export LD_LIBRARY_PATH="$LAYER/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export VF_VALIDATION=1
-# Best practices + core; GPU-AV включается отдельно (VF_GPUAV=1) — он тяжёлый.
-export VK_LAYER_ENABLES="${VK_LAYER_ENABLES:-VALIDATION_CHECK_CORE,VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT}"
+# sync-валидация: `validate_sync` — единственный ключ, который понимает слой
+# 1.4.x (старые токены VALIDATION_CHECK_* и
+# VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT объявлены
+# устаревшими). Best practices — отдельно, он шумит на каждом кадре.
+export VK_LAYER_ENABLES="${VK_LAYER_ENABLES:-validate_core=true,validate_sync=true}"
+if [ -n "${VF_BP:-}" ]; then
+  export VK_LAYER_ENABLES="validate_core=true,validate_sync=true,validate_best_practices=true"
+fi
 if [ -n "${VF_GPUAV:-}" ]; then
-  export VK_LAYER_ENABLES="VALIDATION_CHECK_CORE,VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT,VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT"
+  export VK_LAYER_ENABLES="validate_core=true,validate_sync=true,validate_gpu_assisted=true"
 fi
 export VF_SHADERS="${VF_SHADERS:-$(cd "$(dirname "$0")/.." && pwd)/spv}"
 [ -n "${3:-}" ] && export VK_ICD_FILENAMES="$3"
