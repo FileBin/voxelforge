@@ -45,10 +45,18 @@ layout(std430, binding = 2) buffer Meta { uint meta[]; };  // 16 слов на �
 layout(std430, binding = 3) buffer Glob { uint glob[]; };  // [0] k, [1] раундов, [2] резов
 layout(std430, binding = 4) buffer Stage { uint stage[]; }; // обмен с хостом (заливка и выгрузка)
 layout(std430, binding = 5) buffer List { uint list[]; };   // выборка поверхностных узлов
+/* ТАБЛИЦА ЧАСТЕЙ для контактов (постоянная, на устройстве). Запись части —
+ * 4 vec4: габарит, счётчик, центр, служебное (см. `parts_record` в
+ * sdf_contact.comp). Строка на часть: (слот * MAX_PARTS + часть) * 4. */
+layout(std430, binding = 6) buffer PartsT { vec4 ptab[]; };
+/* Число частей тела по слоту: 0 — разложения нет, тело считается ОДНОЙ
+ * частью во весь свой габарит (см. `sdf_pairs_parts.comp`). */
+layout(std430, binding = 7) buffer PartCnt { uint pcnt[]; };
 
 layout(push_constant) uniform PC {
-    uvec4 grid; // nx, ny, nz, всего узлов
-    uvec4 par;  // режим, k (частей), шаг выборки, запас
+    uvec4 grid;    // nx, ny, nz, всего узлов
+    uvec4 par;     // режим, k (частей), шаг выборки, запас
+    uvec4 lo_slot; // lo поля (xyz, индексы узлов АБСОЛЮТНЫЕ) и слот тела (w)
 } pc;
 
 const uint EMPTY = 0xFFFFFFFFu;
@@ -329,6 +337,58 @@ void main() {
          * единиц, поэтому описание части живёт в device-local. */
         if (gid < MAX_PARTS * 16u) {
             stage[gid] = meta[gid];
+        }
+        return;
+    }
+
+    if (mode == 11u) {
+        /* PUBLISH: описание части — в постоянную таблицу частей тела (слот
+         * `pc.lo_slot.w`). Одна нить на часть, без атомиков: таблицу читает
+         * широкий проход пар и контакт.
+         *
+         * Координаты — в УЗЛАХ и АБСОЛЮТНЫЕ (локальный индекс + lo поля): так
+         * контакт сразу пересекает габарит части с сеткой поля, а в метры
+         * переводит по шагу своего дескриптора. Габарит части — по ЗАНЯТЫМ
+         * узлам, поэтому он уже сетки поля: у осколка, чьё поле покрывает
+         * пустоту родителя, перебор контакта режется в разы. */
+        if (gid >= MAX_PARTS) {
+            return;
+        }
+        uint cnt = meta[midx(gid, M_COUNT)];
+        if (cnt == 0u) {
+            return;
+        }
+        /* lo — ЗНАКОВЫЕ индексы (могут быть отрицательными), поэтому читаем
+         * как int, а не как float от битов. */
+        vec3 lo_i = vec3(float(int(pc.lo_slot.x)), float(int(pc.lo_slot.y)),
+                         float(int(pc.lo_slot.z)));
+        vec3 bl = vec3(float(meta[midx(gid, M_LO + 0u)]), float(meta[midx(gid, M_LO + 1u)]),
+                       float(meta[midx(gid, M_LO + 2u)])) + lo_i;
+        vec3 bh = vec3(float(meta[midx(gid, M_HI + 0u)]), float(meta[midx(gid, M_HI + 1u)]),
+                       float(meta[midx(gid, M_HI + 2u)])) + lo_i;
+        /* Центр — ЦЕНТРОИД узлов части (суммы целые, деление точное), а не
+         * центр габарита: у Г-образной части они разные, и нормаль «от центра»
+         * в вырожденном случае берётся по центроиду. */
+        vec3 ctr = vec3(float(meta[midx(gid, M_SUM + 0u)]), float(meta[midx(gid, M_SUM + 1u)]),
+                        float(meta[midx(gid, M_SUM + 2u)])) / float(cnt) + lo_i;
+        /* Радиус описанной сферы вокруг центроида — по габариту (запас в один
+         * узел: поверхность лежит на полушаге от узла). */
+        float rad = 0.5 * length(bh - bl + vec3(1.0));
+        uint slot = pc.lo_slot.w;
+        uint base = (slot * MAX_PARTS + gid) * 4u;
+        ptab[base + 0u] = vec4(bl, rad);
+        ptab[base + 1u] = vec4(bh, float(cnt));
+        ptab[base + 2u] = vec4(ctr, 0.0);
+        ptab[base + 3u] = vec4(float(slot), float(gid), 0.0, 0.0);
+        return;
+    }
+
+    if (mode == 12u) {
+        /* PUBLISH_COUNT: число частей тела — в счётчик по слоту. 0 не ставим:
+         * счётчик обнуляет хост при заливке нового поля (сброс частичного
+         * разложения иначе оставил бы старые габариты у новых узлов). */
+        if (gid == 0u) {
+            pcnt[pc.lo_slot.w] = min(glob[0], MAX_PARTS);
         }
         return;
     }
