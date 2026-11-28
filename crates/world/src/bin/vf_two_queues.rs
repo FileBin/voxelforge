@@ -96,13 +96,20 @@ fn run(split: bool, shaders: &PathBuf, ticks: u32, frames_per_tick: u32) -> Run 
              · банк-физика {cold_diff:.9} м",
             bank.len()
         );
-        if cold_value == 0 || cold_tick == 0 {
-            println!("ВНИМАНИЕ: холодный старт — кадру нечего читать (публикации нет)");
-            std::process::exit(1);
-        }
-        if nonzero == 0 || cold_diff > 1e-6 || bank.is_empty() {
-            println!("ВНИМАНИЕ: холодный старт — банк пуст или не равен физике");
-            std::process::exit(1);
+        if cold_value == 0 || cold_tick == 0 || nonzero == 0 || cold_diff > 1e-6 || bank.is_empty() {
+            if std::env::var("VF_BANK_OLD").is_ok() {
+                /* A/B: флаг включает прежнее поведение ЦЕЛИКОМ, вместе с
+                 * холодным стартом. Ненулевой выход здесь был бы просьбой
+                 * «сравни старый баг со старым багом», поэтому печатаем и
+                 * продолжаем: таблица ниже всё равно нужна. */
+                println!(
+                    "[cold] VF_BANK_OLD=1 — прежнее поведение: на первом кадре публикации \
+                     нет, кадр не отправлен (ожидаемо, это и есть баг)"
+                );
+            } else {
+                println!("ВНИМАНИЕ: холодный старт — кадру нечего читать или банк пуст");
+                std::process::exit(1);
+            }
         }
     }
 
