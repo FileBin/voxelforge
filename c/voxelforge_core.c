@@ -197,6 +197,17 @@ static int vf_want_validation(void) {
     return v && v[0] && !(v[0] == '0' && v[1] == 0);
 }
 
+/* Синхронная валидация (data race / hazard на GPU). Отдельно от VF_VALIDATION:
+ * она дорога (слою надо вести историю доступов к памяти), но именно она ловит
+ * «кадр прочитал банк до публикации» и «слот кольца переиспользован под живым
+ * fence». Включается ТОЛЬКО через VkValidationFeaturesEXT: ключ
+ * `validate_sync` в VK_LAYER_ENABLES на слое 1.4.357 не срабатывает — слой
+ * принимает переменную и молчит, а проверка остаётся выключенной. */
+static int vf_want_sync_validation(void) {
+    const char *v = getenv("VF_VALIDATION_SYNC");
+    return v && v[0] && !(v[0] == '0' && v[1] == 0);
+}
+
 static int has_instance_layer(const char *name) {
     uint32_t n = 0;
     vkEnumerateInstanceLayerProperties(&n, NULL);
@@ -348,6 +359,16 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
     ici.ppEnabledExtensionNames = n_ext_all ? ext_all : NULL;
     ici.enabledLayerCount = n_lay;
     ici.ppEnabledLayerNames = n_lay ? lay : NULL;
+    /* sync-валидация — через фичи слоя, а не через его настройки окружения. */
+    VkValidationFeatureEnableEXT val_feat[1];
+    VkValidationFeaturesEXT vfeat = {VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
+    if (want_val && vf_want_sync_validation()) {
+        val_feat[0] = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
+        vfeat.enabledValidationFeatureCount = 1;
+        vfeat.pEnabledValidationFeatures = val_feat;
+        ici.pNext = &vfeat;
+        fprintf(stderr, "[validation] синхронная валидация включена (VkValidationFeaturesEXT)\n");
+    }
     if (vkCreateInstance(&ici, NULL, &c->instance) != VK_SUCCESS) {
         pthread_mutex_destroy(&c->lock);
         free(c);
