@@ -159,6 +159,9 @@ struct vf_ctx {
  * «было N, стало 0».
  * ------------------------------------------------------------------------- */
 static int g_vuid_errors;
+/* Слой валидации реально включён: тогда итог печатаем ВСЕГДА, даже нулевой —
+ * иначе «нет строки» неотличимо от «валидация не работала». */
+static int g_val_on;
 static int g_vuid_warns;
 static VkDebugUtilsMessengerEXT g_vuid_messenger;
 static PFN_vkDestroyDebugUtilsMessengerEXT g_vuid_destroy;
@@ -347,7 +350,9 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
     if (want_val) {
         lay[n_lay++] = "VK_LAYER_KHRONOS_validation";
         if (has_instance_ext("VK_EXT_debug_utils")) ext_all[n_ext_all++] = "VK_EXT_debug_utils";
-        fprintf(stderr, "[validation] слой VK_LAYER_KHRONOS_validation включён\n");
+        g_val_on = 1;
+        fprintf(stderr, "[validation] слой VK_LAYER_KHRONOS_validation включён%s\n",
+                vf_want_validation_sync() ? ", sync-проверки (VkValidationFeaturesEXT)" : "");
     } else if (vf_want_validation()) {
         fprintf(stderr, "[validation] VF_VALIDATION=1, но слой не найден в системе: "
                         "проверки API выключены\n");
@@ -669,7 +674,7 @@ void vf_shutdown(vf_ctx *c) {
         }
         vkDestroyInstance(c->instance, NULL);
     }
-    if (g_vuid_errors || g_vuid_warns) {
+    if (g_val_on) {
         fprintf(stderr, "[validation] итог: ошибок %d, предупреждений %d\n",
                 g_vuid_errors, g_vuid_warns);
     }
