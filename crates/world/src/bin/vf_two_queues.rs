@@ -68,6 +68,44 @@ fn run(split: bool, shaders: &PathBuf, ticks: u32, frames_per_tick: u32) -> Run 
         if split_ok { "две очереди" } else { "одна очередь" }
     );
 
+    /* ХОЛОДНЫЙ СТАРТ: ПЕРВЫЙ кадр до первого такта. Окно рисуется сразу
+     * после создания, такт приходит через период физики (50 мс) — кадру уже
+     * должно быть что читать. Проверяем ровно это: у публикации есть номер и
+     * значение таймлайна (>0), а банк содержит стартовое состояние, а не нули
+     * (раньше кадр до второго такта не отправлялся вовсе). */
+    if split_ok {
+        let (cold_tick, cold_bank) = live.gpu.published_bank();
+        let cold_value = live.gpu.published_value();
+        live.gpu.frame_submit(1.0, true);
+        let cold_ms = live.gpu.frame_ms;
+        let phys = live.gpu.read_bodies();
+        let bank = live.gpu.read_bank(cold_bank);
+        let mut cold_diff = 0.0f32;
+        for (p, q) in phys.iter().zip(bank.iter()) {
+            for k in 0..3 {
+                cold_diff = cold_diff.max((p.pos_r[k] - q.pos_r[k]).abs());
+            }
+        }
+        let nonzero = bank
+            .iter()
+            .filter(|b| b.pos_r[0] != 0.0 || b.pos_r[1] != 0.0 || b.pos_r[2] != 0.0)
+            .count();
+        println!(
+            "[cold] первый кадр до первого такта: публикация {cold_tick}, банк {cold_bank}, \
+             значение таймлайна {cold_value} · кадр {cold_ms:.3} мс · тел в банке {nonzero} из {} \
+             · банк-физика {cold_diff:.9} м",
+            bank.len()
+        );
+        if cold_value == 0 || cold_tick == 0 {
+            println!("ВНИМАНИЕ: холодный старт — кадру нечего читать (публикации нет)");
+            std::process::exit(1);
+        }
+        if nonzero == 0 || cold_diff > 1e-6 || bank.is_empty() {
+            println!("ВНИМАНИЕ: холодный старт — банк пуст или не равен физике");
+            std::process::exit(1);
+        }
+    }
+
     /* Два сценария.
      *
      * VF_FLY=1 — «свободный полёт»: снаряд идёт горизонтально вдали от плиты и

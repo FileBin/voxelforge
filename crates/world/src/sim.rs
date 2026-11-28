@@ -722,6 +722,59 @@ impl GpuSim {
         self.n
     }
 
+    /// A. Начальная публикация: первый кадр обязан иметь ЧТО читать.
+    ///
+    /// Такт публикует состояние в банк последним проходом, но первый такт
+    /// приходит не раньше, чем через период физики (20 Гц = 50 мс), а кадр
+    /// рисуется сразу. Пока публикации не было, `published = (0, 0)`:
+    /// headless-кадр вообще не отправлялся (`frame_submit` возвращал 0), а
+    /// окно ждало таймлайн на значении 0 — то есть НЕ ждало — и читало банк 0,
+    /// в который ещё никто не писал. На NVIDIA это и был невидимый куб до
+    /// первого раскола (на RADV «самолечилось», потому что банк 0 успевал
+    /// заполниться первым тактом).
+    ///
+    /// Здесь стартовое состояние копируется в банк синхронным submit'ом, и
+    /// публикация объявляется кадру сразу: `published_value` становится
+    /// значением таймлайна этого submit'а (>= 1), а не нулём.
+    ///
+    /// Банк 1, а не 0: номер публикации — 1, и первый настоящий такт
+    /// (публикация 2) пишет банк `2 % 2 = 0`. Кадр читает банк 1, такт пишет
+    /// банк 0 — разные буферы, гонки нет; пара и номер сходятся и дальше.
+    fn publish_initial(&mut self) {
+        let g_body = ((self.n as u32) + WG - 1) / WG;
+        let p = self.push(0.0, g_body);
+        let bufs = [self.bodies[0], self.bank[1]];
+        let mut d = VfDispatch {
+            pipeline: self.pipes[P_PUBLISH],
+            buffers: bufs.as_ptr() as *mut *mut c_void,
+            n_buffers: 2,
+            push: &p as *const Push as *const c_void,
+            push_bytes: 80,
+            groups: [g_body.max(1), 1, 1],
+            stage: P_PUBLISH as u32,
+        };
+        unsafe {
+            /* Синхронно (wait=1): к первому кадру банк уже дозалит, и кадру
+             * нечего ждать, кроме значения, которым этот submit сигналит. */
+            let st = vf_run_stream(
+                self.ctx,
+                &mut d,
+                1,
+                VF_STREAM_TICK,
+                std::ptr::null(),
+                0,
+                1,
+            );
+            check_status(st, "publish_initial");
+            let value = vf_stream_value(self.ctx, VF_STREAM_TICK);
+            self.publish_no = 1;
+            self.publish_value[1] = value;
+            self.published = (1, 1);
+            self.published_value = value;
+            self.tick_bank = (1, 1);
+        }
+    }
+
     /// Ёмкость буферов тел.
     pub fn capacity(&self) -> usize {
         self.cap
@@ -946,7 +999,7 @@ impl GpuSim {
             pipes.push(p);
         }
 
-        Self {
+        let mut me = Self {
             ctx,
             name,
             n,
@@ -1033,7 +1086,14 @@ impl GpuSim {
             frame_ms: 0.0,
             frame_submits: 0,
             frame_t0: std::time::Instant::now(),
+        };
+        /* Начальная публикация — ДО первого кадра: иначе кадру нечего читать
+         * (см. `publish_initial`). VF_BANK_OLD=1 — прежнее поведение целиком,
+         * вместе с холодным стартом: флаг остаётся для сверки «до/после». */
+        if me.split && std::env::var("VF_BANK_OLD").is_err() {
+            me.publish_initial();
         }
+        me
     }
 
     /// Включить/выключить сбор стадий (F3 в окне). Возвращает новое состояние.
@@ -1843,7 +1903,11 @@ impl GpuSim {
                     self.published = (prev, (prev % 2) as usize);
                     self.published_value = prev;
                 }
-            } else if pub_no >= 2 {
+            } else if pub_no >= 1 {
+                /* Достаточно ОДНОЙ публикации: начальная (`publish_initial`)
+                 * уже положила пару в банк, и кадру есть что читать с первого
+                 * кадра. Раньше здесь стояло `>= 2` — кадр до второго такта
+                 * не получал ничего. */
                 let prev = pub_no - 1;
                 let pb = (prev % 2) as usize;
                 self.published = (prev, pb);
