@@ -197,6 +197,9 @@
         # Живое окно: тот же движок плюс SDL3-слой и графические конвейеры.
         live = pkgs.rustPlatform.buildRustPackage {
           pname = "voxelforge-live";
+          /* Отпечаток сборки: в песочнице .git нет, поэтому хеш передаём
+           * отсюда — иначе окно печатает «commit unknown». */
+          VF_BUILD_COMMIT = self.dirtyShortRev or self.shortRev or "unknown";
           version = "0.0.0";
           src = pkgs.lib.cleanSourceWith {
             src = ./.; 

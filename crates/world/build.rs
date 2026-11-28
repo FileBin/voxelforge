@@ -9,12 +9,16 @@ use std::process::Command;
 fn main() {
     /* Отпечаток сборки: без него невозможно отличить «фикс не сработал» от
      * «запустился старый бинарь». Печатается в старте окна. */
+    /* В сборке Nix каталога .git нет (cleanSource), поэтому git-хеш получить
+     * нельзя — «unknown». Флейк передаёт хеш переменной окружения. */
+    let from_env = std::env::var("VF_BUILD_COMMIT").ok().filter(|s| !s.trim().is_empty());
     let git = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])
         .current_dir("../..")
         .output();
-    let commit = match git {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+    let commit = match (from_env, git) {
+        (Some(v), _) => v,
+        (None, Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         _ => "unknown".to_string(),
     };
     let dirty = Command::new("git")
