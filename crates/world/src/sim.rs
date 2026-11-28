@@ -3076,8 +3076,9 @@ impl GpuSim {
         (verts, i)
     }
 
-    /// Пары тел из широкого прохода SDF (диагностика: сколько их нашлось и
-    /// какие именно — если контактов нет, сразу видно, чья это вина).
+    /// Пары из широкого прохода SDF в УПАКОВАННОМ виде: (слот << 7) | часть.
+    /// Диагностика: сколько их нашлось и какие именно — если контактов нет,
+    /// сразу видно, чья это вина.
     pub fn read_sdf_pairs(&mut self) -> Vec<[u32; 2]> {
         let mut cnt = [0u32; 1];
         unsafe {
@@ -3103,6 +3104,56 @@ impl GpuSim {
             }
         }
         out.truncate(n);
+        out
+    }
+
+    /// Таблица частей и счётчики — для проб и сверки (в кадре не читается).
+    /// Возвращает по слоту: число частей и строки (габарит в УЗЛАХ, центроид,
+    /// радиус, счётчик узлов). Пустой список — частей нет (тело = одна часть).
+    pub fn read_parts(&mut self, slots: usize) -> Vec<(u32, Vec<([f32; 3], [f32; 3], [f32; 3], f32, f32)>)> {
+        let n = slots.min(MAX_BODIES);
+        let mut cnt = vec![0u32; MAX_BODIES];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.part_cnt,
+                    0,
+                    cnt.as_mut_ptr() as *mut c_void,
+                    MAX_BODIES * 4,
+                ),
+                "read part_cnt",
+            );
+        }
+        let mut words = vec![0f32; MAX_BODIES * PARTS_PER_BODY * PART_WORDS];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.part_tab,
+                    0,
+                    words.as_mut_ptr() as *mut c_void,
+                    words.len() * 4,
+                ),
+                "read part_tab",
+            );
+        }
+        let mut out = Vec::with_capacity(n);
+        for slot in 0..n {
+            let k = (cnt[slot] as usize).min(PARTS_PER_BODY);
+            let mut rows = Vec::with_capacity(k);
+            for p in 0..k {
+                let b = (slot * PARTS_PER_BODY + p) * PART_WORDS;
+                rows.push((
+                    [words[b], words[b + 1], words[b + 2]],
+                    [words[b + 4], words[b + 5], words[b + 6]],
+                    [words[b + 8], words[b + 9], words[b + 10]],
+                    words[b + 3],
+                    words[b + 7],
+                ));
+            }
+            out.push((cnt[slot], rows));
+        }
         out
     }
 
