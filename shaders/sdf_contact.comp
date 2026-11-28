@@ -516,6 +516,33 @@ void main() {
     if (w_in + w_sp < 0.5) return;
     bool use_in = w_in > 0.5;
     vec3 p0 = use_in ? c_in / w_in : c_sp / w_sp;
+    /* УТОЧНЕНИЕ ЦЕНТРА ПЯТНА — спуском к паре ближайших точек (4 шага).
+     *
+     * Среднее по УЗЛАМ смещено в толщу тела-затравки на полшага сетки: узлы
+     * лежат по одну сторону поверхности, а пара ближайших точек — на ней. На
+     * наклонной грани это искажает опорные плоскости (замер: глубина осколка
+     * 0.0592 вместо 0.0462, как на CPU-оракуле). Поэтому спуск делается ОДИН
+     * раз на пару, по центру пятна, а не по каждому узлу, как раньше: цена
+     * падает с ~500 выборок НА УЗЕЛ до ~500 на пару, точность восстанавливается. */
+    {
+        vec3 p = p0;
+        for (int it2 = 0; it2 < 4; it2++) {
+            vec3 na_s = world_to_node(A, da, p);
+            vec3 nb_t = world_to_node(B, db, p);
+            if (!in_grid(da, na_s) || !in_grid(db, nb_t)) break;
+            vec3 ga = qrot(A.quat, gradient_node(da, ia * SDF_STRIDE, na_s));
+            vec3 gb = qrot(B.quat, gradient_node(db, ib * SDF_STRIDE, nb_t));
+            float va = sample_node(da, ia * SDF_STRIDE, na_s) * da.step_pad.x;
+            float vb = sample_node(db, ib * SDF_STRIDE, nb_t) * db.step_pad.x;
+            vec3 d = 0.5 * (va * ga + vb * gb);
+            float lim = 0.5 * ds_step(da, db);
+            float len = length(d);
+            if (len > lim) d *= lim / len;
+            p -= d;
+            if (any(isnan(p)) || any(isinf(p))) break;
+        }
+        p0 = p;
+    }
 
     /* ИТЕРАЦИЯ «НОРМАЛЬ В СЕРЕДИНЕ ПЕРЕКРЫТИЯ»: нормаль в центре пятна →
      * опоры по ней → середина перекрытия → нормаль там. В толще пятна
