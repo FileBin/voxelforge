@@ -37,6 +37,201 @@ pub(crate) fn pack(n: Node) -> u64 {
         | ((n.2 as i64 + (1 << (b - 1))) as u64)
 }
 
+/// Минимальная толщина осколка в узлах ЕГО поля: ячейка тоньше — это щель
+/// («странная полка»), в тонком направлении марчингу не хватает узлов, а край
+/// выходит пилой. Такие ячейки Вороного сливаются с соседом ДО раскола.
+pub const SHARD_MIN_THICK: f32 = 3.0;
+
+/// Направление НАИМЕНЬШЕГО разброса облака точек по его ковариации
+/// (циклический Якоби). У пластины это её нормаль, поэтому проекция на него
+/// даёт толщину, а не габарит: у плоской пластины габарит по осям огромен.
+fn min_spread_axis(mut a: [[f64; 3]; 3]) -> [f64; 3] {
+    let mut v = [[1.0f64, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..16 {
+        let (mut p, mut q, mut mx) = (0usize, 1usize, a[0][1].abs());
+        for (i, j) in [(0usize, 2usize), (1, 2)] {
+            if a[i][j].abs() > mx {
+                mx = a[i][j].abs();
+                p = i;
+                q = j;
+            }
+        }
+        if mx < 1e-14 {
+            break;
+        }
+        let theta = 0.5 * (a[q][q] - a[p][p]) / a[p][q];
+        let t = if theta >= 0.0 {
+            1.0 / (theta + (1.0 + theta * theta).sqrt())
+        } else {
+            -1.0 / (-theta + (1.0 + theta * theta).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+        let (app, aqq, apq) = (a[p][p], a[q][q], a[p][q]);
+        for k in 0..3 {
+            if k == p || k == q {
+                continue;
+            }
+            let (akp, akq) = (a[k][p], a[k][q]);
+            a[k][p] = c * akp - s * akq;
+            a[p][k] = a[k][p];
+            a[k][q] = s * akp + c * akq;
+            a[q][k] = a[k][q];
+            let (vkp, vkq) = (v[k][p], v[k][q]);
+            v[k][p] = c * vkp - s * vkq;
+            v[k][q] = s * vkp + c * vkq;
+        }
+        a[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+        a[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+    }
+    let mut best = 0usize;
+    for k in 1..3 {
+        if a[k][k] < a[best][best] {
+            best = k;
+        }
+    }
+    let mut d = [v[0][best], v[1][best], v[2][best]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if len < 1e-12 {
+        return [0.0, 0.0, 1.0];
+    }
+    for k in 0..3 {
+        d[k] /= len;
+    }
+    d
+}
+
+/// Ближайшая затравка к точке (центроид тета — в МЕТРАХ решётки).
+fn nearest_seed(c: [f64; 3], pts: &[[f32; 3]]) -> usize {
+    let mut best = 0usize;
+    let mut best_d = f64::MAX;
+    for (i, p) in pts.iter().enumerate() {
+        let dx = c[0] - p[0] as f64;
+        let dy = c[1] - p[1] as f64;
+        let dz = c[2] - p[2] as f64;
+        let d = dx * dx + dy * dy + dz * dz;
+        if d < best_d {
+            best_d = d;
+            best = i;
+        }
+    }
+    best
+}
+
+/// Толщина набора тетов в УЗЛАХ поля `step` по самому узкому направлению.
+/// 0 — тетов нет. Меньше 1 не бывает: даже один слой занимает одну ячейку.
+pub fn tets_thickness_vox(tets: &[Tet], step: f32) -> f32 {
+    let mut w = 0.0f64;
+    let mut cen = [0.0f64; 3];
+    for t in tets {
+        let v = t.volume() as f64;
+        let c = t.centroid();
+        w += v;
+        for k in 0..3 {
+            cen[k] += c[k] * v;
+        }
+    }
+    if w <= 0.0 {
+        return 0.0;
+    }
+    for k in 0..3 {
+        cen[k] /= w;
+    }
+    let mut cov = [[0.0f64; 3]; 3];
+    for t in tets {
+        let v = t.volume() as f64;
+        let c = t.centroid();
+        let d = [c[0] - cen[0], c[1] - cen[1], c[2] - cen[2]];
+        for i in 0..3 {
+            for j in 0..3 {
+                cov[i][j] += v * d[i] * d[j];
+            }
+        }
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            cov[i][j] /= w;
+        }
+    }
+    let axis = min_spread_axis(cov);
+    let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+    for t in tets {
+        let c = t.centroid();
+        let d = axis[0] * (c[0] - cen[0]) + axis[1] * (c[1] - cen[1]) + axis[2] * (c[2] - cen[2]);
+        lo = lo.min(d);
+        hi = hi.max(d);
+    }
+    /* +1 ячейка: облако центроидов слоя толщиной в k узлов занимает k−1. */
+    ((hi - lo) / step as f64) as f32 + 1.0
+}
+
+/// Толщина каждой ячейки Вороного по раздаче `assign` (номер ячейки на тет),
+/// в узлах поля `step`. Ячейка без тетов — 0.
+fn cells_thickness(tets: &[Tet], assign: &[usize], n: usize, step: f32) -> Vec<f32> {
+    let mut w = vec![0.0f64; n];
+    let mut sx = vec![[0.0f64; 3]; n];
+    for (t, &a) in tets.iter().zip(assign.iter()) {
+        let v = t.volume() as f64;
+        let c = t.centroid();
+        w[a] += v;
+        for k in 0..3 {
+            sx[a][k] += c[k] * v;
+        }
+    }
+    let mut cen = vec![[0.0f64; 3]; n];
+    for i in 0..n {
+        if w[i] > 0.0 {
+            for k in 0..3 {
+                cen[i][k] = sx[i][k] / w[i];
+            }
+        }
+    }
+    let mut cov = vec![[[0.0f64; 3]; 3]; n];
+    for (t, &a) in tets.iter().zip(assign.iter()) {
+        let v = t.volume() as f64;
+        let c = t.centroid();
+        let d = [c[0] - cen[a][0], c[1] - cen[a][1], c[2] - cen[a][2]];
+        for i in 0..3 {
+            for j in 0..3 {
+                cov[a][i][j] += v * d[i] * d[j];
+            }
+        }
+    }
+    let mut axis = vec![[0.0f64, 0.0, 1.0]; n];
+    for i in 0..n {
+        if w[i] <= 0.0 {
+            continue;
+        }
+        for p in 0..3 {
+            for q in 0..3 {
+                cov[i][p][q] /= w[i];
+            }
+        }
+        axis[i] = min_spread_axis(cov[i]);
+    }
+    let mut lo = vec![f64::MAX; n];
+    let mut hi = vec![f64::MIN; n];
+    for (t, &a) in tets.iter().zip(assign.iter()) {
+        let c = t.centroid();
+        let d = axis[a][0] * (c[0] - cen[a][0])
+            + axis[a][1] * (c[1] - cen[a][1])
+            + axis[a][2] * (c[2] - cen[a][2]);
+        lo[a] = lo[a].min(d);
+        hi[a] = hi[a].max(d);
+    }
+    (0..n)
+        .map(|i| {
+            if w[i] <= 0.0 {
+                0.0
+            } else {
+                ((hi[i] - lo[i]) / step as f64) as f32 + 1.0
+            }
+        })
+        .collect()
+}
+
 /// Шаг сетки (половина шага решётки) на уровне.
 pub fn node_step(level: u8) -> f32 {
     BASE / (1u32 << level) as f32 * 0.5
@@ -784,10 +979,71 @@ impl TetBody {
         out
     }
 
+    /// Затравки раскола после слияния тонких ячеек (см. `SHARD_MIN_THICK`).
+    ///
+    /// Ячейка Вороного тоньше `min_vox` узлов поля — это щель: марчингу по её
+    /// толщине не хватает узлов, край выходит рваной пилой, а дальше такой
+    /// осколок не делится. Поэтому затравка такой ячейки УБИРАЕТСЯ, а её теты
+    /// достаются ближайшему соседу. Масса сохраняется точно: теты всегда делятся
+    /// по ближайшей затравке, то есть каждая раскладка — часть одного и того же
+    /// разбиения тетов родителя.
+    ///
+    /// Толщина считается не по габариту, а по САМОМУ УЗКОМУ направлению
+    /// (ковариация центроидов тетов): у пластины это её нормаль.
+    /// `min_vox <= 0` — без слияния (нужно замерам «до»).
+    pub fn shard_seeds_min(&self, pts: &[[f32; 3]], min_vox: f32) -> Vec<[f32; 3]> {
+        let mut seeds: Vec<[f32; 3]> = pts.to_vec();
+        if !(min_vox > 0.0) || seeds.len() < 3 {
+            return seeds;
+        }
+        let step = self.sdf().step;
+        let mut assign = vec![0usize; self.tets.len()];
+        loop {
+            /* Меньше двух осколков раскол не даёт: сливать некуда. */
+            if seeds.len() <= 2 {
+                break;
+            }
+            for (t, a) in self.tets.iter().zip(assign.iter_mut()) {
+                *a = nearest_seed(t.centroid(), &seeds);
+            }
+            let thick = cells_thickness(&self.tets, &assign, seeds.len(), step);
+            let mut worst = usize::MAX;
+            let mut wt = f32::MAX;
+            for (i, t) in thick.iter().enumerate() {
+                if *t < wt {
+                    wt = *t;
+                    worst = i;
+                }
+            }
+            if worst == usize::MAX || wt >= min_vox {
+                break;
+            }
+            seeds.remove(worst);
+        }
+        seeds
+    }
+
+    /// Затравки с боевым порогом `SHARD_MIN_THICK`.
+    pub fn shard_seeds(&self, pts: &[[f32; 3]]) -> Vec<[f32; 3]> {
+        self.shard_seeds_min(pts, SHARD_MIN_THICK)
+    }
+
+    /// Толщина тела в узлах ЕГО поля — по самому узкому направлению.
+    pub fn thickness_vox(&self) -> f32 {
+        tets_thickness_vox(&self.tets, self.sdf().step)
+    }
+
     /// Дробление ПО ПОЛЮ: каждый осколок — это поле родителя, отсечённое
     /// плоскостями Вороного его затравки. Плоскость среза проходит где угодно
     /// (не по границам тетов), поэтому сколы выходят плавными и точными.
     pub fn shatter_fields(&self, pts: &[[f32; 3]]) -> Vec<TetBody> {
+        self.shatter_fields_min(pts, SHARD_MIN_THICK)
+    }
+
+    /// То же с явным порогом толщины (`min_vox <= 0` — без слияния щелей).
+    pub fn shatter_fields_min(&self, pts: &[[f32; 3]], min_vox: f32) -> Vec<TetBody> {
+        let seeds = self.shard_seeds_min(pts, min_vox);
+        let pts = seeds.as_slice();
         /* Каждому осколку даём лишние слои пустоты по краям: иначе у мелких
          * кусков марчингу не хватает внешних узлов и срез выходит «впуклым». */
         let parent = field::expand(self.sdf(), 4);
@@ -1031,6 +1287,10 @@ impl TetBody {
     pub fn shatter_bakes(&self, pts: &[[f32; 3]]) -> Vec<ShardBake> {
         let f = self.sdf();
         let step = f.step;
+        /* Щели тоньше `SHARD_MIN_THICK` сливаются с соседом ДО раскладки: иначе
+         * на устройство уезжает осколок-полка, которую нечем марчить. */
+        let seeds = self.shard_seeds(pts);
+        let pts = seeds.as_slice();
         let planes = self.shard_planes(pts);
         let mut out: Vec<ShardBake> = Vec::with_capacity(pts.len());
         for (i, _) in pts.iter().enumerate() {
@@ -2920,6 +3180,10 @@ mod sdf_quality_tests {
                 })
                 .collect()
         };
+        /* Тонкие ячейки (< SHARD_MIN_THICK узлов) слиты с соседом ДО раскола,
+         * поэтому затравок после фильтра может стать меньше — но каждая
+         * оставшаяся по-прежнему описывается своими плоскостями. */
+        let pts = parent.shard_seeds(&pts);
         let planes = parent.shard_planes(&pts);
         let frags = parent.shatter_fields(&pts);
         assert_eq!(frags.len(), pts.len(), "осколки не должны теряться");
@@ -3178,5 +3442,241 @@ mod rot_check {
             top_max <= 1e-3,
             "верхняя грань не плоская: {top_max} м (это ошибка в значениях поля, не геометрия)"
         );
+    }
+}
+
+#[cfg(test)]
+mod sliver_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+    fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    }
+    fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+    fn unit(a: [f32; 3]) -> [f32; 3] {
+        let l = dot(a, a).sqrt().max(1e-12);
+        [a[0] / l, a[1] / l, a[2] / l]
+    }
+
+    /// РВАНОСТЬ СРЕЗА: рёбра, где соседние треугольники расходятся нормалью
+    /// больше 60°. Считаются только рёбра ВНУТРИ родителя (поле < −0.5 узла):
+    /// грани и углы коробки дают 90° честно и к срезу отношения не имеют.
+    fn creases_deep(m: &Mesh, parent: &field::NodeField, origin: [f32; 3]) -> usize {
+        let mut first: HashMap<(u32, u32), [f32; 3]> = HashMap::new();
+        let mut creases = 0usize;
+        for t in m.indices.chunks(3) {
+            let p = [
+                m.positions[t[0] as usize],
+                m.positions[t[1] as usize],
+                m.positions[t[2] as usize],
+            ];
+            let n = unit(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                let mid = [
+                    (p[k][0] + p[(k + 1) % 3][0]) * 0.5,
+                    (p[k][1] + p[(k + 1) % 3][1]) * 0.5,
+                    (p[k][2] + p[(k + 1) % 3][2]) * 0.5,
+                ];
+                let lp = [
+                    (mid[0] - origin[0]) / parent.step,
+                    (mid[1] - origin[1]) / parent.step,
+                    (mid[2] - origin[2]) / parent.step,
+                ];
+                if parent.sample(lp) > -0.5 {
+                    continue;
+                }
+                let key = (a.min(b), a.max(b));
+                match first.get(&key) {
+                    None => {
+                        first.insert(key, n);
+                    }
+                    Some(n0) => {
+                        if dot(*n0, n) < 0.5 {
+                            creases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        creases
+    }
+
+    fn pct(v: &[f32], q: f32) -> f32 {
+        if v.is_empty() {
+            return 0.0;
+        }
+        v[(((v.len() - 1) as f32) * q) as usize]
+    }
+
+    #[derive(Default)]
+    struct Row {
+        shards: usize,
+        merged: usize,
+        thin: usize,
+        p5: f32,
+        p50: f32,
+        p95: f32,
+        crease_k: f32,
+        crease_total: usize,
+        thin_crease_k: f32,
+        thin_verts: usize,
+        vol_worst: f32,
+        ms: f32,
+    }
+
+    /// 20 расколов плиты; `min_vox <= 0` — поведение ДО правки.
+    fn run(parent: &TetBody, min_vox: f32) -> Row {
+        let f = parent.sdf();
+        let vol = parent.volume();
+        let mut thick: Vec<f32> = Vec::new();
+        let mut row = Row::default();
+        let mut crease = 0usize;
+        let mut verts = 0usize;
+        let mut thin_crease = 0usize;
+        let mut thin_verts = 0usize;
+        let t0 = std::time::Instant::now();
+        for i in 0..20usize {
+            let mut rng = Lcg::new(0x51ED_2A17 + i as u64 * 7919);
+            let seeds = 6 + i % 5;
+            let focus = [
+                (rng.unit() - 0.5) * 0.5,
+                (rng.unit() - 0.5) * 0.4,
+                (rng.unit() - 0.5) * 0.5,
+            ];
+            let pts = parent.shatter_pts(seeds, 0x1234_5678 + i as u64, focus);
+            row.merged += pts.len() - parent.shard_seeds_min(&pts, min_vox).len();
+            let frags = parent.shatter_fields_min(&pts, min_vox);
+            row.shards += frags.len();
+            let mut vsum = 0.0f64;
+            for fr in &frags {
+                vsum += fr.volume();
+                let th = fr.thickness_vox();
+                thick.push(th);
+                let m = fr.extract_marching();
+                let cr = creases_deep(&m, f, parent.origin);
+                crease += cr;
+                verts += m.positions.len();
+                if th < SHARD_MIN_THICK {
+                    thin_crease += cr;
+                    thin_verts += m.positions.len();
+                }
+            }
+            let dev = ((vsum - vol) / vol).abs() as f32;
+            row.vol_worst = row.vol_worst.max(dev);
+        }
+        row.ms = t0.elapsed().as_secs_f32() * 1e3;
+        thick.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        row.thin = thick.iter().filter(|t| **t < SHARD_MIN_THICK).count();
+        row.p5 = pct(&thick, 0.05);
+        row.p50 = pct(&thick, 0.5);
+        row.p95 = pct(&thick, 0.95);
+        row.crease_k = crease as f32 * 1000.0 / verts.max(1) as f32;
+        row.crease_total = crease;
+        row.thin_crease_k = thin_crease as f32 * 1000.0 / thin_verts.max(1) as f32;
+        row.thin_verts = thin_verts;
+        row
+    }
+
+    fn report(tag: &str, r: &Row) {
+        println!(
+            "DIAG щели {tag}: осколков {} (слито затравок {}), толщина p5/p50/p95 = {:.1}/{:.1}/{:.1} вокс, \
+             тоньше {:.0} вокс: {} шт, рвань {:.1} на 1000 вершин ({} рёбер), \
+             у щелей {:.1} на 1000 вершин ({} вершин), объём худший {:.4}, {:.0} мс",
+            r.shards,
+            r.merged,
+            r.p5,
+            r.p50,
+            r.p95,
+            SHARD_MIN_THICK,
+            r.thin,
+            r.crease_k,
+            r.crease_total,
+            r.thin_crease_k,
+            r.thin_verts,
+            r.vol_worst,
+            r.ms
+        );
+    }
+
+    /// Плита 16×16×6 узлов поля (3 ячейки толщины) из куба: тонкие сколы у
+    /// поверхности — ровно тот случай, что даёт «странные полки». На плите в
+    /// 12 узлов щели почти не родятся, на этой — 12 из 160 осколков.
+    fn plate() -> TetBody {
+        let full = TetBody::cube([0.0; 3], 8, 1);
+        let tets: Vec<Tet> = full
+            .tets
+            .iter()
+            .filter(|t| t.v.iter().all(|n| n.1.abs() <= 3))
+            .copied()
+            .collect();
+        TetBody {
+            tets,
+            level_cap: full.level_cap,
+            origin: full.origin,
+            sdf: Default::default(),
+        }
+    }
+
+    /// Замер «до/после»: распределение толщины, число щелей, рваность, масса.
+    #[test]
+    fn slivers_are_merged_before_shatter() {
+        let parent = plate();
+        let pf = parent.sdf();
+        println!(
+            "DIAG плита: тетов {}, объём {:.5} м³, толщина {:.1} вокс, шаг поля {:.4} м",
+            parent.tets.len(),
+            parent.volume(),
+            parent.thickness_vox(),
+            pf.step
+        );
+        let before = run(&parent, 0.0);
+        let after = run(&parent, SHARD_MIN_THICK);
+        report("ДО", &before);
+        report("ПОСЛЕ", &after);
+        assert!(before.thin > 0, "в плите не нашлось ни одной щели — замер бессмысленен");
+        assert_eq!(after.thin, 0, "после слияния осталось {} щелей", after.thin);
+        assert!(
+            before.vol_worst < 0.01 && after.vol_worst < 0.01,
+            "масса не сохраняется: до {:.4}, после {:.4}",
+            before.vol_worst,
+            after.vol_worst
+        );
+        assert!(
+            after.crease_k < before.crease_k,
+            "рваность не упала: {:.1} → {:.1}",
+            before.crease_k,
+            after.crease_k
+        );
+    }
+
+    /// Калибровка толщины: у плиты в 4 ячейки (8 узлов) толщина ≈ 8 узлов,
+    /// у куба — по наименьшей стороне; у одного слоя тетов — 1.
+    #[test]
+    fn thickness_reads_geometry() {
+        let cube = TetBody::cube([0.0; 3], 4, 0);
+        let t = cube.thickness_vox();
+        /* поле куба вдвое мельче шага тетов: 4 ячейки по 2 узла = 16 узлов поля */
+        println!("DIAG толщина куба n=4: {t:.1} вокс");
+        assert!((t - 16.0).abs() < 1.0, "куб: толщина {t}");
+        let layer: Vec<Tet> = cube
+            .tets
+            .iter()
+            .filter(|tet| tet.v.iter().all(|n| n.1 <= -2))
+            .copied()
+            .collect();
+        let s = tets_thickness_vox(&layer, cube.sdf().step);
+        println!("DIAG толщина слоя {} тетов: {s:.1} вокс", layer.len());
+        assert!(s <= 5.0 && s > 1.0, "слой не считается тонким: {s}");
     }
 }
