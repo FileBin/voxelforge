@@ -163,6 +163,17 @@ static int g_vuid_errors;
  * иначе «нет строки» неотличимо от «валидация не работала». */
 static int g_val_on;
 static int g_vuid_warns;
+static int g_summary_printed;
+
+/* Итог валидации. Печатается и при нормальном shutdown, и через atexit:
+ * окно закрывают крестиком, а там выход идёт мимо деструкторов — и без
+ * atexit пользователь не видел ни строки, хотя валидация работала. */
+static void vf_validation_summary(void) {
+    if (!g_val_on || g_summary_printed) return;
+    g_summary_printed = 1;
+    fprintf(stderr, "[validation] итог: ошибок %d, предупреждений %d\n",
+            g_vuid_errors, g_vuid_warns);
+}
 static VkDebugUtilsMessengerEXT g_vuid_messenger;
 static PFN_vkDestroyDebugUtilsMessengerEXT g_vuid_destroy;
 
@@ -351,6 +362,7 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
         lay[n_lay++] = "VK_LAYER_KHRONOS_validation";
         if (has_instance_ext("VK_EXT_debug_utils")) ext_all[n_ext_all++] = "VK_EXT_debug_utils";
         g_val_on = 1;
+        atexit(vf_validation_summary);
         fprintf(stderr, "[validation] слой VK_LAYER_KHRONOS_validation включён\n");
     } else if (vf_want_validation()) {
         fprintf(stderr, "[validation] VF_VALIDATION=1, но слой не найден в системе: "
@@ -674,8 +686,7 @@ void vf_shutdown(vf_ctx *c) {
         vkDestroyInstance(c->instance, NULL);
     }
     if (g_val_on) {
-        fprintf(stderr, "[validation] итог: ошибок %d, предупреждений %d\n",
-                g_vuid_errors, g_vuid_warns);
+        vf_validation_summary();
     }
     pthread_mutex_destroy(&c->lock);
     for (uint32_t s = 0; s < VF_STREAMS; s++) pthread_mutex_destroy(&c->qlock[s]);
