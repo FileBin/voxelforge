@@ -48,6 +48,18 @@ pub const SURFACE_BAND: f32 = 1.5;
 /// Нарушение опорной плоскости считается «настоящим», если оно больше этой
 /// доли габарита части (масштабно-независимо).
 pub const TOL_FRAC: f32 = 0.04;
+/// АБСОЛЮТНЫЙ пол того же допуска: два шага поля в узлах (нарушение и габарит
+/// меряются в узлах, поэтому один шаг поля = 1.0).
+///
+/// Одна доля габарита работает только на крупных частях: у части в 10 узлов
+/// 4 % — это 0.4 узла, то есть ровно ступенька цифровой сетки. Такая часть
+/// объявлялась невыпуклой, резалась пополам, и из неё рождались тонкие
+/// пластины-«полки». Два шага поля — минимальное, что марчинг и сглаженная
+/// нормаль ещё разрешают уверенно.
+///
+/// ВНИМАНИЕ: `shaders/convex.comp` (боевой путь) пока считает только
+/// относительный порог — синхронизация шейдера отдельно.
+pub const TOL_ABS_STEPS: f32 = 2.0;
 /// Доля таких узлов, выше которой часть НЕ выпуклая (как в постановке: ~5 %).
 pub const DEFECT_FRAC: f32 = 0.05;
 
@@ -177,10 +189,11 @@ pub struct PartMeta {
     /// Максимальное нарушение опорной плоскости (в узлах): `n·(p - x)`,
     /// максимум по поверхности и по узлам части.
     pub defect: f32,
-    /// ДОЛЯ поверхностных узлов, у которых нарушение больше `TOL_FRAC * габарит`.
-    /// Это и есть критерий «почти выпукло»: одиночные выбросы нормали на
-    /// ступеньках цифровой сетки не должны дробить шар, а у тора нарушение
-    /// систематическое — его даёт вся внутренняя стенка.
+    /// ДОЛЯ поверхностных узлов, у которых нарушение больше
+    /// `max(TOL_FRAC * габарит, TOL_ABS_STEPS)`. Это и есть критерий «почти
+    /// выпукло»: одиночные выбросы нормали на ступеньках цифровой сетки не
+    /// должны дробить шар, а у тора нарушение систематическое — его даёт вся
+    /// внутренняя стенка.
     pub frac: f32,
     /// Сколько поверхностных узлов попало в замер.
     pub surface: usize,
@@ -221,6 +234,12 @@ pub fn decompose(f: &NodeField) -> Vec<Part> {
 
 /// То же с явными числом раундов и порогом (для проб и сверки с устройством).
 pub fn decompose_with(f: &NodeField, rounds: u32, defect_tol: f32) -> Vec<Part> {
+    decompose_tol(f, rounds, defect_tol, TOL_ABS_STEPS)
+}
+
+/// То же плюс явный абсолютный пол допуска в шагах поля (`0` — поведение ДО
+/// правки: только доля габарита). Нужен замерам «до/после» на мелких частях.
+pub fn decompose_tol(f: &NodeField, rounds: u32, defect_tol: f32, abs_steps: f32) -> Vec<Part> {
     let n = f.val.len();
     if n == 0 {
         return Vec::new();
@@ -243,7 +262,7 @@ pub fn decompose_with(f: &NodeField, rounds: u32, defect_tol: f32) -> Vec<Part> 
         if k as usize >= MAX_PARTS {
             break;
         }
-        let meta = measure(f, &part, k as usize);
+        let meta = measure_abs(f, &part, k as usize, abs_steps);
         let mut child: Vec<Option<u32>> = vec![None; k as usize];
         let mut next = k;
         for p in 0..k as usize {
@@ -292,6 +311,11 @@ pub fn decompose_with(f: &NodeField, rounds: u32, defect_tol: f32) -> Vec<Part> 
 
 /// Замер всех частей: число узлов, сумма позиций, габарит и дефект выпуклости.
 pub fn measure(f: &NodeField, part: &[u32], k: usize) -> Vec<PartMeta> {
+    measure_abs(f, part, k, TOL_ABS_STEPS)
+}
+
+/// Замер с явным абсолютным полом допуска (в шагах поля).
+pub fn measure_abs(f: &NodeField, part: &[u32], k: usize, abs_steps: f32) -> Vec<PartMeta> {
     let n = f.val.len();
     let mut meta: Vec<PartMeta> = (0..k)
         .map(|_| PartMeta {
@@ -356,7 +380,10 @@ pub fn measure(f: &NodeField, part: &[u32], k: usize) -> Vec<PartMeta> {
         }
         meta[p].surface += 1;
         let ext = extents(&meta[p].bounds);
-        let tol = TOL_FRAC * ext[0].max(ext[1]).max(ext[2]).max(1.0);
+        let diag = ext[0].max(ext[1]).max(ext[2]);
+        /* max(4 % габарита, абсолютный пол): на мелкой части доля габарита
+         * меньше ступеньки сетки, и часть дробилась на пластины. */
+        let tol = (TOL_FRAC * diag).max(abs_steps);
         let mut best = 0.0f32;
         for &j in &list {
             if part[j] != p as u32 {
@@ -808,6 +835,71 @@ mod tests {
             line.push_str(&format!("{dim}³ = {ms:.1} мс ({} частей); ", ps.len()));
         }
         println!("{line}");
+    }
+
+    /// Толщина части по её габариту (узлы): минимум из трёх сторон.
+    fn min_thick(ps: &[Part]) -> f32 {
+        ps.iter()
+            .map(|p| {
+                let e = extents(&p.bounds);
+                e[0].min(e[1]).min(e[2]) + 1.0
+            })
+            .fold(f32::MAX, f32::min)
+    }
+
+    /// ТЕСТ 4: мелкие НЕвыпуклые части. Абсолютный пол допуска (2 шага поля)
+    /// не даёт дробить часть, у которой «нарушение» — ступенька сетки: до
+    /// правки такие части резались на пластины (толщиной в 1–2 узла), после —
+    /// остаются целыми; объём разложения не меняется.
+    #[test]
+    fn small_parts_use_absolute_tolerance() {
+        /* Мелкая рамка и мелкая U-форма: габарит 10–14 узлов, то есть 4 %
+         * габарита — 0.4–0.6 узла, меньше ступеньки сетки. */
+        let cases: Vec<(&str, Vec<(i32, i32, i32)>)> = vec![
+            ("рамка 10/стенка 2", frame_nodes((0, 0, 0), (10, 4, 10), 2)),
+            ("рамка 14/стенка 2", frame_nodes((0, 0, 0), (14, 4, 14), 2)),
+            ("П-форма 12", {
+                let mut n = box_nodes((0, 0, 0), (12, 4, 12));
+                n.retain(|p| !(p.0 > 4 && p.0 < 8 && p.2 >= 4));
+                n
+            }),
+        ];
+        let mut improved = 0usize;
+        for (name, nodes) in cases {
+            let f = field_of(&nodes, 3);
+            let before = decompose_tol(&f, MAX_ROUNDS, CONVEX_DEFECT, 0.0);
+            let after = decompose_tol(&f, MAX_ROUNDS, CONVEX_DEFECT, TOL_ABS_STEPS);
+            let vb: usize = before.iter().map(|p| p.count).sum();
+            let va: usize = after.iter().map(|p| p.count).sum();
+            assert_eq!(vb, va, "{name}: узлы разъехались между частями");
+            println!(
+                "DIAG выпуклость {name}: частей ДО {} (тончайшая {:.0} узлов), \
+                 ПОСЛЕ {} (тончайшая {:.0} узлов)",
+                before.len(),
+                min_thick(&before),
+                after.len(),
+                min_thick(&after)
+            );
+            assert!(!after.is_empty(), "{name}: разложение пустое");
+            assert!(
+                after.len() <= before.len(),
+                "{name}: частей стало больше ({} → {})",
+                before.len(),
+                after.len()
+            );
+            if after.len() < before.len() {
+                improved += 1;
+            }
+            /* Мелкие «полки» (толщина 1–2 узла) после правки не появляются. */
+            if before.len() > 1 {
+                assert!(
+                    min_thick(&after) >= 3.0 || after.len() == 1,
+                    "{name}: осталась часть толщиной {:.0} узла",
+                    min_thick(&after)
+                );
+            }
+        }
+        assert!(improved > 0, "абсолютный пол ничего не изменил — замер бессмысленен");
     }
 }
 
