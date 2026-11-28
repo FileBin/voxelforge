@@ -16,14 +16,21 @@
  *      чтобы пара находилась ДО удара; шаг — потому что затравки дискретны.
  *   3. СПУСК 4 итерации `p -= 0.5*(f_a*n_a + f_b*n_b)` — к паре ближайших
  *      точек поверхностей. Шаг ограничен половиной шага узла.
- *   4. Глубина ЗНАКОВАЯ: `-(va + vb)` — плюс внутри, минус в зазоре. Минус —
- *      законный СПЕКУЛЯТИВНЫЙ контакт: солвер по нему разрешает сближение
- *      ровно на зазор (solve_contacts.comp, ветка pen<0).
- *   5. ОДНА НОРМАЛЬ НА ПАРУ — нормаль самого глубокого контакта. Иначе у шара,
- *      утопленного в плиту, два десятка точек «шапки» дают каждая свою
+ *   4. ГЛУБИНА — ПЕРЕКРЫТИЕ ОПОРНЫХ ПЛОСКОСТЕЙ ВДОЛЬ НОРМАЛИ ПАРЫ, а не
+ *      экстремум поля. Из центра пятна луч по +n выходит в опору A, по −n — в
+ *      опору B (шар-трейсинг + бисекция), глубина = (pa − pb)·n; знак
+ *      сохраняется, минус (зазор) — законный СПЕКУЛЯТИВНЫЙ контакт, солвер по
+ *      нему разрешает сближение ровно на зазор. Раньше бралась `-(va + vb)` в
+ *      самом «глубоком» узле — у параллельных граней экстремум сидит в толще
+ *      плиты под верхней гранью тела, и перекрытие 0.09 мерилось как 0.21.
+ *   5. МАНИФЕСТ: ОДНА нормаль на пару (градиенты обоих полей В ЦЕНТРЕ пятна:
+ *      у края градиент смешан с соседней гранью) и ОДНА глубина, точек
+ *      приложения — до 4, разнесённых по пятну («самая далёкая от выбранных»:
+ *      на плоском пятне так выходят углы, и куб стоит, а не качается). Иначе у
+ *      шара, утопленного в плиту, два десятка точек «шапки» дают каждая свою
  *      наклонную нормаль, моменты не сокращаются, и шар раскручивается от
- *      вертикального удара (измерено: спин −11.8 рад/с, дальше нормализация
- *      кватерниона и NaN). SAT по той же причине берёт ОДНУ ось на пару.
+ *      вертикального удара (измерено: спин −11.8 рад/с). SAT по той же причине
+ *      берёт ОДНУ ось на пару.
  *
  * Раскладка буферов — как раньше (sim.rs GpuSim::upload_sdf): тела,
  * дескрипторы полей, значения полей, пары тел, список контактов, счётчики.
@@ -45,9 +52,10 @@ layout(std430, set = 0, binding = 4) buffer Lists { C list[]; };
 layout(std430, set = 0, binding = 5) buffer ListCount { uint lc[]; };
 layout(std430, set = 0, binding = 6) readonly buffer PairCount { uint pcnt[]; };
 
-/* Общая нормаль пары: зазор и нормаль самого глубокого контакта. */
-shared float s_gap[SEEDS];
-shared vec3 s_nrm[SEEDS];
+/* Общая память пары: кандидат каждого потока + признак «контакт есть».
+ * Дальше пара живёт МАНИФЕСТОМ: одна нормаль, одна глубина, до 4 точек. */
+shared vec4 s_cp[SEEDS];   /* xyz — среднее куска сетки, w — зазор (1e30 — пусто) */
+shared vec4 s_cw[SEEDS];   /* x — узлов перекрытия, y — спекулятивных пар */
 
 vec3 qrot(vec4 q, vec3 v) {
     vec3 u = q.yzw;
@@ -119,11 +127,90 @@ void push_contact(uint self, uint other, vec3 p, vec3 n, float depth) {
     if (slot < uint(CAP)) list[self * uint(CAP) + slot] = c;
 }
 
+/* ---------- перекрытие ВДОЛЬ НОРМАЛИ (support/projection) ---------- */
+
+/* Значение поля в МИРОВОЙ точке, метры. */
+float field_m(SdfDesc d, uint base, Body bd, vec3 w) {
+    return sample_node(d, base, world_to_node(bd, d, w)) * d.step_pad.x;
+}
+
+/* Точка внутри сетки поля (с запасом в 1e-3 узла)?
+ *
+ * ВАЖНО: `sample_node` за краем ЗАЖИМАЕТ индексы (так же, как `NodeField::at`
+ * на CPU). У поля без толстого паддинга крайние узлы лежат НА поверхности, то
+ * есть их значения около нуля и легко отрицательны; тогда проба в метре от
+ * тела «внутри» него, и перекрытие мерещится там, где тел рядом нет (куб,
+ * провисевший 10 см над плитой, давал «проникновение» 0.12 по точкам в 30 см
+ * сбоку). Поэтому выборки за сеткой отбрасываем, а не зажимаем. */
+bool in_grid(SdfDesc d, vec3 n) {
+    vec3 lo = vec3(d.lo_dims.xyz) - vec3(1e-3);
+    vec3 hi = vec3(d.lo_dims.xyz + dims_of(d) - ivec3(1)) + vec3(1e-3);
+    return all(greaterThanEqual(n, lo)) && all(lessThanEqual(n, hi));
+}
+
+/* Градиент поля в мировой точке — нормаль изоповерхности в мире.
+ * За сеткой градиент не считается: там выборка зажата и направление врёт. */
+vec3 grad_m(SdfDesc d, uint base, Body bd, vec3 w) {
+    vec3 n = world_to_node(bd, d, w);
+    if (!in_grid(d, n)) return vec3(0.0);
+    return qrot(bd.quat, gradient_node(d, base, n));
+}
+
+/* Расстояние ВДОЛЬ dir от p до поверхности поля, со знаком: >0 — поверхность
+ * впереди по dir, <0 — позади. Шар-трейсинг в ту сторону, где знак поля
+ * меняется (изнутри — наружу), затем бисекция. Это и есть ОПОРА: у плоской
+ * грани результат не зависит от того, где вдоль грани взята точка.
+ *
+ * Раньше глубина бралась как самый глубокий узел (`-min(f_a + f_b)`): он
+ * сидит в ТОЛЩЕ плиты под верхней гранью тела, и перекрытие 0.09 мерилось
+ * как 0.21. */
+bool surface_along(SdfDesc d, uint base, Body bd, vec3 p, vec3 dir, out float t) {
+    t = 0.0;
+    float f0 = field_m(d, base, bd, p);
+    if (isnan(f0) || isinf(f0)) return false;
+    if (!in_grid(d, world_to_node(bd, d, p))) return false;
+    if (abs(f0) < 1e-5) return true;
+    /* предел хода — диагональ сетки: дальше выборка упирается в край */
+    float ext = d.step_pad.x * length(vec3(dims_of(d)));
+    float sgn = f0 < 0.0 ? 1.0 : -1.0;
+    float tt = 0.0, prev = 0.0, v = f0;
+    bool crossed = false;
+    for (int it = 0; it < 128; it++) {
+        /* шаг — |f| (расстояние до ближайшей поверхности), но не меньше
+         * четверти шага узла: иначе у плоской грани шаг вырождается */
+        float stp = max(abs(v), 0.25 * d.step_pad.x);
+        prev = tt;
+        tt += sgn * stp;
+        if (abs(tt) > ext) return false;
+        if (!in_grid(d, world_to_node(bd, d, p + dir * tt))) return false;
+        v = field_m(d, base, bd, p + dir * tt);
+        if (v * f0 <= 0.0) { crossed = true; break; }
+    }
+    if (!crossed) return false;
+    /* бисекция до долей миллиметра */
+    float a = prev, b = tt;
+    for (int it = 0; it < 16; it++) {
+        float m = 0.5 * (a + b);
+        float vm = field_m(d, base, bd, p + dir * m);
+        if (vm * f0 > 0.0) a = m; else b = m;
+    }
+    /* ВОЗВРАТ — ПЕРЕМЕЩЕНИЕ ВДОЛЬ dir, а не «расстояние». Знак направляет
+     * вызывающий: pa = p + dir*t. При старте ВНЕ тела (f0 > 0) поверхность
+     * позади, ход tt отрицателен, и множитель sgn из старого кода (как в CPU)
+     * переворачивал значение — опора уезжала на ту же величину в ДРУГУЮ
+     * сторону (куб в 2 мм над плитой давал «глубину» +11 мм). */
+    t = 0.5 * (a + b);
+    return true;
+}
+
 /* Самый глубокий (наименьший зазор) контакт ЭТОГО потока. */
 struct Best {
     float gap;
     vec3 p;
     vec3 n;
+    float cnt_in;  /* сколько узлов ПЕРЕКРЫТИЯ в куске сетки (вес центра) */
+    float cnt_sp;  /* сколько спекулятивных пар */
+    bool inside;
     bool ok;
 };
 
@@ -135,7 +222,16 @@ Best scan(
     uint lane, float marg
 ) {
     Best best;
-    best.gap = 1e30; best.p = vec3(0.0); best.n = vec3(0.0); best.ok = false;
+    best.gap = 1e30; best.p = vec3(0.0); best.n = vec3(0.0);
+    best.cnt_in = 0.0; best.cnt_sp = 0.0; best.inside = false; best.ok = false;
+    /* Средние по куску сетки: положение и число узлов ПЕРЕКРЫТИЯ (внутри
+     * обоих тел) и отдельно — спекулятивных пар ближайших точек. Поток отдаёт
+     * СРЕДНЕЕ своего куска, а не первую глубокую точку: первая — вход в
+     * перекрытие, то есть КРАЙ пятна, и среднее по краям уводит центр пятна
+     * вбок на полпятна (куб 0.28 на плите: центр уезжал на один узел от грани,
+     * нормаль там смешана и выходила на 11-41° от вертикали). */
+    vec3 psum = vec3(0.0), ssum = vec3(0.0);
+    float pcnt = 0.0, scnt = 0.0, pgap = 1e30, sgap = 1e30;
 
     /* AABB партнёра в мире — из его сетки (8 углов) */
     vec3 dmax = vec3(dims_of(dt) - ivec3(1));
@@ -189,29 +285,25 @@ Best scan(
          * суммой разных масштабов). */
         float fs = at_node(ds, base_s, node - ds.lo_dims.xyz) * ds.step_pad.x;
         vec3 w = node_to_world(Bs, ds, vec3(node));
-        float ft = sample_node(dt, base_t, world_to_node(Bt, dt, w)) * dt.step_pad.x;
+        vec3 nb0 = world_to_node(Bt, dt, w);
+        /* за сеткой партнёра значение ЗАЖАТО: это не зазор, а край */
+        if (!in_grid(dt, nb0)) continue;
+        float ft = sample_node(dt, base_t, nb0) * dt.step_pad.x;
         float gap0 = fs + ft;
         if (gap0 >= marg) continue;
 
-        /* БЫСТРЫЙ ВЫХОД на глубоком перекрытии: искать «ещё глубже» в толще
-         * перекрытия незачем — там десятки узлов, каждый со спуском. Достаточно
-         * одного узла глубиной в шаг сетки. Это главный ограничитель цены:
-         * без него проход по толще поля стоит десятки миллисекунд на пару. */
+        /* ГЛУБОКИЙ узел (зазор глубже шага сетки): спуск и градиенты не нужны —
+         * он идёт только в центр пятна. Это и есть ограничитель цены: без
+         * него проход по толще перекрытия стоит десятки миллисекунд на пару.
+         * Точка обязана быть ВНУТРИ ОБОИХ тел: центр шара «глубокий» тоже,
+         * но к пятну контакта он отношения не имеет. */
         if (gap0 <= -ds.step_pad.x) {
-            if (gap0 < best.gap) {
-                vec3 na0 = world_to_node(Bs, ds, w);
-                vec3 nb0 = world_to_node(Bt, dt, w);
-                vec3 ga0 = qrot(Bs.quat, gradient_node(ds, base_s, na0));
-                vec3 gb0 = qrot(Bt.quat, gradient_node(dt, base_t, nb0));
-                vec3 n0 = normalize(ga0 - gb0 + vec3(1e-9));
-                if (!any(isnan(n0)) && !any(isinf(n0))) {
-                    best.gap = gap0;
-                    best.p = w;
-                    best.n = n0;
-                    best.ok = true;
-                }
+            if (fs < 0.0 && ft < 0.0) {
+                psum += w;
+                pcnt += 1.0;
+                if (gap0 < pgap) pgap = gap0;
             }
-            break;
+            continue;
         }
 
         /* спуск к паре ближайших точек поверхностей */
@@ -220,6 +312,8 @@ Best scan(
         for (int it2 = 0; it2 < 4; it2++) {
             vec3 na = world_to_node(Bs, ds, p);
             vec3 nb = world_to_node(Bt, dt, p);
+            /* спуск ушёл за сетку: там значения зажаты, дальше идти нельзя */
+            if (!in_grid(ds, na) || !in_grid(dt, nb)) { bad = true; break; }
             vec3 ga = qrot(Bs.quat, gradient_node(ds, base_s, na));
             vec3 gb = qrot(Bt.quat, gradient_node(dt, base_t, nb));
             float va = sample_node(ds, base_s, na) * ds.step_pad.x;
@@ -235,42 +329,65 @@ Best scan(
 
         vec3 na = world_to_node(Bs, ds, p);
         vec3 nb = world_to_node(Bt, dt, p);
-        vec3 ga = qrot(Bs.quat, gradient_node(ds, base_s, na));
-        vec3 gb = qrot(Bt.quat, gradient_node(dt, base_t, nb));
+        if (!in_grid(ds, na) || !in_grid(dt, nb)) continue;
         float va = sample_node(ds, base_s, na) * ds.step_pad.x;
         float vb = sample_node(dt, base_t, nb) * dt.step_pad.x;
         float gap = va + vb;
-        /* Спуск ищет пару БЛИЖАЙШИХ точек поверхностей: у двух выпуклых тел это
-         * окружность пересечения поверхностей, где сумма = 0, — а настоящая
-         * глубина сидит в глубине перекрытия (у двух шаров с перекрытием 0.1 м
-         * спуск даёт 0.002). Поэтому берём БОЛЬШУЮ глубину из двух: узла-затравки
-         * и спущенной точки. Для «шар на плите» глубины совпадают, для
-         * «шар в шар» работает затравка. */
-        vec3 n_here = normalize(ga - gb + vec3(1e-9));
-        if (isnan(gap) || isinf(gap) || any(isnan(n_here)) || any(isinf(n_here))) continue;
-        if (gap >= marg) continue;
-        if (gap < gap0) {
-            if (gap < best.gap) {
-                best.gap = gap;
-                best.p = p;
-                best.n = n_here;
-                best.ok = true;
+        if (isnan(gap) || isinf(gap)) continue;
+        /* Кандидат — точка пары ближайших точек (если спуск сошёлся), иначе
+         * узел-затравка — как на CPU. */
+        vec3 cp = p;
+        float cva = va, cvb = vb, cgap = gap;
+        if (gap >= marg) { cp = w; cva = fs; cvb = ft; cgap = gap0; }
+        /* ПОВЕРХНОСТИ ОБЯЗАНЫ СМОТРЕТЬ НАВСТРЕЧУ (`opp = −n_A·n_B > 0`), как на
+         * CPU. Без этого тест «зазор < маржи» ловит пару, у которой поверхности
+         * направлены в ОДНУ сторону: куб, провисевший над плитой на 10 см, и
+         * точка рядом с ним дают оба градиента вверх, и шейдер выдавал
+         * «проникновение» 0.23 м по наклонной нормали — тело подбрасывало. */
+        vec3 cga = qrot(Bs.quat, gradient_node(ds, base_s, world_to_node(Bs, ds, cp)));
+        vec3 cgb = qrot(Bt.quat, gradient_node(dt, base_t, world_to_node(Bt, dt, cp)));
+        float opp = -dot(cga, cgb);
+        if (isnan(opp) || isinf(opp) || opp <= 0.0) continue;
+        if (cva < 0.0 && cvb < 0.0) {
+            psum += cp;
+            pcnt += 1.0;
+            if (cgap < pgap) pgap = cgap;
+        } else {
+            /* Спекулятивный (зазор): пересечения нет, берём пару ближайших
+             * точек — она между поверхностями. НО только тех, кто в ШАГЕ от
+             * поверхности, как на CPU: маржа тут 3 шага (чтобы пара нашлась до
+             * удара), и если среднее брать по всей её ширине, центр пятна
+             * уезжает на 10 см в сторону, а по нему считаются опоры (куб в
+             * 0.6 мм над плитой давал «глубину» 45 мм). */
+            /* …и точка обязана быть МЕЖДУ поверхностями: у обеих полей
+             * величина не больше шага. Узел в толще плиты СБОКУ от куба имеет
+             * зазор < 0 (сумма signed distance отрицательна, ведь до куба 6 см,
+             * а до верха плиты 10 см), и без этого теста он тянул центр пятна
+             * на свою сторону. */
+            if (abs(cva) <= ds.step_pad.x && abs(cvb) <= ds.step_pad.x
+                && cgap < ds.step_pad.x) {
+                ssum += cp;
+                scnt += 1.0;
+                if (cgap < sgap) sgap = cgap;
             }
-        } else if (gap0 < best.gap) {
-            vec3 na0 = world_to_node(Bs, ds, w);
-            vec3 nb0 = world_to_node(Bt, dt, w);
-            vec3 ga0 = qrot(Bs.quat, gradient_node(ds, base_s, na0));
-            vec3 gb0 = qrot(Bt.quat, gradient_node(dt, base_t, nb0));
-            vec3 n0 = normalize(ga0 - gb0 + vec3(1e-9));
-            if (any(isnan(n0)) || any(isinf(n0))) continue;
-            best.gap = gap0;
-            best.p = w;
-            best.n = n0;
-            best.ok = true;
         }
+    }
+    best.cnt_in = pcnt;
+    best.cnt_sp = scnt;
+    if (pcnt > 0.5) {
+        best.p = psum / pcnt;
+        best.gap = pgap;
+        best.inside = true;
+        best.ok = true;
+    } else if (scnt > 0.5) {
+        best.p = ssum / scnt;
+        best.gap = sgap;
+        best.inside = false;
+        best.ok = true;
     }
     return best;
 }
+
 
 void main() {
     uint id = gl_GlobalInvocationID.x;
@@ -319,7 +436,8 @@ void main() {
     if (live) a_seed = da.step_pad.x <= db.step_pad.x;   /* затравки — по мелкому полю */
 
     Best best;
-    best.gap = 1e30; best.p = vec3(0.0); best.n = vec3(0.0); best.ok = false;
+    best.gap = 1e30; best.p = vec3(0.0); best.n = vec3(0.0);
+    best.cnt_in = 0.0; best.cnt_sp = 0.0; best.inside = false; best.ok = false;
     if (live) {
         uint is = a_seed ? ia : ib;
         uint it = a_seed ? ib : ia;
@@ -330,33 +448,133 @@ void main() {
         best = scan(is, it, ds, dt, Bs, Bt, is * SDF_STRIDE, it * SDF_STRIDE, lane, marg);
     }
 
-    /* Одна нормаль на пару: нормаль САМОГО ГЛУБОКОГО контакта. */
-    s_gap[lane] = best.ok ? best.gap : 1e30;
-    s_nrm[lane] = best.ok ? best.n : vec3(0.0);
+    /* Кусок сетки потока — в общую память: дальше пара собирается МАНИФЕСТОМ. */
+    s_cp[lane] = vec4(best.p, best.ok ? best.gap : 1e30);
+    s_cw[lane] = vec4(best.cnt_in, best.cnt_sp, 0.0, 0.0);
     barrier();
 
-    float g0 = 1e30;
-    vec3 n0 = vec3(0.0);
+    /* Контакта нет ни у одного потока — пары нет. */
+    bool any_hit = false;
     for (uint k = 0u; k < SEEDS; k++) {
-        float g = s_gap[k];
-        if (g < g0) { g0 = g; n0 = s_nrm[k]; }
+        if (s_cp[k].w < 1e29) { any_hit = true; break; }
+    }
+    if (!live || !any_hit) return;
+    /* Манифест собирает ОДИН поток: нормаль и опоры — по пятну целиком, а не
+     * по куску сетки каждого потока. */
+    if (lane != 0u) return;
+
+    /* ЦЕНТР ПЯТНА — взвешенное среднее по узлам ПЕРЕКРЫТИЯ из всех кусков
+     * сетки (вес — число узлов). Так центр не зависит от того, как сетка
+     * нарезана на куски, и садится в середину пятна, а не на его край. */
+    vec3 c_in = vec3(0.0), c_sp = vec3(0.0);
+    float w_in = 0.0, w_sp = 0.0, g0 = 1e30;
+    for (uint k = 0u; k < SEEDS; k++) {
+        if (s_cp[k].w >= 1e29) continue;
+        c_in += s_cp[k].xyz * s_cw[k].x;
+        w_in += s_cw[k].x;
+        c_sp += s_cp[k].xyz * s_cw[k].y;
+        w_sp += s_cw[k].y;
+        g0 = min(g0, s_cp[k].w);
+    }
+    if (w_in + w_sp < 0.5) return;
+    bool use_in = w_in > 0.5;
+    vec3 p0 = use_in ? c_in / w_in : c_sp / w_sp;
+
+    /* ИТЕРАЦИЯ «НОРМАЛЬ В СЕРЕДИНЕ ПЕРЕКРЫТИЯ»: нормаль в центре пятна →
+     * опоры по ней → середина перекрытия → нормаль там. В толще пятна
+     * градиенты — нормали самих граней (у края смешаны с соседней гранью),
+     * поэтому за 2-3 шага нормаль садится на нормаль грани, а опоры — на её
+     * плоскости. Это и есть ОДНА НОРМАЛЬ НА ПАРУ. */
+    vec3 pa = p0, pb = p0, n_ab = vec3(0.0, 1.0, 0.0);
+    float ta = 0.0, tb = 0.0;
+    bool fin = false;
+    for (int it = 0; it < 3; it++) {
+        vec3 gA = grad_m(da, ia * SDF_STRIDE, A, p0);
+        vec3 gB = grad_m(db, ib * SDF_STRIDE, B, p0);
+        vec3 n = gA - gB;
+        float nl = length(n);
+        if (!(nl > 1e-6) || isnan(nl) || isinf(nl)) break;
+        n_ab = n / nl;
+        if (!surface_along(da, ia * SDF_STRIDE, A, p0, n_ab, ta)) break;
+        if (!surface_along(db, ib * SDF_STRIDE, B, p0, -n_ab, tb)) break;
+        pa = p0 + n_ab * ta;
+        pb = p0 - n_ab * tb;
+        fin = true;
+        vec3 mid2 = 0.5 * (pa + pb);
+        float mv = distance(mid2, p0);
+        p0 = mid2;
+        if (mv < 5e-4) break;
+    }
+    float step = ds_step(da, db);
+    if (!fin) {
+        /* градиенты в центре сонаправлены (точка в толще одного тела) —
+         * нормаль по центрам тел, глубина — по зазору полей */
+        vec3 n = normalize(B.pos_r.xyz - A.pos_r.xyz + vec3(1e-9));
+        push_contact(ia, ib, p0, n, -g0);
+        push_contact(ib, ia, p0, -n, -g0);
+        return;
+    }
+    vec3 mid = 0.5 * (pa + pb);
+    float depth = dot(pa - pb, n_ab);
+    if (isnan(depth) || isinf(depth)) {
+        push_contact(ia, ib, p0, n_ab, -g0);
+        push_contact(ib, ia, p0, -n_ab, -g0);
+        return;
+    }
+    /* Плоскость приложения — середина перекрытия: импульс работает от центра
+     * пятна, а не от чьей-то поверхности. */
+    float plane = dot(mid, n_ab);
+    /* Пятно — только точки В ПЛИТКЕ перекрытия (допуск — шаг узла): остальные
+     * лежат в толще тела и дали бы момент не туда. */
+    float sa = dot(pa, n_ab);
+    float sb = dot(pb, n_ab);
+    float slo = min(sa, sb) - step;
+    float shi = max(sa, sb) + step;
+
+    /* МАНИФЕСТ: 1-я точка — центр пятна, дальше «самая далёкая от уже
+     * выбранных»: на плоском пятне так выходят его углы, и куб стоит, а не
+     * качается. Все точки — при ОДНОЙ нормали и ОДНОЙ глубине. */
+    vec3 pick_p[4];
+    uint npick = 0u;
+    float r2 = (1.5 * step) * (1.5 * step);
+    pick_p[0] = mid;
+    npick = 1u;
+    bool used[SEEDS];
+    for (uint k = 0u; k < SEEDS; k++) {
+        used[k] = false;
+        vec4 cp = s_cp[k];
+        if (cp.w >= 1e29) continue;
+        /* точки — только из ПЕРЕКРЫТИЯ (или, если его нет, из пар ближайших
+         * точек): иначе в пятно попадут узлы плиты в стороне от тела */
+        if (use_in ? s_cw[k].x < 0.5 : s_cw[k].y < 0.5) continue;
+        float s = dot(cp.xyz, n_ab);
+        if (s < slo || s > shi) continue;
+        float d = distance(cp.xyz, mid);
+        if (d * d <= r2) continue;
+        used[k] = true;
+    }
+    while (npick < 4u) {
+        uint bestk = 0u;
+        float bd = r2;
+        for (uint k = 0u; k < SEEDS; k++) {
+            if (!used[k]) continue;
+            float m = 1e30;
+            for (uint j = 0u; j < npick; j++) m = min(m, distance(s_cp[k].xyz, pick_p[j]));
+            if (m * m > bd) { bd = m * m; bestk = k; }
+        }
+        if (bd <= r2) break;
+        /* на плоскость контакта — вдоль нормали */
+        vec3 q = s_cp[bestk].xyz;
+        q += n_ab * (plane - dot(q, n_ab));
+        pick_p[npick] = q;
+        npick++;
+        used[bestk] = false;
     }
 
-    if (!live || !best.ok || g0 >= 1e30) return;
-
-    /* Точки, далёкие от самой глубокой, не нужны: они дают момент вбок. */
-    float reach = g0 + ds_step(da, db) * 2.0;
-    if (best.gap > reach) return;
-
-    /* Нормаль считалась ОТ ЗАТРАВКИ к партнёру. Солвер ждёт нормаль ОТ ТЕЛА к
-     * партнёру (и по ней же берётся плечо импульса), поэтому при затравке из
-     * второго тела её надо развернуть. Раньше знак не разворачивался: у пары
-     * «плита (мелкая сетка) + шар» нормаль выходила НАРУЖУ, vn получалась
-     * положительной, dl = max(push - vn, 0) = 0 — солвер молчал, и шар
-     * проходил сквозь плиту при живых контактах в списке. */
-    vec3 n_ab = a_seed ? n0 : -n0;   /* от ia к ib */
-    push_contact(ia, ib, best.p, n_ab, -best.gap);
-    push_contact(ib, ia, best.p, -n_ab, -best.gap);
+    for (uint j = 0u; j < npick; j++) {
+        push_contact(ia, ib, pick_p[j], n_ab, depth);
+        push_contact(ib, ia, pick_p[j], -n_ab, depth);
+    }
 
     /* Пробуждение на месте — как в sat.comp (запись идемпотентна). */
     if (sleep_a && length(B.vel_m.xyz) > 0.35) {
