@@ -136,11 +136,13 @@ void main() {
         for (uint pa = 0u; pa < ka; pa++) {
             /* у тела без разложения таблицы нет — часть одна и она «вся» */
             uint ida = pcnts[i] == 0u ? PART_WHOLE : pa;
-            vec3 alo_p, ahi_p, ac, ar;
+            vec3 alo_p, ahi_p, ac;
+            float ar;
             part_world(i, ida, alo_p, ahi_p, ac, ar);
             for (uint pb = 0u; pb < kb; pb++) {
                 uint idb = pcnts[j] == 0u ? PART_WHOLE : pb;
-                vec3 blo_p, bhi_p, bc, br;
+                vec3 blo_p, bhi_p, bc;
+                float br;
                 part_world(j, idb, blo_p, bhi_p, bc, br);
                 if (any(greaterThan(alo_p - vec3(pad), bhi_p))
                     || any(greaterThan(blo_p - vec3(pad), ahi_p))) continue;
