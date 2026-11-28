@@ -30,95 +30,25 @@ const CULL_PERIOD: u64 = 4;
 /// Это свойство прохода SDF, а не ёмкости буферов; прежний потолок 64 тела
 /// его просто скрывал.
 const SDF_BODY_WARN: usize = 96;
-/// Дешёвый порог CCD: если самое быстрое тело за такт смещается меньше этого,
-/// читать буфер тел ради continuous не нужно вовсе (метры).
-const CCD_MIN_MOVE: f64 = 0.05;
 
-/// Длина вектора скорости из `GpuBody` (w — обратная масса, не участвует).
-fn len3(v: [f32; 4]) -> f32 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
-}
-
-/// Разность скоростей пары.
-fn sub3(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2], 0.0]
-}
-
-/// Полуразмер габарита ПОЛЯ тела (максимум по осям, метры). Именно он задаёт
-/// «свой размер» для порога continuous: радиус тетов у шара занижен вдвое.
-fn field_half(f: Option<&crate::field::NodeField>) -> f32 {
-    let Some(f) = f else { return 0.0 };
-    (0..3)
-        .map(|k| (f.dims[k] as f32 - 1.0) * f.step * 0.5)
-        .fold(0.0f32, f32::max)
-}
-
-/// Расстояние от точки `q` до отрезка `p .. p + v*dt` — грубое отсечение пар
-/// перед бисекцией.
-fn segment_point_dist(p: [f32; 4], v: [f32; 4], dt: f32, q: [f32; 4]) -> f32 {
-    let d = [v[0] * dt, v[1] * dt, v[2] * dt];
-    let w = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-    let dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-    let t = if dd > 1e-12 {
-        ((w[0] * d[0] + w[1] * d[1] + w[2] * d[2]) / dd).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let c = [w[0] - d[0] * t, w[1] - d[1] * t, w[2] - d[2] * t];
-    (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()
-}
-
-/// Подробная трассировка прохода CCD (VF_CCD_TRACE=1) — для проб и отладки.
-fn ccd_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VF_CCD_TRACE").is_ok())
-}
-
-/// Обратная масса тела из буфера: у спящего она лежит в `misc[2]`.
-fn gpu_im(g: &GpuBody) -> f32 {
-    if g.misc[1] > 0.5 { g.misc[2] } else { g.vel_m[3] }
-}
-
-/// Обратная инерция тела из буфера: у спящего — в `misc[3]`.
-fn gpu_ii(g: &GpuBody) -> f32 {
-    if g.misc[1] > 0.5 { g.misc[3] } else { g.ang_i[3] }
-}
-
-/// Тело глазами CCD из буфера устройства и набора пробных точек.
-fn ccd_view<'a>(g: GpuBody, b: &'a LiveBody, s: &crate::ccd::ProbeSet) -> crate::ccd::BodyView<'a> {
-    crate::ccd::BodyView {
-        field: b.sdf.as_ref().unwrap(),
-        shift: b.sdf_shift,
-        pos: [g.pos_r[0], g.pos_r[1], g.pos_r[2]],
-        quat: g.quat,
-        vel: [g.vel_m[0], g.vel_m[1], g.vel_m[2]],
-        ang: [g.ang_i[0], g.ang_i[1], g.ang_i[2]],
-        inv_mass: gpu_im(&g),
-        inv_inertia: gpu_ii(&g),
-        shape: s.bb,
-        radius: s.bb.radius.max(1e-4),
-        thin: s.thin,
-        asleep: g.misc[1] > 0.5,
-    }
-}
-
-/// Фазы одного CCD-прохода, микросекунды. Нужны, чтобы «такт стал 33 мс» не
-/// приходилось угадывать: видно, какая фаза его съела.
+/// Фазы CCD-прохода, микросекунды. Сам CCD теперь считает `ccd.comp` (события
+/// приходят из кольца устройства), но оверлей и пробы (`vf_jitter`,
+/// `voxelforge_live`) читают эту структуру — поэтому она остаётся.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CcdPhases {
-    /// Сборка пробных точек (обход сетки поля) — на тела.
+    /// Сборка пробных точек (на GPU — не считается).
     pub probes_us: u32,
-    /// Сколько точек в наборах, собранных за такт.
+    /// Сколько точек в наборах.
     pub probes_n: u32,
-    /// Поиск интервала касания по парам (сканы внутри габарита).
+    /// Поиск интервала касания (на GPU — внутри шейдера).
     pub trace_us: u32,
     /// Бисекция.
     pub bisect_us: u32,
-    /// Итераций бисекции за такт.
+    /// Итераций бисекции.
     pub bisect_iters: u32,
     /// Сколько пар дошло до поиска.
     pub pairs: u32,
-    /// Весь проход: чтение тел + наборы + поиск + заливка.
+    /// Весь проход: чтение тел + события кольца.
     pub total_us: u32,
 }
 
@@ -155,7 +85,7 @@ impl CcdStat {
     }
 
     /// Один проход CCD: в окно и, если окно закрылось, — посчитать и напечатать.
-    fn record(&mut self, ph: CcdPhases, now: std::time::Instant) {
+    pub fn record(&mut self, ph: CcdPhases, now: std::time::Instant) {
         self.ring[self.head] = ph;
         self.head = (self.head + 1) % self.ring.len();
         if self.n < self.ring.len() {
@@ -205,22 +135,16 @@ impl CcdStat {
         self.p99_total_ms = s[idx] * 1e-3;
 
         self.line = format!(
-            "ccd: probes {}  trace {:.2} ms  bisect {:.2} ms  total {:.2} ms",
-            sum.probes_n,
+            "ccd: событий {}  чтение {:.2} ms  total {:.2} ms",
+            sum.pairs,
             sum.trace_us as f32 * 1e-3,
-            sum.bisect_us as f32 * 1e-3,
             sum.total_us as f32 * 1e-3,
         );
         println!(
-            "[ccd] такт: средн {:.2} · макс {:.2} · p99 {:.2} мс | точки {:.3} мс ({} шт) · интервал {:.3} · бисекция {:.3} мс ({} итер) · пар {}",
+            "[ccd] такт: средн {:.2} · макс {:.2} · p99 {:.2} мс | событий {}",
             sum.total_us as f32 * 1e-3,
             self.max_total_ms,
             self.p99_total_ms,
-            sum.probes_us as f32 * 1e-3,
-            sum.probes_n,
-            sum.trace_us as f32 * 1e-3,
-            sum.bisect_us as f32 * 1e-3,
-            sum.bisect_iters,
             sum.pairs,
         );
     }
@@ -308,14 +232,21 @@ impl LiveBody {
             /* Меш здесь НЕ строится: раньше этот println марчил поле целиком
              * ради числа треугольников, и каждый осколок считался дважды
              * (здесь и в `shape_for`) — на мелком поле это удваивало время
-             * раскола. Печатаем только то, что и так известно. */
-            println!(
-                "[body {}] поле SDF: {} · тетов {} · узлов {}",
-                self.id,
-                if tb.sdf.get().is_some() { "ЕСТЬ" } else { "НЕТ — вывод из тетов" },
-                self.tets.len(),
-                tb.sdf.get().map(|f| f.val.len()).unwrap_or(0)
-            );
+             * раскола. Печатаем только то, что и так известно.
+             *
+             * Поле осколка приезжает ПОЗЖЕ, запеканием на устройстве, поэтому
+             * на рождении у него всегда «НЕТ». Строка включается только по
+             * VF_DEBUG; счётчик раскола печатает «с полем/без поля» после
+             * запекания — это и есть правда. */
+            if std::env::var("VF_DEBUG").is_ok() {
+                println!(
+                    "[body {}] поле SDF: {} · тетов {} · узлов {}",
+                    self.id,
+                    if tb.sdf.get().is_some() { "ЕСТЬ" } else { "НЕТ — вывод из тетов" },
+                    self.tets.len(),
+                    tb.sdf.get().map(|f| f.val.len()).unwrap_or(0)
+                );
+            }
         }
         let c = tb.world_centroid();
         /* Поле задано в координатах узлов от `origin`; тело физики живёт от
@@ -420,6 +351,81 @@ fn split_into_parts(frags: Vec<TetBody>, log_id: Option<u64>) -> Vec<TetBody> {
     out
 }
 
+/// Разложить РАСКЛАДКИ осколков на связные части по полю родителя.
+///
+/// Нужно, когда осколок сам несвязный: поле родителя рвётся там, где детали
+/// тоньше шага сетки. Метки компонент считает устройство (`components.comp`),
+/// CPU только раскладывает теты по метке центроида — теты уходят один-к-одному,
+/// поэтому сумма объёмов раскладок равна объёму до деления (масса точная).
+/// Бокс поля и плоскости среза у под-раскладки те же, что у родительской: они
+/// описывают ту же ячейку Вороного, поле печётся тем же `shard_field.comp`.
+fn split_bakes_by_parts(
+    gpu: &mut GpuSim,
+    f: &crate::field::NodeField,
+    bakes: Vec<crate::tet::ShardBake>,
+    log_id: Option<u64>,
+) -> Vec<crate::tet::ShardBake> {
+    let lab = match gpu.run_components(f, crate::parts::DEFAULT_ERODE) {
+        Some(g) => g.labels,
+        None => crate::parts::label_field(f, crate::parts::DEFAULT_ERODE),
+    };
+    if lab.count() < 2 {
+        return bakes;
+    }
+    let mut out: Vec<crate::tet::ShardBake> = Vec::with_capacity(bakes.len());
+    for b in bakes {
+        let mut groups: Vec<(u32, Vec<Tet>)> = Vec::new();
+        for t in &b.tets {
+            let c = t.centroid();
+            let p = [
+                (c[0] / f.step as f64).round() as i32,
+                (c[1] / f.step as f64).round() as i32,
+                (c[2] / f.step as f64).round() as i32,
+            ];
+            let l = lab.at(f, p);
+            let l = if l == u32::MAX { 0 } else { l };
+            match groups.iter_mut().find(|(g, _)| *g == l) {
+                Some((_, ts)) => ts.push(*t),
+                None => groups.push((l, vec![*t])),
+            }
+        }
+        if groups.len() < 2 {
+            out.push(b);
+            continue;
+        }
+        if let Some(id) = log_id {
+            println!("тело {id}: раскладка распалась на {} компонент", groups.len());
+        }
+        for (_, tets) in groups {
+            let mut vol = 0.0f64;
+            let mut c = [0.0f64; 3];
+            for t in &tets {
+                let v = t.volume() as f64;
+                let tc = t.centroid();
+                vol += v;
+                for k in 0..3 {
+                    c[k] += tc[k] * v;
+                }
+            }
+            let vol = vol.max(1e-12);
+            out.push(crate::tet::ShardBake {
+                tets,
+                lo: b.lo,
+                dims: b.dims,
+                step: b.step,
+                planes: b.planes.clone(),
+                volume: vol as f32,
+                centroid: [
+                    (c[0] / vol) as f32,
+                    (c[1] / vol) as f32,
+                    (c[2] / vol) as f32,
+                ],
+            });
+        }
+    }
+    out
+}
+
 pub struct Live {
     pub bodies: Vec<LiveBody>,
     pub gpu: GpuSim,
@@ -490,23 +496,21 @@ pub struct Live {
     /// Скорость, которую CPU узнал от события (выстрел, осколки). Статистика
     /// прошлого такта её не знает — на один такт берём максимум из двух.
     pending_vmax: f32,
+    /// Сколько касаний нашёл CCD за прошлый такт (события из кольца
+    /// устройства; для VF_PERF/диагностики).
+    pub last_ccd: u32,
+    /// Сколько миллисекунд занял CCD на CPU: теперь это только чтение
+    /// счётчика и событий кольца, а не чтение поз и бисекция.
+    pub last_ccd_ms: f32,
     /// Пробные точки CCD на тело (ключ — устойчивый `id`). Поле печётся один
     /// раз на тело, поэтому и точки переиспользуются; слот с новым id их не
-    /// наследует.
+    /// наследует. На GPU-пути CCD сам собирает пробы в шейдере, кэш пуст.
     ccd_probes: Vec<(u64, crate::ccd::ProbeSet)>,
-    /// Сколько раз за такт включился continuous-режим (для VF_PERF/диагностики).
-    pub last_ccd: u32,
-    /// Сколько миллисекунд занял CCD-проход (CPU: чтение тел + бисекция).
-    pub last_ccd_ms: f32,
     /// Фазы последнего прохода и окно статистики (VF_PERF=1).
     pub ccd_ph: CcdPhases,
     pub ccd_stat: CcdStat,
     /// Замерять фазы CCD (VF_PERF=1): таймеры в горячем пути стоят денег.
     ccd_prof: bool,
-    /// Удары, найденные CCD и ждущие раскола: (тело, партнёр, точка, энергия).
-    /// Обрабатываются в НАЧАЛЕ следующего такта — там же, где события с
-    /// устройства, и ДО заливки геометрии: осколки обязаны попасть в пул.
-    ccd_impacts: Vec<(usize, usize, [f32; 3], f32)>,
 }
 
 /// Исходная сцена мира: ПЛИТА на полу, шар-снаряд при выстреле и пул спящих
@@ -678,17 +682,17 @@ impl Live {
             last_vmax: 0.0,
             last_awake: 64,
             pending_vmax: 0.0,
-            ccd_probes: Vec::new(),
             last_ccd: 0,
             last_ccd_ms: 0.0,
+            ccd_probes: Vec::new(),
             ccd_ph: CcdPhases::default(),
             ccd_stat: CcdStat::new(ccd_prof),
             ccd_prof,
-            ccd_impacts: Vec::new(),
         };
         /* Инициализация/загрузка: тело из сейва или сцены может состоять из
          * несвязных кусков. Разбиваем флагом, а не всегда: на обычной плите
-         * это лишний проход по всему полю. */
+         * это лишний проход по всему полю. Связность — `components.comp` на
+         * устройстве, CPU только создаёт тела. */
         if std::env::var("VF_SPLIT_INIT").is_ok() {
             let n = live.split_disconnected_bodies();
             if n > 0 {
@@ -782,396 +786,6 @@ impl Live {
         }
     }
 
-    /// Пробные точки CCD для тела `i` (кэш по устойчивому id: поле печётся
-    /// один раз, поэтому точки тоже). Сборка — обход сетки поля, самая дорогая
-    /// часть CCD, поэтому она ленивая: только для тел, прошедших порог.
-    fn ccd_probe(&mut self, i: usize) -> crate::ccd::ProbeSet {
-        let empty = || crate::ccd::ProbeSet {
-            pts: Vec::new(),
-            bb: crate::ccd::BoxShape::default(),
-            half: [0.0; 3],
-            neg: 0,
-            thin: true,
-        };
-        if i >= self.bodies.len() {
-            return empty();
-        }
-        let id = self.bodies[i].id;
-        if let Some((_, s)) = self.ccd_probes.iter().find(|(cid, _)| *cid == id) {
-            return s.clone();
-        }
-        let Some(f) = self.bodies[i].sdf.as_ref() else {
-            return empty();
-        };
-        /* Габарит — по ТЕТАМ, а не по блоку поля: у блока поля есть запас в
-         * несколько узлов (марчингу нужны внешние слои), и по нему касание
-         * выходило бы раньше настоящего. */
-        let shape = crate::ccd::box_of_tets(&self.bodies[i].local);
-        let s = crate::ccd::probe_set(
-            f,
-            self.bodies[i].sdf_shift,
-            Some(shape),
-            crate::ccd::PROBE_POINTS,
-        );
-        self.ccd_probes.push((id, s.clone()));
-        if self.ccd_probes.len() > 4 * MAX_BODIES {
-            self.ccd_probes.remove(0);
-        }
-        s
-    }
-
-    /// Набор пробных точек тела `i` в кэше ТЕКУЩЕГО такта: одно тело может
-    /// участвовать во многих парах, а обход поля должен случиться один раз.
-    fn ccd_set_for(
-        &mut self,
-        i: usize,
-        sets: &mut Vec<(usize, crate::ccd::ProbeSet)>,
-        ph: &mut CcdPhases,
-    ) -> usize {
-        if let Some(p) = sets.iter().position(|(k, _)| *k == i) {
-            return p;
-        }
-        let t = std::time::Instant::now();
-        let s = self.ccd_probe(i);
-        ph.probes_us += t.elapsed().as_micros() as u32;
-        ph.probes_n += s.pts.len() as u32;
-        sets.push((i, s));
-        sets.len() - 1
-    }
-
-    /// Continuous-режим для быстрых тел (CCD по SDF и габаритам).
-    ///
-    /// Включается ТОЛЬКО когда относительное смещение за такт больше размера
-    /// меньшего тела: медленные тела идут прежним путём и ничего не платят.
-    /// Для такой пары ищем первый момент касания вдоль перемещения, ставим
-    /// туда быстрое тело и гасим нормальную скорость в точке касания — иначе
-    /// тело оказывается по другую сторону партнёра между подшагами
-    /// (туннелирование), а на малой скорости ведёт себя нормально.
-    ///
-    /// Плоскости (пол и стены) идут отдельным проходом ДО пар: у них нет поля,
-    /// и раньше CCD их не покрывал вовсе.
-    fn ccd_pass(&mut self, dt: f32) {
-        self.last_ccd = 0;
-        self.last_ccd_ms = 0.0;
-        self.ccd_ph = CcdPhases::default();
-        if matches!(std::env::var("VF_CCD").as_deref(), Ok("0")) {
-            return;
-        }
-        let t_ccd = std::time::Instant::now();
-        let iters = std::env::var("VF_CCD_ITERS")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(12)
-            .clamp(1, 24);
-        /* Дешёвый порог: без быстрых тел буфер тел не читаем вовсе. */
-        let vmax = (self.pending_vmax as f64).max(self.last_vmax as f64);
-        if vmax <= 0.0 || vmax * dt as f64 <= CCD_MIN_MOVE {
-            return;
-        }
-        let snap = self.gpu.read_bodies();
-        let n = self.bodies.len().min(snap.len());
-        if n < 2 {
-            return;
-        }
-        let mut state: Vec<GpuBody> = snap.clone();
-        let mut changed: Vec<usize> = Vec::new();
-        let mut done: Vec<(usize, usize)> = Vec::new();
-        let mut sets: Vec<(usize, crate::ccd::ProbeSet)> = Vec::new();
-        let mut ph = CcdPhases::default();
-        /* Пол и стены: разрешено `m·p >= d`. Пол — y=0, стены — границы мира. */
-        let planes: [([f32; 3], f32); 5] = [
-            ([0.0, 1.0, 0.0], self.params.lo[1] as f32),
-            ([1.0, 0.0, 0.0], self.params.lo[0] as f32),
-            ([-1.0, 0.0, 0.0], -(self.params.hi[0] as f32)),
-            ([0.0, 0.0, 1.0], self.params.lo[2] as f32),
-            ([0.0, 0.0, -1.0], -(self.params.hi[2] as f32)),
-        ];
-
-        for i in 0..n {
-            if !self.bodies[i].alive || self.bodies[i].sdf.is_none() {
-                continue;
-            }
-            let gi = state[i];
-            if gi.misc[1] > 0.5 {
-                continue; /* спит — continuous не нужен */
-            }
-            let speed = len3(gi.vel_m);
-            /* размер тела — по ГАБАРИТУ ПОЛЯ, а не по радиусу тетов: у шара
-             * r=0.14 теты дают 0.2, и порог срабатывал раньше времени */
-            let half = field_half(self.bodies[i].sdf.as_ref());
-            if !crate::ccd::needs_continuous(speed, dt, half) {
-                if ccd_trace() {
-                    eprintln!("[ccd] тело {i}: порог скорости {speed:.1}*{dt} <= 2*{half:.3}");
-                }
-                continue;
-            }
-            let si = self.ccd_set_for(i, &mut sets, &mut ph);
-            /* ---- плоскости (кандидат, ещё НЕ применяем) ---- */
-            let plane_hit = {
-                let pv = ccd_view(gi, &self.bodies[i], &sets[si].1);
-                let mut best: Option<(f32, [f32; 3], [f32; 3])> = None;
-                for (m, d) in planes.iter() {
-                    if let Some((t, p)) = crate::ccd::plane_contact(&pv, *m, *d, dt) {
-                        if best.map(|(bt, _, _)| t < bt).unwrap_or(true) {
-                            best = Some((t, p, *m));
-                        }
-                    }
-                }
-                best
-            };
-            /* ---- пары тел ---- */
-            let mut best: Option<(usize, crate::ccd::SweepHit)> = None;
-            for j in 0..n {
-                if j == i || !self.bodies[j].alive || self.bodies[j].sdf.is_none() {
-                    continue;
-                }
-                if done.contains(&(i.min(j), i.max(j))) {
-                    continue;
-                }
-                let li = self.bodies[i].sdf.as_ref().map(|f| f.val.len()).unwrap_or(0);
-                let lj = self.bodies[j].sdf.as_ref().map(|f| f.val.len()).unwrap_or(0);
-                /* пробу берём с МЕНЬШЕГО тела: у него точки плотнее, и именно
-                 * его поверхность пересекает партнёра первой */
-                let (probe_i, other_i) = if li <= lj { (i, j) } else { (j, i) };
-                let (pk, ok) = if probe_i == i { (gi, state[j]) } else { (state[j], gi) };
-                if pk.misc[1] > 0.5 && ok.misc[1] > 0.5 {
-                    if ccd_trace() {
-                        eprintln!("[ccd] пара {probe_i}/{other_i}: оба спят");
-                    }
-                    continue;
-                }
-                let pr = field_half(self.bodies[probe_i].sdf.as_ref());
-                let or_ = field_half(self.bodies[other_i].sdf.as_ref());
-                let rel = sub3(ok.vel_m, pk.vel_m);
-                if !crate::ccd::needs_continuous(len3(rel), dt, pr.min(or_)) {
-                    if ccd_trace() {
-                        eprintln!(
-                            "[ccd] пара {probe_i}/{other_i}: отн {:.1}*{dt} <= 2*{:.3} · pk vel {:?} ok vel {:?}",
-                            len3(rel),
-                            pr.min(or_),
-                            pk.vel_m,
-                            ok.vel_m
-                        );
-                    }
-                    continue;
-                }
-                let (sp, so) = (
-                    self.ccd_set_for(probe_i, &mut sets, &mut ph),
-                    self.ccd_set_for(other_i, &mut sets, &mut ph),
-                );
-                if sets[sp].1.pts.is_empty() || sets[so].1.pts.is_empty() {
-                    if ccd_trace() {
-                        eprintln!("[ccd] пара {probe_i}/{other_i}: пустые наборы {} / {}", sets[sp].1.pts.len(), sets[so].1.pts.len());
-                    }
-                    continue;
-                }
-                /* Отсечение по сфере, заметающей путь. ОТНОСИТЕЛЬНАЯ скорость,
-                 * не собственная пробного: пробу берём с МЕНЬШЕГО по полю тела,
-                 * а оно может стоять (замер: пара «мелкий осколок / снаряд» —
-                 * отрезок-точка 3.000 при зазоре 0 и отсечение съедало пару
-                 * целиком). */
-                let move_len = len3(rel) * dt;
-                /* Относительное движение: расстояние от НАЧАЛА координат до
-                 * отрезка «пробное минус партнёр». Раньше отрезок строили от
-                 * позы пробного по его собственной скорости — у стоящего
-                 * мелкого осколка он вырождался в точку, и пара «осколок /
-                 * снаряд» отбрасывалась целиком (замер: 3.000 > 0.847 при
-                 * зазоре 0 — снаряд проходил сквозь). */
-                let dpos = [pk.pos_r[0] - ok.pos_r[0], pk.pos_r[1] - ok.pos_r[1], pk.pos_r[2] - ok.pos_r[2], 0.0];
-                let dvel = [pk.vel_m[0] - ok.vel_m[0], pk.vel_m[1] - ok.vel_m[1], pk.vel_m[2] - ok.vel_m[2], 0.0];
-                let seg = segment_point_dist(dpos, dvel, dt, [0.0; 4]);
-                if seg > (pr + or_) * 1.5 + move_len * 0.0 + 0.05 {
-                    if ccd_trace() {
-                        eprintln!("[ccd] пара {probe_i}/{other_i}: мимо пути, отрезок-точка {seg:.3} > {:.3}", (pr + or_) * 1.5 + 0.05);
-                    }
-                    continue;
-                }
-                ph.pairs += 1;
-                let (pset, oset) = (&sets[sp].1, &sets[so].1);
-                let pv = ccd_view(pk, &self.bodies[probe_i], pset);
-                let ov = ccd_view(ok, &self.bodies[other_i], oset);
-                let mut c = if self.ccd_prof {
-                    Some(crate::ccd::Cost::default())
-                } else {
-                    None
-                };
-                let hit = crate::ccd::first_contact_cost(&pset.pts, &pv, &ov, dt, iters, c.as_mut());
-                if let Some(c) = c {
-                    ph.trace_us += (c.scan_ns / 1000) as u32;
-                    ph.bisect_us += (c.bisect_ns / 1000) as u32;
-                    ph.bisect_iters += c.bisect_iters;
-                }
-                if ccd_trace() {
-                    eprintln!("[ccd] пара {probe_i}/{other_i}: поиск → {hit:?}");
-                }
-                if let Some(hit) = hit {
-                    let better = best.map(|(_, h)| hit.t < h.t).unwrap_or(true);
-                    if better {
-                        best = Some((j, hit));
-                    }
-                }
-            }
-            /* Чей удар раньше — плоскости или партнёра? Применяем ОДИН, самый
-             * ранний: раньше плоскость применялась до пар, и снаряд, летящий
-             * в осколок у стены, гасился о стену в конце того же такта, так и
-             * не проверив осколок (найдено замером: 240 м/с, путь 12 м). */
-            let plane_first = match (&best, &plane_hit) {
-                (None, Some(_)) => true,
-                (Some((_, h)), Some((t, _, _))) => *t < h.t,
-                _ => false,
-            };
-            if plane_first {
-                let (t, p, m) = plane_hit.unwrap();
-                let pv = ccd_view(gi, &self.bodies[i], &sets[si].1);
-                let mut gp = state[i];
-                gp.pos_r[0] += gp.vel_m[0] * dt * t;
-                gp.pos_r[1] += gp.vel_m[1] * dt * t;
-                gp.pos_r[2] += gp.vel_m[2] * dt * t;
-                let (dv, dw) = crate::ccd::plane_impulse(&pv, m, p);
-                gp.vel_m[0] += dv[0];
-                gp.vel_m[1] += dv[1];
-                gp.vel_m[2] += dv[2];
-                gp.ang_i[0] += dw[0];
-                gp.ang_i[1] += dw[1];
-                gp.ang_i[2] += dw[2];
-                gp.prev_pos_r[0] = gp.pos_r[0];
-                gp.prev_pos_r[1] = gp.pos_r[1];
-                gp.prev_pos_r[2] = gp.pos_r[2];
-                state[i] = gp;
-                if !changed.contains(&i) {
-                    changed.push(i);
-                }
-                self.last_ccd += 1;
-                continue;
-            }
-            let Some((j, hit)) = best else { continue };
-            let (fi, fj) = (
-                self.bodies[i].sdf.as_ref().unwrap(),
-                self.bodies[j].sdf.as_ref().unwrap(),
-            );
-            let (probe_i, other_i) = if fi.val.len() <= fj.val.len() { (i, j) } else { (j, i) };
-            let (pi, oi) = (probe_i, other_i);
-            let pk = if pi == i { gi } else { state[j] };
-            let ok = if pi == i { state[j] } else { gi };
-            let set_of = |k: usize| -> (crate::ccd::BoxShape, bool) {
-                sets.iter()
-                    .find(|(x, _)| *x == k)
-                    .map(|(_, s)| (s.bb, s.thin))
-                    .unwrap_or((crate::ccd::BoxShape::default(), true))
-            };
-            let (pbox, pthin) = set_of(pi);
-            let (obox, _othin) = set_of(oi);
-            let pv = crate::ccd::BodyView {
-                field: if pi == i { fi } else { fj },
-                shift: self.bodies[pi].sdf_shift,
-                pos: [pk.pos_r[0], pk.pos_r[1], pk.pos_r[2]],
-                quat: pk.quat,
-                vel: [pk.vel_m[0], pk.vel_m[1], pk.vel_m[2]],
-                ang: [pk.ang_i[0], pk.ang_i[1], pk.ang_i[2]],
-                inv_mass: gpu_im(&pk),
-                inv_inertia: gpu_ii(&pk),
-                shape: pbox,
-                radius: pk.prev_pos_r[3].max(1e-3),
-                thin: pthin,
-                asleep: pk.misc[1] > 0.5,
-            };
-            let ov = crate::ccd::BodyView {
-                field: if pi == i { fj } else { fi },
-                shift: self.bodies[oi].sdf_shift,
-                pos: [ok.pos_r[0], ok.pos_r[1], ok.pos_r[2]],
-                quat: ok.quat,
-                vel: [ok.vel_m[0], ok.vel_m[1], ok.vel_m[2]],
-                ang: [ok.ang_i[0], ok.ang_i[1], ok.ang_i[2]],
-                inv_mass: gpu_im(&ok),
-                inv_inertia: gpu_ii(&ok),
-                shape: obox,
-                radius: ok.prev_pos_r[3].max(1e-3),
-                thin: false,
-                asleep: ok.misc[1] > 0.5,
-            };
-            let imp = crate::ccd::contact_impulse(&pv, &ov, &hit);
-            /* Энергию удара считаем ДО импульса (как impact.comp): по ней
-             * решается раскол. Событие уедет в очередь и обработается в начале
-             * следующего такта — до заливки геометрии осколков. */
-            let energy = {
-                let inv = pv.inv_mass + ov.inv_mass;
-                if self.fracture_enabled && imp.vn < 0.0 && inv > 0.0 {
-                    Some(0.5 * (1.0 / inv) * imp.vn * imp.vn)
-                } else {
-                    None
-                }
-            };
-            /* поза пробного тела — в момент касания (t доля шага) */
-            let mut gp = state[pi];
-            gp.pos_r[0] += pk.vel_m[0] * dt * hit.t;
-            gp.pos_r[1] += pk.vel_m[1] * dt * hit.t;
-            gp.pos_r[2] += pk.vel_m[2] * dt * hit.t;
-            gp.vel_m[0] += imp.dv_a[0];
-            gp.vel_m[1] += imp.dv_a[1];
-            gp.vel_m[2] += imp.dv_a[2];
-            gp.ang_i[0] += imp.dw_a[0];
-            gp.ang_i[1] += imp.dw_a[1];
-            gp.ang_i[2] += imp.dw_a[2];
-            gp.prev_pos_r[0] = gp.pos_r[0];
-            gp.prev_pos_r[1] = gp.pos_r[1];
-            gp.prev_pos_r[2] = gp.pos_r[2];
-            let mut go = state[oi];
-            if go.misc[1] > 0.5 {
-                /* спящего будим: иначе обратная масса нулевая и импульс не
-                 * передаётся (контактный шейдер делает то же самое) */
-                go.misc[1] = 0.0;
-                go.misc[0] = 0.0;
-                go.vel_m[3] = go.misc[2];
-                go.ang_i[3] = go.misc[3];
-                go.anchor = [go.pos_r[0], go.pos_r[1], go.pos_r[2], 0.0];
-            }
-            go.vel_m[0] += imp.dv_b[0];
-            go.vel_m[1] += imp.dv_b[1];
-            go.vel_m[2] += imp.dv_b[2];
-            go.ang_i[0] += imp.dw_b[0];
-            go.ang_i[1] += imp.dw_b[1];
-            go.ang_i[2] += imp.dw_b[2];
-            state[pi] = gp;
-            state[oi] = go;
-            done.push((i.min(j), i.max(j)));
-            if !changed.contains(&pi) {
-                changed.push(pi);
-            }
-            if !changed.contains(&oi) {
-                changed.push(oi);
-            }
-            if let Some(e) = energy {
-                if e >= crate::sim::FRACTURE_ENERGY {
-                    self.ccd_impacts.push((pi, oi, hit.p, e));
-                }
-            }
-            self.last_ccd += 1;
-        }
-        ph.total_us = t_ccd.elapsed().as_micros() as u32;
-        self.last_ccd_ms = ph.total_us as f32 * 1e-3;
-        self.ccd_ph = ph;
-        self.ccd_stat.record(ph, std::time::Instant::now());
-        if changed.is_empty() {
-            return;
-        }
-        let items: Vec<(usize, GpuBody)> = changed.iter().map(|&k| (k, state[k])).collect();
-        self.gpu.write_slots(&items);
-        /* CPU-зеркало этих тел: иначе следующее событие (раскол) зальёт
-         * устаревшие позы и вернёт тело назад. */
-        for k in changed {
-            self.bodies[k].pos = [
-                state[k].pos_r[0] as f64,
-                state[k].pos_r[1] as f64,
-                state[k].pos_r[2] as f64,
-            ];
-            self.bodies[k].vel = [
-                state[k].vel_m[0] as f64,
-                state[k].vel_m[1] as f64,
-                state[k].vel_m[2] as f64,
-            ];
-        }
-    }
-
     /// Такт полностью на GPU: CPU один раз строит пары и заливает их, дальше
     /// всё считает устройство, а тела читаются один раз в конце.
     fn step_gpu(&mut self, dt: f32, substeps: u32, iterations: u32) {
@@ -1238,38 +852,28 @@ impl Live {
             if self.gpu_collide {
                 /* События удара с устройства: 32 байта на тело вместо списка
                  * контактов, и энергия посчитана ДО солвера. Кольцо + счётчик:
-                 * в спокойном такте из GPU уходит 4 байта. */
-            let t = Instant::now();
+                 * в спокойном такте из GPU уходит 4 байта.
+                 *
+                 * Здесь же приходят события CCD (`ccd.comp`): у них в ev0.w
+                 * лежит доля шага t, у обычного удара там ноль. Считать их
+                 * отдельно не нужно — раскол решается по энергии в ev0.x,
+                 * а она у CCD посчитана ДО импульса, как и у impact.comp. */
+                let t_ev = std::time::Instant::now();
                 let ev = self.gpu.read_impact_events();
                 t_reads += t.elapsed().as_secs_f32() * 1000.0;
                 if !ev.is_empty() {
+                    self.last_ccd = ev.iter().filter(|e| e[3] > 0.0).count() as u32;
                     self.fracture_from_events(&ev);
+                } else {
+                    self.last_ccd = 0;
                 }
+                self.last_ccd_ms = t_ev.elapsed().as_secs_f64() as f32 * 1e3;
             } else {
                 let t = Instant::now();
                 let contacts = self.gpu.read_contacts();
                 t_reads += t.elapsed().as_secs_f32() * 1000.0;
                 self.fracture(&contacts);
             }
-        }
-        /* Удары, найденные CCD на прошлом такте: быстрый снаряд останавливается
-         * ДО прохода контактов, поэтому в списке контактов его нет и событие
-         * с устройства не придёт — энергию удара приносим сюда сами. */
-        if self.fracture_enabled && !self.ccd_impacts.is_empty() {
-            let hits = std::mem::take(&mut self.ccd_impacts);
-            let ev: Vec<[f32; 12]> = hits
-                .iter()
-                .map(|(i, j, p, e)| {
-                    [
-                        *e, *i as f32, *j as f32, 0.0, 0.0, 0.0, 0.0, 0.0, p[0], p[1], p[2], 0.0,
-                    ]
-                })
-                .collect();
-            self.fracture_from_events(&ev);
-        }
-
-        if prof {
-            marks[0] = t0.elapsed().as_secs_f32() * 1e3;
         }
         /* Геометрию заливаем ДО пары: иначе на такте спавна снаряда пул
          * ещё пуст, пар нет, и снаряд пролетает сквозь плиту (найдено на
@@ -1298,6 +902,9 @@ impl Live {
                 })
                 .collect();
             self.gpu.upload_sdf(&items);
+            /* Меши пересобираются ЗДЕСЬ же (марчинг на устройстве): вершины
+             * уходят в буферы рендера, окно рисует их indirect-командой. */
+            self.gpu.build_meshes();
             self.geom_dirty = false;
         }
 
@@ -1369,18 +976,6 @@ impl Live {
             if let Ok(n) = v.parse::<u32>() {
                 chunks = chunks.min(n.clamp(1, 12));
             }
-        }
-        /* Continuous-режим для быстрых тел: бисекция вдоль перемещения за такт
-         * ДО отправки такта. Тело, которое за такт смещается дальше своего
-         * размера, ставится в позу первого касания с импульсом там же — иначе
-         * оно оказывается по другую сторону партнёра между подшагами
-         * (туннелирование). Медленные тела этим путём не идут. */
-        if prof {
-            marks[2] = t0.elapsed().as_secs_f32() * 1e3;
-        }
-        self.ccd_pass(dt);
-        if prof {
-            marks[3] = t0.elapsed().as_secs_f32() * 1e3;
         }
         /* Такт отправляем БЕЗ ожидания: к моменту следующего такта (50 мс) GPU
          * давно свободен, и CPU не стоит ни миллисекунды. Результат прошлого
@@ -2187,6 +1782,10 @@ impl Live {
             let t = &self.bodies[ti];
             (t.quat, t.pos, t.vel)
         };
+        /* Сдвиг поля родителя (`lo` относительно центроида) снимаем ДО того,
+         * как слот `ti` займёт осколок: `rebuild()` нового тела перезапишет
+         * `sdf_shift` его собственным. */
+        let parent_shift = self.bodies[ti].sdf_shift;
         /* ПОЛЕ РОДИТЕЛЯ — в осколки. Раньше здесь стоял `sdf: Default::default()`,
          * и `shatter_fields` считал поле заново BFS-ом по занятости: осколки
          * выходили «старой» грубой формы, пока целые тела были гладкими. */
@@ -2225,31 +1824,27 @@ impl Live {
         } else {
             want.clamp(3.0, hi) as usize
         };
-        let mut frags = tb.shatter_biased(n, 0x51ED_2A17 ^ (self.cracks as u64 + 1), focus);
+        /* Затравки и раскладка — на CPU (это ВХОД: параметры раскола), а поле
+         * каждого осколка печёт shard_field.comp: узел = max(f_родителя,
+         * плоскости). Значения узлов с хоста больше не заливаются. */
+        let pts = tb.shatter_pts(n, 0x51ED_2A17 ^ (self.cracks as u64 + 1), focus);
+        let mut bakes = tb.shatter_bakes(&pts);
         /* Осколок сам может быть НЕСВЯЗНЫМ: поле родителя рвётся там, где
-         * детали тоньше шага сетки, и в одном теле оказываются два раздельных
-         * куска. Такие тела раскладываем на отдельные — теты уходят по
-         * центроиду, поэтому сумма объёмов (а значит и масса) сохраняется. */
+         * детали тоньше шага сетки, и в одной раскладке Вороного оказываются
+         * два раздельных куска. Теты раскладки делим по компоненте СВЯЗНОСТИ
+         * родителя (`components.comp`): каждая компонента становится своей
+         * раскладкой (свой объём/центроид), плоскости среза и бокс поля
+         * наследуются. Масса при этом сохраняется: теты уходят один-к-одному. */
         if self.split_parts {
             let parent_id = self.bodies[ti].id;
-            frags = self.split_fragments_gpu(frags, Some(parent_id));
+            bakes = split_bakes_by_parts(&mut self.gpu, tb.sdf(), bakes, Some(parent_id));
         }
-        /* Нехватка слотов не должна молча съедать массу: считаем объём до и
-         * после обрезки и печатаем потерю, если она есть. */
-        let vol_before: f64 = frags.iter().map(|f| f.volume()).sum();
-        frags.truncate(max_new);
-        let vol_after: f64 = frags.iter().map(|f| f.volume()).sum();
-        if vol_after < vol_before * 0.999 {
-            eprintln!(
-                "DIAG split: не хватило слотов — потеряно {:.1}% объёма осколков",
-                (1.0 - vol_after / vol_before.max(1e-12)) * 100.0
-            );
-        }
-        if frags.len() < 2 {
+        bakes.truncate(max_new);
+        if bakes.len() < 2 {
             return;
         }
 
-        let mass_total: f64 = frags.iter().map(|f| DENSITY * f.volume()).sum();
+        let mass_total: f64 = bakes.iter().map(|b| DENSITY * b.volume as f64).sum();
         let v_rms = (2.0 * 0.20 * energy as f64 / mass_total.max(1e-6))
             .sqrt()
             .min(20.0);
@@ -2260,10 +1855,14 @@ impl Live {
         // 20 м/с, хотя импульс снаряда (90 кг × 26 м/с) на 590 кг плиты
         // даёт всего ~4 м/с.
         let mut net = [0.0f64; 3];
-        for fr in frags.iter() {
+        for b in bakes.iter() {
             // центроид осколка в координатах РЕШЁТКИ; c — центроид родителя
             // в тех же координатах, поэтому смещение = разность
-            let fc = fr.world_centroid();
+            let fc = [
+                b.centroid[0] + tb.origin[0],
+                b.centroid[1] + tb.origin[1],
+                b.centroid[2] + tb.origin[2],
+            ];
             let off = rot(tq, [
                 (fc[0] - c[0]) as f64,
                 (fc[1] - c[1]) as f64,
@@ -2272,7 +1871,7 @@ impl Live {
             let w = [off[0] + tpos[0], off[1] + tpos[1], off[2] + tpos[2]];
             let d = [w[0] - point[0] as f64, w[1] - point[1] as f64, w[2] - point[2] as f64];
             let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
-            let m = DENSITY * fr.volume();
+            let m = DENSITY * b.volume as f64;
             for k in 0..3 {
                 net[k] += m * (d[k] / l) as f64;
             }
@@ -2280,15 +1879,20 @@ impl Live {
         let drift = [net[0] / mass_total, net[1] / mass_total, net[2] / mass_total];
 
         let mut rng = crate::tet::Lcg::new(0xB17E_5EED ^ (self.cracks as u64));
-        let mut created = 0usize;
         let mut new_slots: Vec<usize> = Vec::new();
         /* Бюджет общего пула тетов: родитель уже учтён, его теты уйдут
          * осколкам. Если пул кончился — осколок не создаётся с честным логом. */
         let mut pool_left = crate::sim::MAX_POOL_TETS
             .saturating_sub(self.tets_in_use().saturating_sub(self.bodies[ti].tets.len()));
+        /* (слот, номер раскладки) — поле поедет на устройство следующим шагом */
+        let mut born: Vec<(usize, usize)> = Vec::new();
 
-        for (k, fr) in frags.iter().enumerate() {
-            let lc = fr.world_centroid();
+        for (k, b) in bakes.iter().enumerate() {
+            let lc = [
+                b.centroid[0] + tb.origin[0],
+                b.centroid[1] + tb.origin[1],
+                b.centroid[2] + tb.origin[2],
+            ];
             // Мировой центр осколка: `lc` — в координатах решётки, `c` — центроид
             // РОДИТЕЛЯ в тех же координатах (он же и есть tpos). Без вычитания
             // `c` позиция родителя прибавлялась дважды, и осколки рождались
@@ -2313,18 +1917,20 @@ impl Live {
                 ));
                 break;
             };
-            if fr.tets.len() > pool_left {
+            /* Пул тетов: без бюджета спавн осколков молча вытесняет геометрию
+             * целых тел из общего буфера (`MAX_POOL_TETS`). */
+            if b.tets.len() > pool_left {
                 self.free_list.push(slot);
                 self.refused += 1;
                 eprintln!(
                     "[capacity] пул тетов исчерпан: осколок на {} тетов не влез (свободно {}), слотов {}",
-                    fr.tets.len(),
+                    b.tets.len(),
                     pool_left,
                     self.free_slots()
                 );
                 break;
             }
-            pool_left -= fr.tets.len();
+            pool_left -= b.tets.len();
 
             let id = self.new_id();
             let mut body = LiveBody {
@@ -2338,13 +1944,15 @@ impl Live {
                     d[1] / len * speed + tvel[1] * 0.4 - drift[1],
                     d[2] / len * speed + tvel[2] * 0.4 - drift[2],
                 ],
-                mass: DENSITY * fr.volume(),
+                mass: DENSITY * b.volume as f64,
                 radius: 0.2,
-                tets: fr.tets.clone(),
-                origin: fr.origin,
-                sdf: fr.sdf.get().cloned(),
+                tets: b.tets.clone(),
+                origin: tb.origin,
+                /* поле осколка печётся на устройстве — сюда приедет ниже
+                 * (в этой ревизии — обратным чтением, ради CPU-мешера) */
+                sdf: None,
                 sdf_shift: [0.0; 3],
-                level_cap: fr.level_cap,
+                level_cap: tb.level_cap,
                 local: Vec::new(),
                 mesh: -1,
                 lines: -1,
@@ -2356,14 +1964,123 @@ impl Live {
             if !self.gpu_collide {
                 self.mirror[slot] = gpu_body(&body);
             }
+            born.push((slot, k));
             if slot < self.bodies.len() {
                 self.bodies[slot] = body;
             } else {
                 self.bodies.push(body);
             }
             new_slots.push(slot);
-            created += 1;
-            self.created += 1;
+            /* `created` считается ниже как `new_slots.len()`: счётчик на
+             * каждую раскладку тут дублировал бы его. */
+        }
+
+        /* --- поле осколков: ЗАПЕКАНИЕ НА УСТРОЙСТВЕ -------------------------
+         * CPU отдаёт только параметры (бокс, шаг, плоскости Вороного).
+         * Шейдер читает поле РОДИТЕЛЯ из его слота таблицы SDF, поэтому слот
+         * обязан быть заполнен ЗДЕСЬ, а не «когда-нибудь на такте»: полная
+         * заливка таблицы живёт в `step_gpu`, и на CPU-пути она не делалась
+         * вовсе — шаг родителя читался как 0, и КАЖДЫЙ осколок оставался без
+         * поля (тело без коллизий). Один слот — 64 Б дескриптора и до 256 КБ
+         * узлов, и только на раскол. */
+        /* Слот родителя уже занят осколком (`self.bodies[ti]` переписан), но
+         * поле родителя живо в `tb` — его и заливаем. `tb.sdf()` — РОВНО то
+         * поле, по которому CPU считал бокс и плоскости, поэтому шейдер и CPU
+         * видят одну геометрию. */
+        {
+            let f = tb.sdf();
+            let ok = self.gpu.upload_sdf_one(ti, f, parent_shift);
+            if std::env::var("VF_BAKE_DEBUG").is_ok() {
+                eprintln!(
+                    "[bake-dbg] upload_sdf_one слот {ti}: узлов {} lo {:?} шаг {:.4} → {ok}",
+                    f.val.len(),
+                    f.lo,
+                    f.step
+                );
+            }
+        }
+        /* Осколок, занявший слот родителя, печётся в служебный слот — это
+         * делает `bake_shard_fields`; здесь остаётся разложить отказы. */
+        let jobs: Vec<(usize, usize, &crate::tet::ShardBake)> = born
+            .iter()
+            .map(|(slot, k)| (ti, *slot, &bakes[*k]))
+            .collect();
+        let mut with_field = 0usize;
+        let mut lost: Vec<(usize, &'static str)> = Vec::new();
+        if !jobs.is_empty() {
+            let (own, rest): (Vec<_>, Vec<_>) = jobs
+                .into_iter()
+                .partition(|(_, slot, _)| *slot == ti);
+            let mut got: Vec<(usize, Result<crate::sim::BakedShard, crate::sim::BakeFail>)> =
+                Vec::with_capacity(born.len());
+            let v1 = self.gpu.bake_shard_fields(&rest, true);
+            for (i, (_p, slot, _)) in rest.iter().enumerate() {
+                got.push((*slot, v1[i].clone()));
+            }
+            let v2 = self.gpu.bake_shard_fields(&own, true);
+            for (i, (_p, slot, _)) in own.iter().enumerate() {
+                got.push((*slot, v2[i].clone()));
+            }
+            for (slot, r) in got {
+                let b = match r {
+                    Ok(b) if !b.vals.is_empty() => b,
+                    Ok(_) => {
+                        lost.push((slot, "устройство не вернуло узлы"));
+                        continue;
+                    }
+                    Err(e) => {
+                        /* Резерв для скола тоньше узла сетки: среза в узлах нет,
+                         * но тело без поля — это тело без коллизий. Поле
+                         * выводим из занятости его тетов на CPU (тот же путь,
+                         * что у любого тела без запечённого поля) и заливаем в
+                         * слот сами. Дорого это быть не может: такой скол —
+                         * единицы тетов. */
+                        let f = {
+                            let tb = TetBody {
+                                tets: self.bodies[slot].tets.clone(),
+                                level_cap: self.bodies[slot].level_cap,
+                                origin: self.bodies[slot].origin,
+                                sdf: Default::default(),
+                            };
+                            tb.sdf().clone()
+                        };
+                        let shift = self.bodies[slot].sdf_shift;
+                        if self.gpu.upload_sdf_one(slot, &f, shift) {
+                            self.bodies[slot].sdf = Some(f);
+                            with_field += 1;
+                            continue;
+                        }
+                        lost.push((slot, e.text()));
+                        continue;
+                    }
+                };
+                self.bodies[slot].sdf = Some(crate::field::NodeField {
+                    lo: b.lo,
+                    dims: b.dims,
+                    val: b.vals,
+                    step: b.step,
+                });
+                /* Дескриптор слота уже на устройстве, но `shift` в нём нулевой
+                 * (шейдер не знает центроида осколка). 64 байта вместо 250 КБ. */
+                let shift = self.bodies[slot].sdf_shift;
+                let f = self.bodies[slot].sdf.clone().unwrap();
+                self.gpu.upload_sdf_desc(slot, &f, shift);
+                with_field += 1;
+            }
+        }
+        let created = new_slots.len();
+        if std::env::var("VF_DEBUG").is_ok() {
+            println!(
+                "[раскол #{}] осколков {created} · с полем {with_field} · без поля {}",
+                self.cracks + 1,
+                lost.len()
+            );
+            for (slot, why) in &lost {
+                println!(
+                    "  слот {slot} (id {}): поле не запеклось — {why}",
+                    self.bodies[*slot].id
+                );
+            }
         }
 
         // Слоты осколков ОБЯЗАНЫ уехать на GPU в этом же кадре: иначе снимок
@@ -2432,6 +2149,17 @@ impl Live {
         /* Только этот слот: остальные тела в буфере трогать нельзя, их позы
          * новее зеркала. Ни ожидания, ни полного чтения больше не нужно. */
         self.gpu.write_slots(&[(slot, g)]);
+        /* Поле слота гасим сразу: слот переиспользуется, а таблица SDF
+         * перезаливается только по `geom_dirty`. Иначе до перезаливки пары
+         * считались бы по полю УБРАННОГО тела. */
+        self.gpu.clear_sdf_slot(slot);
+        self.bodies[slot].sdf = None;
+        if std::env::var("VF_BAKE_DEBUG").is_ok() {
+            eprintln!(
+                "[despawn] слот {slot} (id {}, {:?}) — поле погашено",
+                self.bodies[slot].id, self.bodies[slot].kind
+            );
+        }
     }
 
     /// Выстрел из точки from в направлении dir.
@@ -2621,6 +2349,32 @@ impl Live {
         /* id начинаются заново — кэш пробных точек по id обязан умереть
          * вместе со сценой, иначе новые тела получат точки старых. */
         self.ccd_probes.clear();
+    }
+
+    /// Каркас тетов тела (отладка окна): только геометрия, поле не нужно.
+    pub fn edges_for(&self, i: usize) -> Option<Vec<[f32; 3]>> {
+        let b = self.bodies.get(i)?;
+        if !b.alive || b.tets.is_empty() {
+            return None;
+        }
+        let tb = TetBody {
+            tets: b.tets.clone(),
+            level_cap: b.level_cap,
+            origin: b.origin,
+            sdf: Default::default(),
+        };
+        Some(tb.edge_lines())
+    }
+
+    /// Буферы МЕША тела на устройстве (вершины, индексы, indirect, смещение
+    /// команды) — окну, чтобы нарисовать vkCmdDrawIndexedIndirect. CPU вершин
+    /// не видит: их пишет marching_tets.comp.
+    pub fn gpu_mesh_handle(&self, i: usize) -> Option<[u64; 4]> {
+        if i >= self.bodies.len() || !self.bodies[i].alive || self.bodies[i].tets.is_empty() {
+            return None;
+        }
+        let (v, ix, ind, off) = self.gpu.mesh_buffers(i);
+        Some([v as usize as u64, ix as usize as u64, ind as usize as u64, off])
     }
 
     /// Формы для окна: у каждого тела свой меш и каркас тетраэдров.
@@ -2857,3 +2611,4 @@ mod parts_tests {
         assert_eq!(parts.len(), 1, "цельное тело делить не надо");
     }
 }
+

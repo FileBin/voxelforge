@@ -267,12 +267,21 @@ const P_PUBLISH: usize = 34;
 const P_FRAMEREAD: usize = 35;
 /// Разметка компонент связности поля (`components.comp`): несвязные тела.
 const P_COMPONENTS: usize = 36;
+/// CCD по SDF на устройстве: зазор вдоль пути, сферный трейсинг, бисекция и
+/// событие касания в кольцо. Позы не покидают GPU.
+const P_CCD: usize = 37;
+/// Запекание поля осколка на устройстве: узел = max(f_родителя, плоскости).
+const P_SHARDFIELD: usize = 38;
+/// Марчинг по тетам на устройстве: вершины и индексы сразу в буферы рендера.
+const P_MESH: usize = 39;
+/// ВЫПУКЛОЕ разложение поля (`convex.comp`): части, их центры и габариты.
+const P_CONVEX: usize = 40;
 
 /// Имена пайплайнов в порядке `pipes` — ТОТ ЖЕ порядок, что у `P_*` выше и у
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
 /// стадии в диагностике производительности, поэтому список — единственный
 /// источник правды и для загрузки, и для таблицы.
-pub const PIPE_NAMES: [&str; 37] = [
+pub const PIPE_NAMES: [&str; 41] = [
     "integrate",
     "clear",
     "count",
@@ -310,11 +319,16 @@ pub const PIPE_NAMES: [&str; 37] = [
     "publish",
     "frame_read",
     "components",
+    "ccd",
+    "shard_field",
+    "marching_tets",
+    "convex",
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
-const PIPE_BUFNS: [u32; 37] = [
+const PIPE_BUFNS: [u32; 41] = [
     1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 7, 8, 6, 5, 1, 2, 3, 2, 2, 4, 9, 1, 7, 5, 6,
-    5, 6, 2, 2, 12,
+    5, 6, 2, 2, 12, 6, 5, 5, 6,
+];
 ];
 /// Ячеек на блок в параллельном скане (совпадает с 16 * 64 в шейдере).
 pub const SCAN_BLOCK: usize = 1024;
@@ -375,10 +389,65 @@ const PAIR_STAGE_IDS: [u32; 6] = [
 /// ёмкости 512: 512 × 65536 × 4 Б = 128 МБ (совпадает с SDF_STRIDE в
 /// sdf_contact.comp). Это и есть главный расход при подъёме ёмкости.
 pub const SDF_STRIDE: usize = 65536;
+/// Слотов в таблице SDF: по слоту на тело плюс ОДИН служебный.
+///
+/// Служебный слот нужен расколу: осколок №0 наследует слот родителя, а
+/// `shard_field.comp` читает поле родителя ИЗ ТОГО ЖЕ слота — при записи
+/// «в себя» один узел затирался бы до того, как его прочтут соседние
+/// (`sample_node` берёт 8 узлов с индексами ≤ своего). Поэтому такой осколок
+/// печётся в служебный слот, а потом копируется в слот тела.
+pub const SDF_SLOTS: usize = MAX_BODIES + 1;
 /// Потолок пар тел в широком проходе SDF: worst case для ёмкости буферов,
 /// 512 · 511 / 2 = 130816. Совпадает с MAX_SDF_PAIRS в common.glsl
 /// (проверяется тестом `shader_caps_match_sim`).
 pub const MAX_SDF_PAIRS: usize = MAX_BODIES * (MAX_BODIES - 1) / 2;
+/// Вершин меша на тело в буферах рендера (совпадает с MAX_VERTS в
+/// marching_tets.comp). Вершины не делятся между треугольниками, поэтому
+/// потолок держим с запасом: у плиты на шаге 0.035 — ~24 тыс.
+pub const MAX_MESH_VERTS: usize = 98304;
+/// Сколько ячеек марчинга может быть у одного тела (потолок диспатча).
+const MAX_MESH_CELLS: u32 = 12288;
+
+/// Плоскостей Вороного на осколок в запекании (совпадает с MAX_PLANES в
+/// shard_field.comp). У Вороного их n−1, у нас тел не больше 64.
+pub const SHARD_MAX_PLANES: usize = 64;
+
+/// Что уехало в слот SDF после запекания осколка: бокс, шаг и (по запросу)
+/// сами значения. CPU узнаёт про поле только это.
+#[derive(Clone, Debug, Default)]
+pub struct BakedShard {
+    pub lo: [i32; 3],
+    pub dims: [usize; 3],
+    pub step: f32,
+    pub vals: Vec<f32>,
+}
+
+/// Почему осколку НЕ досталось поля. Молчаливый отказ — это тело без
+/// коллизий, поэтому причина едет на CPU и попадает в лог при `VF_DEBUG=1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BakeFail {
+    /// Скан не нашёл ни одного узла со значением < 0: в боксе осколка нет
+    /// занятой области (скол целиком за плоскостями среза).
+    EmptySolid,
+    /// Поле осколка не влезает в слот `SDF_STRIDE`.
+    TooManyNodes,
+    /// В таблице SDF нет дескриптора родителя (шаг 0) — запекать не от чего.
+    NoParentField,
+}
+
+impl BakeFail {
+    pub fn text(self) -> &'static str {
+        match self {
+            BakeFail::EmptySolid => "в боксе нет занятой области",
+            BakeFail::TooManyNodes => "поле не влезло в слот SDF",
+            BakeFail::NoParentField => "в таблице SDF нет поля родителя",
+        }
+    }
+}
+
+/// Слов под претензии CCD: пары (64×64) и следом тела (по одному на слот).
+/// Совпадает с PAIR_SLOTS в ccd.comp и сбрасывается в нули перед каждым тактом.
+pub const CCD_PAIR_SLOTS: usize = 4096;
 
 /// Потоки submit'ов ядра (см. `vf_run_stream`): такт — compute с приоритетом
 /// 0.0, кадр — graphics с приоритетом 1.0.
@@ -566,6 +635,18 @@ pub struct GpuSim {
     sdf_paircnt: *mut c_void,
     /// Контакты считает `sdf_contact` по полям вместо `sat` (VF_COLLIDE=sdf).
     pub sdf_collide: bool,
+    /// CCD по SDF на устройстве (по умолчанию включён; VF_CCD=0 выключает).
+    pub ccd: bool,
+    /// Претензии CCD: пары и тела. Сбрасывается в нули перед тактом.
+    ccd_claim: *mut c_void,
+    /// Буферы меша на устройстве: вершины (6 float), индексы (u32) и
+    /// indirect-команды (5 uint на тело). Вершины CPU не читает — окно рисует
+    /// прямо отсюда, vkCmdDrawIndexedIndirect берёт счётчик из памяти.
+    mesh_verts: *mut c_void,
+    mesh_idx: *mut c_void,
+    mesh_cmd: *mut c_void,
+    /// Готовые нули под сброс претензий (не аллоцируем каждый такт).
+    ccd_zero: Vec<u8>,
     lcount: *mut c_void,
     cellcnt: *mut c_void,
     starts: *mut c_void,
@@ -740,10 +821,22 @@ impl GpuSim {
          * тело), пары тел широкого прохода и счётчик. Пул создаётся пустым:
          * незанятые дескрипторы — нули (dims = 0 → поля нет), и шейдер пару
          * с таким телом пропускает. */
-        let sdf_desc = mk(MAX_BODIES * 64, true);
-        let sdf_vals = mk(MAX_BODIES * SDF_STRIDE * 4, true);
+        let sdf_desc = mk(SDF_SLOTS * 64, true);
+        let sdf_vals = mk(SDF_SLOTS * SDF_STRIDE * 4, true);
         let sdf_pairs = mk(MAX_SDF_PAIRS * 8, true);
         let sdf_paircnt = mk(4, true);
+        /* Претензии CCD: пары (4096) + тела (MAX_BODIES). Своя память, чтобы
+         * atomicCompSwap в шейдере никого не толкал локтем. */
+        let ccd_claim = mk((CCD_PAIR_SLOTS + MAX_BODIES) * 4, true);
+        /* Меши: вершины и индексы — только на устройстве (окно рисует из них),
+         * indirect-команды — host-visible: их поля (instanceCount, firstIndex)
+         * ставит CPU, а count набирает atomicAdd в шейдере. */
+        /* VF_MESH_DEBUG=1 — буферы меша host-visible: только для сверки вершин
+         * в пробах (в обычном прогоне вершины с устройства не читаются). */
+        let mesh_host = std::env::var("VF_MESH_DEBUG").is_ok();
+        let mesh_verts = mk(MAX_BODIES * MAX_MESH_VERTS * 6 * 4, mesh_host);
+        let mesh_idx = mk(MAX_BODIES * MAX_MESH_VERTS * 4, mesh_host);
+        let mesh_cmd = mk(MAX_BODIES * 5 * 4, true);
         // Тела обязаны попасть на устройство до первого dispatch.
         unsafe {
             check_status(
@@ -760,7 +853,7 @@ impl GpuSim {
         /* Дескрипторы SDF обязаны стартовать нулями: dims = 0 значит «у тела
          * нет поля», иначе шейдер прочитает мусор буфера как размеры сетки. */
         unsafe {
-            let zeros = vec![0u8; MAX_BODIES * 64];
+            let zeros = vec![0u8; SDF_SLOTS * 64];
             check_status(
                 vf_buffer_write(ctx, sdf_desc, 0, zeros.as_ptr() as *const c_void, zeros.len()),
                 "sdf_desc zero",
@@ -893,6 +986,12 @@ impl GpuSim {
             /* По умолчанию — контакты по SDF-полям. Тет-путь (SAT) остаётся за
              * VF_COLLIDE=gpu: он «жидкий», тела проходят друг сквозь друга. */
             sdf_collide: !matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("gpu")),
+            ccd: !matches!(std::env::var("VF_CCD").as_deref(), Ok("0")),
+            ccd_claim,
+            ccd_zero: vec![0u8; (CCD_PAIR_SLOTS + MAX_BODIES) * 4],
+            mesh_verts,
+            mesh_idx,
+            mesh_cmd,
             lcount,
             cellcnt,
             starts,
@@ -1088,9 +1187,15 @@ impl GpuSim {
             /* lo.w — порог энергии раскола: отдельного vec4 в push-константах
              * нет (128 Б — гарантированный минимум), а это поле пустовало. */
             lo: [p.lo[0], p.lo[1], p.lo[2], FRACTURE_ENERGY],
-            /* hi.w — флаг диагностики прохода пар: в такте это поле больше
-             * никто не читает (число тел для body_init ставит write_slots). */
-            hi: [p.hi[0], p.hi[1], p.hi[2], if self.pair_stats { 1.0 } else { 0.0 }],
+            /* hi.w — БИТОВЫЕ флаги прохода: 1 — CCD (`ccd.comp`), 2 — диагностика
+             * прохода пар (`tet_pairs_flat.comp`). Поле одно, потребители
+             * разные, поэтому биты, а не «кто последний записал». */
+            hi: [
+                p.hi[0],
+                p.hi[1],
+                p.hi[2],
+                (if self.ccd { 1.0 } else { 0.0 }) + (if self.pair_stats { 2.0 } else { 0.0 }),
+            ],
         }
     }
 
@@ -1405,6 +1510,18 @@ impl GpuSim {
                 vf_buffer_write(self.ctx, self.impact_cnt, 0, [0u8; 4].as_ptr() as *const c_void, 4);
                 /* статистика такта: 8 Б на запись и 8 Б на чтение */
                 vf_buffer_write(self.ctx, self.stat, 0, [0u8; 8].as_ptr() as *const c_void, 8);
+                if self.ccd {
+                    /* претензии прошлого такта — в ноль (16 КБ, memcpy в
+                     * отображённую память; без этого пары не считались бы
+                     * дважды, а не считались бы вовсе) */
+                    vf_buffer_write(
+                        self.ctx,
+                        self.ccd_claim,
+                        0,
+                        self.ccd_zero.as_ptr() as *const c_void,
+                        self.ccd_zero.len(),
+                    );
+                }
                 if self.sdf_collide {
                     /* счётчик пар тел — 4 Б; пары строятся один раз на такт
                      * (внутри такта позы меняются, но пересборка пар каждый
@@ -1422,6 +1539,29 @@ impl GpuSim {
 
         let mut steps: Vec<Step> = Vec::new();
         let (a, b) = (self.bodies[0], self.bodies[1]);
+
+        /* CCD — ПЕРВЫМ: он двигает тело в позу касания и гасит нормальную
+         * скорость до того, как такт начнёт интегрировать. Позы при этом не
+         * покидают устройство: наружу уходит только событие (48 Б). */
+        if self.ccd {
+            /* CCD ищет касание вдоль ВСЕГО шага такта, а не подшага: такт потом
+             * дробится на подшаги, и тело, прошедшее партнёра за подшаг, снова
+             * окажется за ним. Push — с полным dt (на CPU-этапе было то же). */
+            let push_ccd = self.push(dt, g_body);
+            steps.push(Step {
+                pipe: P_CCD,
+                bufs: vec![
+                    a,
+                    self.sdf_desc,
+                    self.sdf_vals,
+                    self.impact_ring,
+                    self.impact_cnt,
+                    self.ccd_claim,
+                ],
+                push: push_ccd,
+                groups: [self.n as u32, 1, 1],
+            });
+        }
 
         /* Пары тетов — первыми: контакты ниже читают их. Раньше это был
          * отдельный submit с ожиданием fence, то есть такт на своём же пути
@@ -1943,6 +2083,639 @@ impl GpuSim {
             );
         }
         self.bytes_up += (descs.len() * 64) as u64;
+    }
+
+    /// Дескриптор поля в 64 байта — ровно то, что лежит в таблице SDF.
+    fn desc_of(f: &crate::field::NodeField, shift: [f32; 3]) -> SdfDescGpu {
+        SdfDescGpu {
+            lo_dims: [f.lo[0], f.lo[1], f.lo[2], f.dims[0] as i32],
+            dims2: [f.dims[1] as i32, f.dims[2] as i32, 0, 0],
+            step_pad: [f.step, 0.0, 0.0, 0.0],
+            shift: [shift[0], shift[1], shift[2], 0.0],
+        }
+    }
+
+    /// Залить поле ОДНОГО тела в его слот таблицы SDF: дескриптор и значения.
+    ///
+    /// Нужно расколу. `shard_field.comp` читает поле РОДИТЕЛЯ с устройства, а
+    /// полная заливка таблицы идёт только там, где строится геометрия такта
+    /// (`Live::step_gpu`). На CPU-пути таблица так и оставалась пустой: шаг
+    /// родителя читался как 0, бокс поля выходил вырожденным, и КАЖДЫЙ осколок
+    /// ложился в мир без поля (`[body N] поле SDF: НЕТ`) — без коллизий.
+    /// Возвращает `false`, если поле не влезает в слот (`SDF_STRIDE`).
+    pub fn upload_sdf_one(
+        &mut self,
+        slot: usize,
+        f: &crate::field::NodeField,
+        shift: [f32; 3],
+    ) -> bool {
+        let n = f.val.len();
+        if slot >= MAX_BODIES || f.dims.contains(&0) || n > SDF_STRIDE {
+            eprintln!(
+                "sdf: поле слота {slot} ({n} узлов) не влезает в слот {SDF_STRIDE} — поле не залито"
+            );
+            return false;
+        }
+        let d = Self::desc_of(f, shift);
+        unsafe {
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.sdf_vals,
+                    slot * SDF_STRIDE * 4,
+                    f.val.as_ptr() as *const c_void,
+                    n * 4,
+                ),
+                "upload_sdf_one values",
+            );
+            let raw = std::slice::from_raw_parts(&d as *const SdfDescGpu as *const u8, 64);
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.sdf_desc,
+                    slot * 64,
+                    raw.as_ptr() as *const c_void,
+                    64,
+                ),
+                "upload_sdf_one desc",
+            );
+        }
+        self.bytes_up += (n * 4 + 64) as u64;
+        true
+    }
+
+    /// Обновить ТОЛЬКО дескриптор слота: значения уже на устройстве (их запёк
+    /// `shard_field.comp`). Так слот получает верный `shift` (центр поля
+    /// относительно центроида осколка) без пересылки 250 КБ узлов обратно.
+    pub fn upload_sdf_desc(&mut self, slot: usize, f: &crate::field::NodeField, shift: [f32; 3]) {
+        if slot >= MAX_BODIES || f.dims.contains(&0) {
+            return;
+        }
+        let d = Self::desc_of(f, shift);
+        unsafe {
+            let raw = std::slice::from_raw_parts(&d as *const SdfDescGpu as *const u8, 64);
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.sdf_desc,
+                    slot * 64,
+                    raw.as_ptr() as *const c_void,
+                    64,
+                ),
+                "upload_sdf_desc",
+            );
+        }
+        self.bytes_up += 64;
+    }
+
+    /// Погасить поле слота: `dims = 0` — «поля нет».
+    ///
+    /// Слоты тел переиспользуются (вытеснили снаряд, убрали осколок за
+    /// границу). Пока таблица не перезалита целиком, в слоте лежит дескриптор
+    /// СТАРОГО тела, и шейдер контактов посчитал бы пару по чужому полю.
+    pub fn clear_sdf_slot(&mut self, slot: usize) {
+        if slot >= MAX_BODIES {
+            return;
+        }
+        unsafe {
+            let zeros = [0u8; 64];
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.sdf_desc,
+                    slot * 64,
+                    zeros.as_ptr() as *const c_void,
+                    64,
+                ),
+                "clear_sdf_slot",
+            );
+        }
+    }
+
+    /// Запечь поля осколков НА УСТРОЙСТВЕ: узел = max(f_родителя, плоскости).
+    ///
+    /// CPU отдаёт только параметры (слот родителя и осколка, плоскости и
+    /// ЧЕРНОВОЙ бокс по тетам) — значения узлов с хоста не заливаются.
+    /// Два прохода:
+    ///   1) скан: где у осколка значение < 0 (бокс занятой области);
+    ///   2) запекание в этот бокс, с шагом настолько мелким, насколько влезает
+    ///      слот SDF.
+    /// Наружу (на CPU) из первого прохода уходят ШЕСТЬ ЦЕЛЫХ на осколок — сам
+    /// бокс. Значения узлов CPU видит только при `read_back` (сверка и
+    /// временный CPU-мешер).
+    pub fn bake_shard_fields(
+        &mut self,
+        jobs: &[(usize, usize, &crate::tet::ShardBake)],
+        read_back: bool,
+    ) -> Vec<Result<BakedShard, BakeFail>> {
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        let nj = jobs.len();
+        /* шаг родителя — из таблицы дескрипторов одним чтением */
+        let mut dtab = vec![0u8; MAX_BODIES * 64];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_desc,
+                    0,
+                    dtab.as_mut_ptr() as *mut c_void,
+                    dtab.len(),
+                ),
+                "shard: read descs",
+            );
+        }
+        let step_of = |slot: usize| -> f32 {
+            let o = slot * 64 + 32;
+            f32::from_le_bytes([dtab[o], dtab[o + 1], dtab[o + 2], dtab[o + 3]])
+        };
+        if std::env::var("VF_BAKE_DEBUG").is_ok() {
+            let live = (0..MAX_BODIES)
+                .filter(|&s| step_of(s) > 0.0)
+                .count();
+            let p = jobs[0].0;
+            let o = p * 64;
+            let mut head = [0f32; 4];
+            unsafe {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.sdf_vals,
+                        p * SDF_STRIDE * 4,
+                        head.as_mut_ptr() as *mut c_void,
+                        16,
+                    ),
+                    "dbg vals",
+                );
+            }
+            eprintln!(
+                "[bake-dbg] работ {nj}, дескрипторов с шагом>0: {live}; родитель {p}: lo_dims {:?} dims2 {:?} step {:?} · первые узлы {:?}",
+                i32::from_le_bytes([dtab[o], dtab[o + 1], dtab[o + 2], dtab[o + 3]]),
+                [
+                    i32::from_le_bytes([dtab[o + 16], dtab[o + 17], dtab[o + 18], dtab[o + 19]]),
+                    i32::from_le_bytes([dtab[o + 20], dtab[o + 21], dtab[o + 22], dtab[o + 23]]),
+                ],
+                step_of(p),
+                head
+            );
+        }
+
+        let mut make = |bytes: usize| {
+            let mut b: *mut c_void = std::ptr::null_mut();
+            unsafe {
+                check_status(vf_buffer_new(self.ctx, bytes, 1, &mut b), "shard: buffer");
+            }
+            b
+        };
+        let jb = make(nj * 3 * 16);
+        let pb = make(nj * SHARD_MAX_PLANES * 16);
+        let bb = make(nj * 8 * 4);
+
+        /* --- проход 0: скан занятой области -------------------------------- */
+        let mut jbuf: Vec<[f32; 4]> = Vec::with_capacity(nj * 3);
+        let mut pbuf: Vec<[f32; 4]> = vec![[0.0; 4]; nj * SHARD_MAX_PLANES];
+        let mut scan_groups = 1u32;
+        for (w, (parent, _out, b)) in jobs.iter().enumerate() {
+            let pstep = step_of(*parent);
+            jbuf.push([*parent as f32, 0.0, b.lo[0] as f32, b.lo[1] as f32]);
+            jbuf.push([
+                b.lo[2] as f32,
+                b.dims[0] as f32,
+                b.dims[1] as f32,
+                b.dims[2] as f32,
+            ]);
+            /* в скане узел — родительский, поэтому шаг «осколка» = шаг родителя */
+            jbuf.push([pstep, pstep, b.planes.len() as f32, 0.0]);
+            for (k, (n, d)) in b.planes.iter().take(SHARD_MAX_PLANES).enumerate() {
+                pbuf[w * SHARD_MAX_PLANES + k] = [n[0], n[1], n[2], *d];
+            }
+            scan_groups = scan_groups.max(
+                ((b.dims[0] * b.dims[1] * b.dims[2]) as u32).div_ceil(64),
+            );
+        }
+        let mut binit = vec![0u8; nj * 32];
+        for w in 0..nj {
+            let min = [i32::MAX; 4];
+            let max = [i32::MIN; 4];
+            for (k, v) in min.iter().chain(max.iter()).enumerate() {
+                binit[w * 32 + k * 4..w * 32 + 4 + k * 4]
+                    .copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        unsafe {
+            check_status(
+                vf_buffer_write(self.ctx, jb, 0, jbuf.as_ptr() as *const c_void, jbuf.len() * 16),
+                "shard: jobs",
+            );
+            check_status(
+                vf_buffer_write(self.ctx, pb, 0, pbuf.as_ptr() as *const c_void, pbuf.len() * 16),
+                "shard: planes",
+            );
+            check_status(
+                vf_buffer_write(self.ctx, bb, 0, binit.as_ptr() as *const c_void, binit.len()),
+                "shard: box",
+            );
+        }
+        let mut bufs = [self.sdf_desc, self.sdf_vals, jb, pb, bb];
+        let mut push = self.push(0.0, 0);
+        push.prm1[3] = 1.0;   /* режим «скан» */
+        let mut d = VfDispatch {
+            pipeline: self.pipes[P_SHARDFIELD],
+            buffers: bufs.as_mut_ptr(),
+            n_buffers: 5,
+            push: &push as *const Push as *const c_void,
+            push_bytes: 80,
+            groups: [scan_groups, nj as u32, 1],
+            stage: P_SHARDFIELD as u32,
+        };
+        unsafe {
+            check_status(vf_run(self.ctx, &mut d, 1), "shard_scan");
+        }
+        let t_scan = std::time::Instant::now();
+        let mut braw = vec![0i32; nj * 8];
+        unsafe {
+            check_status(
+                vf_buffer_read(self.ctx, bb, 0, braw.as_mut_ptr() as *mut c_void, braw.len() * 4),
+                "shard: box read",
+            );
+        }
+        self.bytes_down += (braw.len() * 4) as u64;
+        if std::env::var("VF_BAKE_TIME").is_ok() {
+            eprintln!("[bake] скан {:?} ({nj} работ, {} групп)", t_scan.elapsed(), scan_groups);
+        }
+
+        /* --- проход 1: запекание в найденный бокс --------------------------- */
+        let mut out: Vec<Result<BakedShard, BakeFail>> = Vec::with_capacity(nj);
+        let mut keep: Vec<usize> = Vec::new();      /* какие работы пойдут */
+        /* Куда ПИШЕТ шейдер: слот тела, а для осколка, наследующего слот
+         * родителя, — служебный слот. Иначе шейдер читал бы поле родителя из
+         * того места, куда сам же пишет (узел j перезаписан раньше, чем его
+         * прочёл узел 2j). */
+        let mut gpu_dst: Vec<usize> = Vec::new();
+        let mut jbuf2: Vec<[f32; 4]> = Vec::new();
+        let mut descs: Vec<SdfDescGpu> = Vec::new();
+        let mut bake_groups = 1u32;
+        let mut meta: Vec<([i32; 3], [usize; 3], f32)> = Vec::new();
+        for (w, (parent, out_slot, b)) in jobs.iter().enumerate() {
+            let pstep = step_of(*parent);
+            let mn = [braw[w * 8], braw[w * 8 + 1], braw[w * 8 + 2]];
+            let mx = [braw[w * 8 + 4], braw[w * 8 + 5], braw[w * 8 + 6]];
+            if mn[0] > mx[0] || mn[1] > mx[1] || mn[2] > mx[2] {
+                out.push(Err(BakeFail::EmptySolid));   /* занятой области нет */
+                continue;
+            }
+            /* запас 3 узла: срезу нужен слой внешних узлов, иначе поверхность
+             * обрывается на границе бокса (как в CPU-эталоне) */
+            let lo = [mn[0] - 3, mn[1] - 3, mn[2] - 3];
+            let dims = [
+                (mx[0] - mn[0] + 7) as usize,
+                (mx[1] - mn[1] + 7) as usize,
+                (mx[2] - mn[2] + 7) as usize,
+            ];
+            if pstep <= 0.0 {
+                /* Шаг родителя нулевой = в таблице SDF нет его дескриптора.
+                 * Молча уйти в «вырожденный бокс» нельзя: именно так осколки
+                 * рождались без поля (см. `upload_sdf_one`). */
+                out.push(Err(BakeFail::NoParentField));
+                continue;
+            }
+            let (fstep, flo, fdims) = crate::tet::shard_field_box(pstep, &lo, &dims);
+            let nodes = (fdims[0] * fdims[1] * fdims[2]) as u32;
+            if nodes as usize > SDF_STRIDE {
+                out.push(Err(BakeFail::TooManyNodes));
+                continue;
+            }
+            let dst = if out_slot == parent { SDF_SLOTS - 1 } else { *out_slot };
+            jbuf2.push([*parent as f32, dst as f32, flo[0] as f32, flo[1] as f32]);
+            jbuf2.push([
+                flo[2] as f32,
+                fdims[0] as f32,
+                fdims[1] as f32,
+                fdims[2] as f32,
+            ]);
+            jbuf2.push([pstep, fstep, b.planes.len() as f32, 0.0]);
+            bake_groups = bake_groups.max(nodes.div_ceil(64));
+            descs.push(SdfDescGpu {
+                lo_dims: [flo[0], flo[1], flo[2], fdims[0] as i32],
+                dims2: [fdims[1] as i32, fdims[2] as i32, 0, 0],
+                step_pad: [fstep, 0.0, 0.0, 0.0],
+                shift: [0.0; 4],
+            });
+            meta.push((flo, fdims, fstep));
+            keep.push(w);
+            gpu_dst.push(dst);
+            out.push(Ok(BakedShard {
+                lo: flo,
+                dims: fdims,
+                step: fstep,
+                vals: Vec::new(),
+            }));
+        }
+        if keep.is_empty() {
+            unsafe {
+                vf_buffer_free(self.ctx, jb);
+                vf_buffer_free(self.ctx, pb);
+                vf_buffer_free(self.ctx, bb);
+            }
+            return out;
+        }
+        /* плоскости — заново, уже в порядке keep */
+        let mut pbuf2: Vec<[f32; 4]> = vec![[0.0; 4]; keep.len() * SHARD_MAX_PLANES];
+        for (k, w) in keep.iter().enumerate() {
+            let b = jobs[*w].2;
+            for (q, (n, d)) in b.planes.iter().take(SHARD_MAX_PLANES).enumerate() {
+                pbuf2[k * SHARD_MAX_PLANES + q] = [n[0], n[1], n[2], *d];
+            }
+        }
+        unsafe {
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    jb,
+                    0,
+                    jbuf2.as_ptr() as *const c_void,
+                    jbuf2.len() * 16,
+                ),
+                "shard: jobs2",
+            );
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    pb,
+                    0,
+                    pbuf2.as_ptr() as *const c_void,
+                    pbuf2.len() * 16,
+                ),
+                "shard: planes2",
+            );
+            for (k, _w) in keep.iter().enumerate() {
+                let raw = unsafe {
+                    std::slice::from_raw_parts(&descs[k] as *const SdfDescGpu as *const u8, 64)
+                };
+                if gpu_dst[k] < SDF_SLOTS {
+                    check_status(
+                        vf_buffer_write(
+                            self.ctx,
+                            self.sdf_desc,
+                            gpu_dst[k] * 64,
+                            raw.as_ptr() as *const c_void,
+                            64,
+                        ),
+                        "shard: desc",
+                    );
+                }
+            }
+        }
+        let t_bake0 = std::time::Instant::now();
+        let mut bufs2 = [self.sdf_desc, self.sdf_vals, jb, pb, bb];
+        let mut push2 = self.push(0.0, 0);
+        push2.prm1[3] = 0.0;  /* режим «запекание» */
+        let mut d2 = VfDispatch {
+            pipeline: self.pipes[P_SHARDFIELD],
+            buffers: bufs2.as_mut_ptr(),
+            n_buffers: 5,
+            push: &push2 as *const Push as *const c_void,
+            push_bytes: 80,
+            groups: [bake_groups, keep.len() as u32, 1],
+            stage: P_SHARDFIELD as u32,
+        };
+        unsafe {
+            check_status(vf_run(self.ctx, &mut d2, 1), "shard_bake");
+        }
+        self.bytes_up += (jbuf2.len() * 16 + pbuf2.len() * 16 + keep.len() * 64) as u64;
+        if std::env::var("VF_BAKE_TIME").is_ok() {
+            eprintln!("[bake] запекание {:?} ({} работ, {} групп)", t_bake0.elapsed(), keep.len(), bake_groups);
+        }
+
+        /* --- служебный слот → слот тела ------------------------------------
+         * Осколок, занявший слот родителя, пёкся в служебный слот: значения
+         * переносим сюда, и только теперь дескриптор слота тела становится
+         * дескриптором осколка (до запекания по нему читалось поле родителя). */
+        for (k, w) in keep.iter().enumerate() {
+            let slot = jobs[*w].1;
+            if gpu_dst[k] == slot || slot >= MAX_BODIES {
+                continue;
+            }
+            let (_, dims, _) = meta[k];
+            let n = dims[0] * dims[1] * dims[2];
+            let mut v = vec![0.0f32; n];
+            unsafe {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.sdf_vals,
+                        gpu_dst[k] * SDF_STRIDE * 4,
+                        v.as_mut_ptr() as *mut c_void,
+                        n * 4,
+                    ),
+                    "shard: scratch read",
+                );
+                check_status(
+                    vf_buffer_write(
+                        self.ctx,
+                        self.sdf_vals,
+                        slot * SDF_STRIDE * 4,
+                        v.as_ptr() as *const c_void,
+                        n * 4,
+                    ),
+                    "shard: scratch write",
+                );
+                let raw = std::slice::from_raw_parts(&descs[k] as *const SdfDescGpu as *const u8, 64);
+                check_status(
+                    vf_buffer_write(
+                        self.ctx,
+                        self.sdf_desc,
+                        slot * 64,
+                        raw.as_ptr() as *const c_void,
+                        64,
+                    ),
+                    "shard: desc own",
+                );
+            }
+            self.bytes_down += (n * 4) as u64;
+            self.bytes_up += (n * 4 + 64) as u64;
+        }
+
+        if read_back {
+            for (k, w) in keep.iter().enumerate() {
+                let slot = jobs[*w].1;
+                let (_, dims, _) = meta[k];
+                let n = dims[0] * dims[1] * dims[2];
+                let mut v = vec![0.0f32; n];
+                unsafe {
+                    check_status(
+                        vf_buffer_read(
+                            self.ctx,
+                            self.sdf_vals,
+                            slot * SDF_STRIDE * 4,
+                            v.as_mut_ptr() as *mut c_void,
+                            n * 4,
+                        ),
+                        "shard: read",
+                    );
+                }
+                self.bytes_down += (n * 4) as u64;
+                if let Some(o) = out.get_mut(*w) {
+                    if let Ok(o) = o {
+                        o.vals = v;
+                    }
+                }
+            }
+        }
+        unsafe {
+            vf_buffer_free(self.ctx, jb);
+            vf_buffer_free(self.ctx, pb);
+            vf_buffer_free(self.ctx, bb);
+        }
+        out
+    }
+
+
+    /// Собрать МЕШИ ВСЕХ ТЕЛ на устройстве (марчинг по тетам).
+    ///
+    /// Вершины и индексы уходят прямо в буферы рендера, CPU видит только
+    /// indirect-команду (5 uint на тело) — окно рисует её через
+    /// vkCmdDrawIndexedIndirect. Зовётся при смене геометрии (спавн, раскол,
+    /// сброс), а не каждый такт.
+    pub fn build_meshes(&mut self) {
+        if self.n == 0 {
+            return;
+        }
+        /* поля indirect-команд: count — из шейдера, остальные ставим здесь */
+        let mut cmd = vec![0u32; self.n * 5];
+        for (b, c) in cmd.chunks_mut(5).enumerate() {
+            c[0] = 0;                                   /* indexCount */
+            c[1] = 1;                                   /* instanceCount */
+            c[2] = (b * MAX_MESH_VERTS) as u32;         /* firstIndex */
+            c[3] = 0;                                   /* vertexOffset */
+            c[4] = 0;                                   /* firstInstance */
+        }
+        unsafe {
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.mesh_cmd,
+                    0,
+                    cmd.as_ptr() as *const c_void,
+                    cmd.len() * 4,
+                ),
+                "mesh cmd",
+            );
+        }
+        /* число ячеек у самого подробного тела — из таблицы дескрипторов */
+        let mut dtab = vec![0u8; MAX_BODIES * 64];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_desc,
+                    0,
+                    dtab.as_mut_ptr() as *mut c_void,
+                    dtab.len(),
+                ),
+                "mesh: read descs",
+            );
+        }
+        let mut cells_max = 1u32;
+        for b in 0..self.n.min(MAX_BODIES) {
+            let o = b * 64;
+            let rd = |i: usize| {
+                i32::from_le_bytes([dtab[o + i * 4], dtab[o + i * 4 + 1], dtab[o + i * 4 + 2], dtab[o + i * 4 + 3]])
+            };
+            let (nx, ny, nz) = (rd(3), rd(4), rd(5));
+            if nx <= 1 || ny <= 1 || nz <= 1 {
+                continue;
+            }
+            let cells = (((nx - 1) / 2).max(0) as u32)
+                * (((ny - 1) / 2).max(0) as u32)
+                * (((nz - 1) / 2).max(0) as u32);
+            cells_max = cells_max.max(cells);
+        }
+        let mut bufs = [
+            self.sdf_desc,
+            self.sdf_vals,
+            self.mesh_verts,
+            self.mesh_idx,
+            self.mesh_cmd,
+        ];
+        let push = self.push(0.0, 0);
+        let mut d = VfDispatch {
+            pipeline: self.pipes[P_MESH],
+            buffers: bufs.as_mut_ptr(),
+            n_buffers: 5,
+            push: &push as *const Push as *const c_void,
+            push_bytes: 80,
+            groups: [
+                cells_max.min(MAX_MESH_CELLS).div_ceil(64).max(1),
+                self.n as u32,
+                1,
+            ],
+            stage: P_MESH as u32,
+        };
+        unsafe {
+            check_status(vf_run(self.ctx, &mut d, 1), "build_meshes");
+        }
+    }
+
+    /// Сколько индексов нарисовать у тела (из indirect-команды) — для сверок.
+    pub fn mesh_index_count(&mut self, body: usize) -> u32 {
+        let mut c = [0u32; 5];
+        unsafe {
+            check_status(
+                vf_buffer_read(self.ctx, self.mesh_cmd, body * 20, c.as_mut_ptr() as *mut c_void, 20),
+                "mesh cmd read",
+            );
+        }
+        c[0]
+    }
+
+    /// Буферы меша для окна: (вершины, индексы, indirect, смещение команды).
+    pub fn mesh_buffers(&self, body: usize) -> (*mut c_void, *mut c_void, *mut c_void, u64) {
+        unsafe {
+            (
+                vf_buffer_handle(self.mesh_verts),
+                vf_buffer_handle(self.mesh_idx),
+                vf_buffer_handle(self.mesh_cmd),
+                (body * 20) as u64,
+            )
+        }
+    }
+
+    /// Отладочное чтение ВЕРШИН меша (только для сверки в пробах: в такте и в
+    /// окне вершины с устройства не читаются).
+    pub fn read_mesh_debug(&mut self, body: usize, count: usize) -> (Vec<[f32; 6]>, Vec<u32>) {
+        let n = count.min(MAX_MESH_VERTS);
+        let mut f = vec![0f32; n * 6];
+        let mut i = vec![0u32; n];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.mesh_verts,
+                    (body * MAX_MESH_VERTS) * 6 * 4,
+                    f.as_mut_ptr() as *mut c_void,
+                    n * 6 * 4,
+                ),
+                "mesh verts read",
+            );
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.mesh_idx,
+                    (body * MAX_MESH_VERTS) * 4,
+                    i.as_mut_ptr() as *mut c_void,
+                    n * 4,
+                ),
+                "mesh idx read",
+            );
+        }
+        self.bytes_down += (n * 6 * 4 + n * 4) as u64;
+        let verts: Vec<[f32; 6]> = f
+            .chunks(6)
+            .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]])
+            .collect();
+        (verts, i)
     }
 
     /// Пары тел из широкого прохода SDF (диагностика: сколько их нашлось и
@@ -3326,6 +4099,261 @@ impl GpuSim {
         unsafe {
             check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "components");
         }
+    }
+}
+
+
+/// Push-константы `convex.comp` (32 байта, как у `components`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ConvexPush {
+    /// nx, ny, nz, всего узлов.
+    grid: [u32; 4],
+    /// режим, число частей, шаг выборки, запас.
+    par: [u32; 4],
+}
+
+/// Одна часть разложения, как её видит хост: только описание, без вокселей.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuConvexPart {
+    pub count: usize,
+    pub center: [f32; 3],
+    pub bounds: crate::parts::Bounds,
+    /// Максимальное нарушение опорной плоскости (в узлах).
+    pub defect: f32,
+    /// Доля поверхностных узлов с нарушением > 4 % габарита.
+    pub frac: f32,
+}
+
+/// Итог разложения на устройстве: описания частей и цена. Метки узлов —
+/// только по запросу (`want_labels`): рабочему пути они не нужны.
+#[derive(Clone, Debug, Default)]
+pub struct GpuConvex {
+    pub parts: Vec<GpuConvexPart>,
+    /// Сколько раундов резки реально понадобилось.
+    pub rounds: u32,
+    /// Сколько раз части резались (сумма по раундам).
+    pub splits: u32,
+    pub ms: f32,
+    /// Шаг узла поля (метров) — для перевода метрик в метры.
+    pub step: f32,
+    /// Номер части на узел (по запросу).
+    pub labels: Vec<u32>,
+}
+
+impl GpuSim {
+    /// ВЫПУКЛОЕ разложение поля НА УСТРОЙСТВЕ (`convex.comp`).
+    ///
+    /// Хост заливает поле и читает обратно только описания частей: счётчик,
+    /// центр, габарит, дефект (десятки чисел). Метки узлов не читаются, если
+    /// `want_labels == false`. CPU-оракул того же алгоритма — `convex::decompose`.
+    ///
+    /// ВСЕ проходы уходят ОДНИМ submit'ом (массив `VfDispatch`): один dispatch
+    /// на RADV стоит ~0.3–1 мс, и 20 отдельных запусков давали бы 20 мс там,
+    /// где счёта на доли миллисекунды. Ранней остановки по числу резов нет:
+    /// лишний раунд — это один проход по полю, дешевле, чем ожидание GPU.
+    ///
+    /// `None` — пустое поле или разложение не влезло в память.
+    pub fn run_convex(
+        &mut self,
+        f: &crate::field::NodeField,
+        want_labels: bool,
+    ) -> Option<crate::convex::GpuConvex> {
+        if f.dims.contains(&0) {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let (nx, ny, nz) = (f.dims[0], f.dims[1], f.dims[2]);
+        let n = nx * ny * nz;
+        if n == 0 || f.val.len() != n {
+            return None;
+        }
+        let ctx = self.ctx;
+        let mk = |bytes: usize, host: bool| -> *mut c_void {
+            let mut b: *mut c_void = std::ptr::null_mut();
+            unsafe {
+                check_status(vf_buffer_new(ctx, bytes, host as i32, &mut b), "convex: buffer");
+            }
+            b
+        };
+        /* ВСЁ горячее — device-local: поле читается в каждом узле, метки и
+         * описания частей — в цикле замера. Host-visible здесь означает PCIe
+         * на каждый доступ (замер: 79 мс вместо единиц). Обмен с хостом идёт
+         * через один staging-буфер режимами 7..9, как в `components.comp`. */
+        let bval = mk(n * 4, false);
+        let bpart = mk(n * 4, false);
+        let bmeta = mk(crate::convex::MAX_PARTS * 16 * 4, false);
+        let bglob = mk(8 * 4, true);
+        let bstage = mk(n * 4, true);
+        let blist = mk(n * 4, false);
+        let mut bufs = [bval, bpart, bmeta, bglob, bstage, blist];
+        let grid = [nx as u32, ny as u32, nz as u32, n as u32];
+        let stride = crate::convex::sample_stride(n) as u32;
+        let bits: Vec<u32> = f.val.iter().map(|v| v.to_bits()).collect();
+        unsafe {
+            check_status(
+                vf_buffer_write(ctx, bstage, 0, bits.as_ptr() as *const c_void, n * 4),
+                "convex: stage val",
+            );
+        }
+        /* Пуш-константы на каждый dispatch: массив с запасом, чтобы указатели
+         * не переехали при росте (VfDispatch держит сырой указатель). */
+        let mut pushes: Vec<ConvexPush> = Vec::with_capacity(32);
+        let mut ds: Vec<VfDispatch> = Vec::with_capacity(32);
+        let mut push_d = |pushes: &mut Vec<ConvexPush>,
+                          ds: &mut Vec<VfDispatch>,
+                          mode: u32,
+                          elems: u32| {
+            pushes.push(ConvexPush {
+                grid,
+                par: [mode, 1, stride, 0],
+            });
+            let p = pushes.last().unwrap() as *const ConvexPush;
+            ds.push(VfDispatch {
+                pipeline: self.pipes[P_CONVEX],
+                buffers: bufs.as_mut_ptr(),
+                n_buffers: bufs.len() as u32,
+                push: p as *const c_void,
+                push_bytes: std::mem::size_of::<ConvexPush>() as u32,
+                groups: [elems.div_ceil(64).max(1), 1, 1],
+                stage: P_CONVEX as u32,
+            });
+        };
+        let maxp = crate::convex::MAX_PARTS as u32;
+        push_d(&mut pushes, &mut ds, 8, n as u32); /* UPLOAD поля */
+        push_d(&mut pushes, &mut ds, 0, maxp * 16); /* CLEAR */
+        push_d(&mut pushes, &mut ds, 1, n as u32); /* INIT: часть 0 */
+        push_d(&mut pushes, &mut ds, 10, n as u32); /* список выборки поверхности */
+        for _ in 0..crate::convex::MAX_ROUNDS {
+            push_d(&mut pushes, &mut ds, 6, maxp); /* RESET замеров */
+            push_d(&mut pushes, &mut ds, 2, n as u32); /* счётчики/габарит */
+            push_d(&mut pushes, &mut ds, 3, n as u32); /* дефект выпуклости */
+            push_d(&mut pushes, &mut ds, 4, maxp); /* решение о резке */
+            push_d(&mut pushes, &mut ds, 5, n as u32); /* резка */
+        }
+        /* Финальный замер — описания частей после последней резки. */
+        push_d(&mut pushes, &mut ds, 6, maxp);
+        push_d(&mut pushes, &mut ds, 2, n as u32);
+        push_d(&mut pushes, &mut ds, 3, n as u32);
+        push_d(&mut pushes, &mut ds, 7, maxp * 16); /* описания -> staging */
+        let t_sub = std::time::Instant::now();
+        unsafe {
+            check_status(
+                vf_run(ctx, ds.as_mut_ptr(), ds.len() as u32),
+                "convex",
+            );
+        }
+        let t_run = std::time::Instant::now();
+        let mut meta = vec![0u32; crate::convex::MAX_PARTS * 16];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    ctx,
+                    bstage,
+                    0,
+                    meta.as_mut_ptr() as *mut c_void,
+                    meta.len() * 4,
+                ),
+                "convex: meta",
+            );
+        }
+        let mut glob = [0u32; 8];
+        unsafe {
+            check_status(
+                vf_buffer_read(ctx, bglob, 0, glob.as_mut_ptr() as *mut c_void, 32),
+                "convex: glob",
+            );
+        }
+        let t_read = std::time::Instant::now();
+        let prof = std::env::var("VF_CONVEX_PROF").is_ok();
+        if prof {
+            eprintln!(
+                "convex: submit+GPU {:.2} мс · чтения {:.2} мс",
+                (t_run.duration_since(t_sub)).as_secs_f32() * 1e3,
+                (t_read.duration_since(t_run)).as_secs_f32() * 1e3
+            );
+        }
+        let k = glob[0].min(crate::convex::MAX_PARTS as u32).max(1);
+        let mut parts = Vec::new();
+        for p in 0..k as usize {
+            let m = &meta[p * 16..p * 16 + 16];
+            let count = m[0] as usize;
+            if count == 0 {
+                continue;
+            }
+            let lo = [m[8] as i32, m[9] as i32, m[10] as i32];
+            let hi = [m[11] as i32, m[12] as i32, m[13] as i32];
+            let c = count as f32;
+            parts.push(crate::convex::GpuConvexPart {
+                count,
+                center: [
+                    m[4] as f32 / c + f.lo[0] as f32,
+                    m[5] as f32 / c + f.lo[1] as f32,
+                    m[6] as f32 / c + f.lo[2] as f32,
+                ],
+                bounds: crate::parts::Bounds {
+                    lo: [lo[0] + f.lo[0], lo[1] + f.lo[1], lo[2] + f.lo[2]],
+                    hi: [hi[0] + f.lo[0], hi[1] + f.lo[1], hi[2] + f.lo[2]],
+                },
+                defect: f32::from_bits(m[2]),
+                frac: if m[1] > 0 { m[3] as f32 / m[1] as f32 } else { 0.0 },
+            });
+        }
+        let mut labels = Vec::new();
+        if want_labels {
+            labels = vec![0u32; n];
+            let p = ConvexPush {
+                grid,
+                par: [9, 1, stride, 0], /* DOWNLOAD_PART */
+            };
+            let mut d = VfDispatch {
+                pipeline: self.pipes[P_CONVEX],
+                buffers: bufs.as_mut_ptr(),
+                n_buffers: bufs.len() as u32,
+                push: &p as *const ConvexPush as *const c_void,
+                push_bytes: std::mem::size_of::<ConvexPush>() as u32,
+                groups: [(n as u32).div_ceil(64).max(1), 1, 1],
+                stage: P_CONVEX as u32,
+            };
+            unsafe {
+                check_status(vf_run(ctx, &mut d, 1), "convex: labels");
+                check_status(
+                    vf_buffer_read(ctx, bstage, 0, labels.as_mut_ptr() as *mut c_void, n * 4),
+                    "convex: part",
+                );
+            }
+            /* Слоты -> плотные номера в том же порядке, что у `parts`. */
+            let mut map = [u32::MAX; crate::convex::MAX_PARTS];
+            let mut next = 0u32;
+            for p in 0..crate::convex::MAX_PARTS {
+                if meta[p * 16] as usize > 0 {
+                    map[p] = next;
+                    next += 1;
+                }
+            }
+            for l in labels.iter_mut() {
+                *l = if *l == u32::MAX || (*l as usize) >= crate::convex::MAX_PARTS {
+                    u32::MAX
+                } else {
+                    map[*l as usize]
+                };
+            }
+        }
+        let out = crate::convex::GpuConvex {
+            parts,
+            rounds: crate::convex::MAX_ROUNDS,
+            splits: glob[2],
+            ms: t0.elapsed().as_secs_f32() * 1e3,
+            step: f.step,
+            labels,
+            samples: glob[6] as usize,
+        };
+        unsafe {
+            for b in bufs {
+                vf_buffer_free(ctx, b);
+            }
+        }
+        Some(out)
     }
 }
 

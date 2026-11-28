@@ -25,6 +25,172 @@ pub struct SdfContact {
     pub depth: f32,
 }
 
+
+/// Одна ЧАСТЬ тела для контактов: своё поле (вырезка родителя) и мировой центр
+/// части. Часть почти выпукла, поэтому её поле даёт честную опорную плоскость —
+/// нормаль и глубину от СВОЕГО центра, а не от центра всего тора.
+#[derive(Clone, Debug)]
+pub struct PartField {
+    pub field: NodeField,
+    /// Мировой центр масс части (метры).
+    pub center: [f32; 3],
+    /// Мировой центр ТЕЛА: мировые координаты = origin + узел * step.
+    pub origin: [f32; 3],
+}
+
+/// Разложить поле тела на части и вернуть их поля (CPU-оракул).
+///
+/// `origin` — мировой центр тела (как у `TetBody::origin`), `pad` — узлов
+/// пустоты вокруг части (марчингу и трилинейной выборке нужны внешние узлы).
+pub fn parts_of(
+    f: &NodeField,
+    origin: [f32; 3],
+    pad: i32,
+) -> Vec<PartField> {
+    /* Поле части — ВЫРЕЗКА поля тела по габариту части, БЕЗ гашения чужих
+     * областей: для контактов нужна честная поверхность тела в окрестности
+     * части. Гашение (`Part::field`) нужно мешу/полю части как отдельного
+     * тела; в контактах оно ставит рядом с внутренностью плюс, градиент там
+     * скачет, и спуск к паре ближайших точек улетает из перекрытия. */
+    crate::convex::decompose(f)
+        .iter()
+        .map(|p| {
+            let lo = [p.bounds.lo[0] - pad, p.bounds.lo[1] - pad, p.bounds.lo[2] - pad];
+            let dims = [
+                p.bounds.dims()[0] + 2 * pad.max(1) as usize,
+                p.bounds.dims()[1] + 2 * pad.max(1) as usize,
+                p.bounds.dims()[2] + 2 * pad.max(1) as usize,
+            ];
+            PartField {
+            field: crate::field::crop(f, lo, dims),
+            origin,
+            center: [
+                origin[0] + p.center[0] * f.step,
+                origin[1] + p.center[1] * f.step,
+                origin[2] + p.center[2] * f.step,
+            ],
+            }
+        })
+        .collect()
+}
+
+/// Статистика прохода по частям — для доказательства числами.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PartsStats {
+    /// Сколько пар частей прошло отсечение по AABB.
+    pub pairs_tested: usize,
+    /// Сколько пар дали хотя бы один контакт.
+    pub pairs_hit: usize,
+    /// Сколько контактов посчитано (до обрезки по `max_contacts`).
+    pub raw: usize,
+}
+
+/// Контакты «тело A ↔ тело B» ПО ПАРАМ ЧАСТЕЙ.
+///
+/// Каждая пара (часть A, часть B) считается тем же `contacts`, что и тела
+/// целиком: у части своё поле и свой центр, поэтому нормаль и глубина — от
+/// локальной поверхности, а не от общей. Контакты объединяются, сортируются по
+/// глубине и обрезаются по `max_contacts` (как в одиночном проходе).
+pub fn contacts_parts(
+    pa: &[PartField],
+    pb: &[PartField],
+    max_contacts: usize,
+) -> (Vec<SdfContact>, PartsStats) {
+    let mut all: Vec<SdfContact> = Vec::new();
+    let mut st = PartsStats::default();
+    for a in pa {
+        for b in pb {
+            /* Дешёвое отсечение: габариты полей в МИРЕ. Поле части — вырезка
+             * родителя, поэтому его бокс уже узкий: у тора он не накрывает
+             * отверстие, и пара «шар в отверстии» отсекается сразу. */
+            let (alo, ahi) = field_aabb(a);
+            let (blo, bhi) = field_aabb(b);
+            if alo[0] > bhi[0]
+                || ahi[0] < blo[0]
+                || alo[1] > bhi[1]
+                || ahi[1] < blo[1]
+                || alo[2] > bhi[2]
+                || ahi[2] < blo[2]
+            {
+                continue;
+            }
+            st.pairs_tested += 1;
+            let cs = contacts(&a.field, a.origin, &b.field, b.origin, max_contacts);
+            if !cs.is_empty() {
+                st.pairs_hit += 1;
+            }
+            st.raw += cs.len();
+            all.extend(cs);
+        }
+    }
+    all.sort_by(|a, b| b.depth.partial_cmp(&a.depth).unwrap_or(std::cmp::Ordering::Equal));
+    /* Дедуп: контакт ближе шага узла к уже взятому — тот же контакт, он пришёл
+     * от соседних частей на стыке. */
+    let mut out: Vec<SdfContact> = Vec::with_capacity(max_contacts.min(all.len()));
+    for c in all {
+        if out.len() >= max_contacts {
+            break;
+        }
+        let dup = out.iter().any(|o| {
+            let d = [o.p[0] - c.p[0], o.p[1] - c.p[1], o.p[2] - c.p[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 1e-6
+        });
+        if !dup {
+            out.push(c);
+        }
+    }
+    (out, st)
+}
+
+/// Габарит поля в МИРОВЫХ координатах: поле задано в координатах узлов, мир =
+/// `узел * step` (начало координат тела — в нуле).
+fn field_aabb(p: &PartField) -> ([f32; 3], [f32; 3]) {
+    let f = &p.field;
+    let mut lo = [0.0f32; 3];
+    let mut hi = [0.0f32; 3];
+    for k in 0..3 {
+        lo[k] = p.origin[k] + f.lo[k] as f32 * f.step;
+        hi[k] = p.origin[k] + (f.lo[k] + f.dims[k] as i32 - 1) as f32 * f.step;
+    }
+    (lo, hi)
+}
+
+/// Максимальная глубина ВЗАИМНОГО проникновения двух полей, метры.
+///
+/// По узлам сетки A, где оба поля отрицательны: `-max(fA, fB)` (расстояние до
+/// ближайшей из двух поверхностей). Это и есть «насколько тела проросли друг в
+/// друга» — то, что нужно мерить на куче после раскола.
+pub fn penetration(fa: &NodeField, oa: [f32; 3], fb: &NodeField, ob: [f32; 3]) -> f32 {
+    let nx = fa.dims[0];
+    let ny = fa.dims[1];
+    let mut worst = 0.0f32;
+    for z in 0..fa.dims[2] {
+        for y in 0..ny {
+            for x in 0..nx {
+                let i = (z * ny + y) * nx + x;
+                let v = fa.val[i];
+                if v >= 0.0 {
+                    continue;
+                }
+                let world = [
+                    oa[0] + (fa.lo[0] + x as i32) as f32 * fa.step,
+                    oa[1] + (fa.lo[1] + y as i32) as f32 * fa.step,
+                    oa[2] + (fa.lo[2] + z as i32) as f32 * fa.step,
+                ];
+                let q = to_node(fb, ob, world);
+                let w = fb.sample(q) * fb.step;
+                if w < 0.0 {
+                    let d = -v.max(w);
+                    if d > worst {
+                        worst = d;
+                    }
+                }
+            }
+        }
+    }
+    worst
+}
+
 fn to_world(f: &NodeField, origin: [f32; 3], p: [f32; 3]) -> [f32; 3] {
     [
         origin[0] + p[0] * f.step,
@@ -269,4 +435,191 @@ mod tests {
         assert!(!near.is_empty(), "зазор 5 мм должен дать спекулятивный контакт: {:?}",
             cs.iter().map(|c| c.depth).collect::<Vec<_>>());
     }
+}
+
+#[cfg(test)]
+mod torus_parts_tests {
+    //! Коллизии ПО ЧАСТЯМ на торе: шар в отверстии пролетает, шар в стенку
+    //! отскакивает. Числа — глубина и нормаль, до (тело целиком) и после
+    //! (пара частей).
+    use super::*;
+    use crate::convex;
+
+    const STEP: f32 = 0.1; // метров на узел
+
+    /// Точное поле тора: R — радиус кольца, r — радиус трубки (в узлах).
+    fn torus_field(lo: i32, hi: i32, big_r: f32, small_r: f32) -> NodeField {
+        let dim = (hi - lo + 1) as usize;
+        let mut val = vec![0.0f32; dim * dim * dim];
+        let c = 0.5 * (lo + hi) as f32;
+        for z in 0..dim {
+            for y in 0..dim {
+                for x in 0..dim {
+                    let p = [x as f32 + lo as f32 - c, y as f32 + lo as f32 - c, z as f32 + lo as f32 - c];
+                    let ring = (p[0] * p[0] + p[2] * p[2]).sqrt() - big_r;
+                    let d = (ring * ring + p[1] * p[1]).sqrt() - small_r;
+                    val[(z * dim + y) * dim + x] = d; // в узлах
+                }
+            }
+        }
+        NodeField {
+            lo: [lo, lo, lo],
+            dims: [dim, dim, dim],
+            val,
+            step: STEP,
+        }
+    }
+
+    /// Шар радиусом `r` (метры) с центром `c` (метры). Бокс поля считается ОТ
+    /// ШАРА: иначе `contacts` считает габарит по объявленному блоку, а шар
+    /// лежит вне него, и пара «не пересекается».
+    fn ball_field(c: [f32; 3], r: f32) -> NodeField {
+        let lo = ((c[0].min(c[1]).min(c[2]) - r) / STEP).floor() as i32 - 2;
+        let hi = ((c[0].max(c[1]).max(c[2]) + r) / STEP).ceil() as i32 + 2;
+        let dim = (hi - lo + 1) as usize;
+        let mut val = vec![0.0f32; dim * dim * dim];
+        for z in 0..dim {
+            for y in 0..dim {
+                for x in 0..dim {
+                    let p = [
+                        (x as i32 + lo) as f32 * STEP - c[0],
+                        (y as i32 + lo) as f32 * STEP - c[1],
+                        (z as i32 + lo) as f32 * STEP - c[2],
+                    ];
+                    let d = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - r;
+                    val[(z * dim + y) * dim + x] = d / STEP;
+                }
+            }
+        }
+        NodeField {
+            lo: [lo, lo, lo],
+            dims: [dim, dim, dim],
+            val,
+            step: STEP,
+        }
+    }
+
+    /// 1) ШАР В ОТВЕРСТИИ: ни одного контакта — и по частям, и по телу целиком.
+    #[test]
+    fn ball_through_the_hole_passes() {
+        let torus = torus_field(-10, 10, 6.0, 2.5);
+        let parts = parts_of(&torus, [0.0; 3], 3);
+        println!(
+            "тор: частей {} (габариты {:?})",
+            parts.len(),
+            parts.iter().map(|p| p.field.dims).collect::<Vec<_>>()
+        );
+        assert!(parts.len() >= 4, "тор обязан разложиться, частей {}", parts.len());
+        let ball = ball_field([0.0, 0.0, 0.0], 0.12);
+        let whole = contacts(&torus, [0.0; 3], &ball, [0.0; 3], 16);
+        let (pc, st) = contacts_parts(&parts, &[PartField {
+            field: ball.clone(),
+            center: [0.0; 3],
+            origin: [0.0; 3],
+        }], 16);
+        println!(
+            "шар в отверстии: тело целиком {} контактов, по частям {} (пар проверено {})",
+            whole.len(),
+            pc.len(),
+            st.pairs_tested
+        );
+        assert!(whole.is_empty(), "тело целиком нашло ложный контакт в отверстии");
+        assert!(pc.is_empty(), "части нашли ложный контакт в отверстии");
+    }
+
+    /// 2) ШАР В СТЕНКУ: глубина контакта равна аналитическому проникновению,
+    /// нормаль смотрит от тора к шару (+X). Числа — по телу и по части.
+    #[test]
+    fn ball_into_the_wall_bounces() {
+        let big_r = 6.0f32 * STEP;
+        let small_r = 2.5f32 * STEP;
+        let rb = 1.2f32 * STEP;
+        let pen = 0.10f32; // метры (не меньше шага узла: иначе двух отрицательных узлов не найти)
+        let x = big_r + small_r + rb - pen;
+        let torus = torus_field(-10, 10, 6.0, 2.5);
+        let ball = ball_field([x, 0.0, 0.0], rb);
+
+        let whole = contacts(&torus, [0.0; 3], &ball, [0.0; 3], 16);
+        let d_whole = whole.iter().fold(0.0f32, |m, c| m.max(c.depth));
+        let n_whole = whole
+            .iter()
+            .max_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap())
+            .map(|c| c.n);
+
+        let parts = parts_of(&torus, [0.0; 3], 3);
+        let bf = PartField {
+            field: ball.clone(),
+            center: [x, 0.0, 0.0],
+            origin: [0.0; 3],
+        };
+        let (pc, st) = contacts_parts(&parts, &[bf], 16);
+        let d_parts = pc.iter().fold(0.0f32, |m, c| m.max(c.depth));
+        let n_parts = pc
+            .iter()
+            .max_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap())
+            .map(|c| c.n);
+
+        println!(
+            "шар в стенку: аналитика {pen:.3} м · тело целиком глубина {d_whole:.3} м, нормаль {:?}",
+            n_whole
+        );
+        println!(
+            "шар в стенку: по частям глубина {d_parts:.3} м, нормаль {:?} · контактов {} · пар проверено {} из {}",
+            n_parts,
+            pc.len(),
+            st.pairs_tested,
+            parts.len()
+        );
+        assert!(!pc.is_empty(), "части не нашли стенку");
+        assert!(
+            (d_parts - pen).abs() < 2.0 * STEP,
+            "глубина по частям {d_parts} против аналитики {pen}"
+        );
+        assert!(
+            (d_whole - pen).abs() < 2.0 * STEP,
+            "глубина по телу {d_whole} против аналитики {pen}"
+        );
+        for (name, n) in [("части", n_parts), ("тело", n_whole)] {
+            let n = n.expect("нет контакта");
+            assert!(
+                n[0] > 0.9,
+                "{name}: нормаль смотрит не от тора к шару: {n:?}"
+            );
+        }
+
+        /* Геометрическая глубина проникновения в той же позе: разложение её НЕ
+         * меняет — поле-то одно и то же. Это и есть ответ на вопрос «лечит ли
+         * само разложение проросшие тела»: нет, оно даёт локальные нормаль и
+         * глубину, а глубину перекрытия снимает позиционная коррекция. */
+        let p_whole = penetration(&torus, [0.0; 3], &ball, [0.0; 3]);
+        let mut p_parts = 0.0f32;
+        for a in &parts {
+            let v = penetration(&a.field, a.origin, &ball, [0.0; 3]);
+            p_parts = p_parts.max(v);
+        }
+        println!("геометрическое проникновение: тело {p_whole:.3} м, максимум по частям {p_parts:.3} м");
+        assert!(
+            (p_whole - p_parts).abs() < 2.0 * STEP,
+            "разложение изменило геометрию: {p_whole} против {p_parts}"
+        );
+    }
+
+    /// 3) Число частей тора и сохранение объёма — тот же тор, что в тестах
+    /// разложения, но через SDF-контакты: части строятся из поля один раз.
+    #[test]
+    fn torus_parts_keep_volume() {
+        let torus = torus_field(-10, 10, 6.0, 2.5);
+        let ps = convex::decompose(&torus);
+        let solid = torus.val.iter().filter(|v| **v < 0.0).count();
+        let sum: usize = ps.iter().map(|p| p.count).sum();
+        println!(
+            "тор: частей {}, узлов {} против {} ({:+.2}%)",
+            ps.len(),
+            sum,
+            solid,
+            (sum as f64 - solid as f64) / solid as f64 * 100.0
+        );
+        assert_eq!(sum, solid, "узлы разложены не один-к-одному");
+    }
+
 }
