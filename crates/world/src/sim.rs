@@ -283,12 +283,15 @@ const P_SHARDFIELD: usize = 38;
 const P_MESH: usize = 39;
 /// ВЫПУКЛОЕ разложение поля (`convex.comp`): части, их центры и габариты.
 const P_CONVEX: usize = 40;
+/// Широкий проход SDF по ПАРАМ ЧАСТЕЙ (`sdf_pairs_parts.comp`): отсев по
+/// габаритам частей вместо габаритов тел. VF_CONTACT_PARTS=0 — по телам.
+const P_SDFPAIRSP: usize = 41;
 
 /// Имена пайплайнов в порядке `pipes` — ТОТ ЖЕ порядок, что у `P_*` выше и у
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
 /// стадии в диагностике производительности, поэтому список — единственный
 /// источник правды и для загрузки, и для таблицы.
-pub const PIPE_NAMES: [&str; 41] = [
+pub const PIPE_NAMES: [&str; 42] = [
     "integrate",
     "clear",
     "count",
@@ -330,11 +333,12 @@ pub const PIPE_NAMES: [&str; 41] = [
     "shard_field",
     "marching_tets",
     "convex",
+    "sdf_pairs_parts",
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
-const PIPE_BUFNS: [u32; 41] = [
-    1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 7, 8, 6, 5, 1, 2, 3, 2, 2, 4, 9, 1, 7, 5, 6,
-    5, 6, 2, 2, 12, 6, 5, 5, 6,
+const PIPE_BUFNS: [u32; 42] = [
+    1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 7, 8, 6, 5, 1, 2, 3, 2, 2, 4, 9, 1, 9, 5, 6,
+    5, 6, 2, 2, 12, 6, 5, 5, 8, 7,
 ];
 /// Ячеек на блок в параллельном скане (совпадает с 16 * 64 в шейдере).
 pub const SCAN_BLOCK: usize = 1024;
@@ -417,6 +421,11 @@ pub const SDF_SLOTS: usize = MAX_BODIES + 1;
 /// 512 · 511 / 2 = 130816. Совпадает с MAX_SDF_PAIRS в common.glsl
 /// (проверяется тестом `shader_caps_match_sim`).
 pub const MAX_SDF_PAIRS: usize = MAX_BODIES * (MAX_BODIES - 1) / 2;
+/// Потолок числа ВЫПУКЛЫХ частей на тело в постоянной таблице частей
+/// (совпадает с `MAX_PARTS` в `convex.comp` / `convex::MAX_PARTS`).
+pub const PARTS_PER_BODY: usize = crate::convex::MAX_PARTS;
+/// Слов на запись части в таблице: 4 vec4 = габарит, счётчик, центроид, метки.
+pub const PART_WORDS: usize = 16;
 /// Вершин меша на тело в буферах рендера (совпадает с MAX_VERTS в
 /// marching_tets.comp). Вершины не делятся между треугольниками, поэтому
 /// потолок держим с запасом: у плиты на шаге 0.035 — ~24 тыс.
@@ -678,6 +687,28 @@ pub struct GpuSim {
     sdf_vals: *mut c_void,
     sdf_pairs: *mut c_void,
     sdf_paircnt: *mut c_void,
+    /// ПОСТОЯННАЯ ТАБЛИЦА ЧАСТЕЙ: (слот · PARTS_PER_BODY + часть) · 16 слов.
+    /// Габарит и центроид в узлах поля, счётчик узлов, метки (слот, часть).
+    /// Заполняется `convex.comp` (режимы PUBLISH/PUBLISH_COUNT) при запекании
+    /// поля; читается широким проходом пар и контактом. Хост её только
+    /// обнуляет (счётчик частей = 0 при заливке нового поля).
+    part_tab: *mut c_void,
+    /// Число частей на слот (0 — разложения нет, тело = одна часть).
+    part_cnt: *mut c_void,
+    /// Рабочие буферы разложения ОДНОГО тела при запекании (чтобы не
+    /// аллоцировать их на каждый раскол): метки узлов, описания частей,
+    /// счётчики, выборка поверхностных узлов.
+    pb_part: *mut c_void,
+    pb_meta: *mut c_void,
+    pb_glob: *mut c_void,
+    pb_list: *mut c_void,
+    /// Контакты по ПАРАМ ЧАСТЕЙ (по умолчанию). `VF_CONTACT_PARTS=0` — старый
+    /// путь по телам: тот же шейдер контакта, но пары строит `sdf_pairs`.
+    pub sdf_parts: bool,
+    /// Время последнего разложения на устройстве, мс (для отчёта).
+    pub last_parts_ms: f32,
+    /// Сколько тел реально получили части (счётчик для отчёта).
+    pub parts_built: u32,
     /// Контакты считает `sdf_contact` по полям вместо `sat` (VF_COLLIDE=sdf).
     pub sdf_collide: bool,
     /// CCD по SDF на устройстве (по умолчанию включён; VF_CCD=0 выключает).
@@ -928,6 +959,21 @@ impl GpuSim {
         let sdf_vals = mk(SDF_SLOTS * SDF_STRIDE * 4, true);
         let sdf_pairs = mk(MAX_SDF_PAIRS * 8, true);
         let sdf_paircnt = mk(4, true);
+        /* Таблица частей: host-visible намеренно. Атомиков в ней нет (публикация
+         * — одна нить на часть), хост обнуляет только счётчик при заливке поля,
+         * а читают её широкий проход пар (две записи на пару) и контакт — на
+         * порядок меньше обращений, чем чтений поля. Если на дискретной карте
+         * это всплывёт в профиле, таблица уезжает в device-local и копируется
+         * из staging отдельным проходом (как `sdf_vals`). */
+        let part_tab = mk(MAX_BODIES * PARTS_PER_BODY * PART_WORDS * 4, true);
+        let part_cnt = mk(MAX_BODIES * 4, true);
+        /* Рабочие буферы разложения одного тела: метки — по слову на узел
+         * слота, остальное — мелочь. Держим их постоянно, иначе каждый раскол
+         * аллоцировал бы полмегабайта на устройстве. */
+        let pb_part = mk(SDF_STRIDE * 4, false);
+        let pb_meta = mk(PARTS_PER_BODY * PART_WORDS * 4, false);
+        let pb_glob = mk(8 * 4, true);
+        let pb_list = mk(SDF_STRIDE * 4, false);
         /* Претензии CCD: пары (4096) + тела (MAX_BODIES). Своя память, чтобы
          * atomicCompSwap в шейдере никого не толкал локтем. */
         let ccd_claim = mk((CCD_PAIR_SLOTS + MAX_BODIES) * 4, true);
@@ -964,6 +1010,13 @@ impl GpuSim {
             check_status(
                 vf_buffer_write(ctx, sdf_paircnt, 0, [0u8; 4].as_ptr() as *const c_void, 4),
                 "sdf_paircnt zero",
+            );
+            /* Счётчики частей — нули: у тела без разложения частей нет, и
+             * контакт считает его одной частью во весь габарит поля. */
+            let zeros = vec![0u8; MAX_BODIES * 4];
+            check_status(
+                vf_buffer_write(ctx, part_cnt, 0, zeros.as_ptr() as *const c_void, zeros.len()),
+                "part_cnt zero",
             );
         }
 
@@ -1086,6 +1139,18 @@ impl GpuSim {
             sdf_vals,
             sdf_pairs,
             sdf_paircnt,
+            part_tab,
+            part_cnt,
+            pb_part,
+            pb_meta,
+            pb_glob,
+            pb_list,
+            /* Контакты — по ПАРАМ ЧАСТЕЙ (по умолчанию): габарит части уже
+             * габарита поля и у невыпуклого тела режет перебор. VF_CONTACT_PARTS=0
+             * возвращает старый широкий проход по телам для сверки/отката. */
+            sdf_parts: !matches!(std::env::var("VF_CONTACT_PARTS").as_deref(), Ok("0")),
+            last_parts_ms: 0.0,
+            parts_built: 0,
             /* По умолчанию — контакты по SDF-полям. Тет-путь (SAT) остаётся за
              * VF_COLLIDE=gpu: он «жидкий», тела проходят друг сквозь друга. */
             sdf_collide: !matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("gpu")),
@@ -2202,6 +2267,9 @@ impl GpuSim {
                 );
             }
             self.bytes_up += (n * 4) as u64;
+            /* Новое поле — старые части мусор: тело считается одной частью,
+             * пока разложение не опубликует свои. */
+            self.forget_parts(i);
         }
         unsafe {
             check_status(
@@ -2274,6 +2342,7 @@ impl GpuSim {
             );
         }
         self.bytes_up += (n * 4 + 64) as u64;
+        self.forget_parts(slot);
         true
     }
 
@@ -2299,6 +2368,7 @@ impl GpuSim {
             );
         }
         self.bytes_up += 64;
+        self.forget_parts(slot);
     }
 
     /// Погасить поле слота: `dims = 0` — «поля нет».
@@ -2323,6 +2393,7 @@ impl GpuSim {
                 "clear_sdf_slot",
             );
         }
+        self.forget_parts(slot);
     }
 
     /// Запечь поля осколков НА УСТРОЙСТВЕ: узел = max(f_родителя, плоскости).
@@ -3006,6 +3077,31 @@ impl GpuSim {
     /// Переключить контакты на поля (или обратно на SAT) на ходу — для проб.
     pub fn set_sdf_collide(&mut self, on: bool) {
         self.sdf_collide = on;
+    }
+
+    /// Контакты по парам частей (по умолчанию) или старый проход по телам.
+    pub fn set_sdf_parts(&mut self, on: bool) {
+        self.sdf_parts = on;
+    }
+
+    /// Забыть части слота: у нового поля старые габариты частей — мусор.
+    /// Ровно 4 байта host-visible, поэтому это дешевле любого прохода.
+    fn forget_parts(&mut self, slot: usize) {
+        if slot >= MAX_BODIES {
+            return;
+        }
+        unsafe {
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.part_cnt,
+                    slot * 4,
+                    [0u8; 4].as_ptr() as *const c_void,
+                    4,
+                ),
+                "part_cnt reset",
+            );
+        }
     }
 
     /// Обратное чтение пула — только для проверок, в кадре не используется.
@@ -4412,6 +4508,9 @@ struct ConvexPush {
     grid: [u32; 4],
     /// режим, число частей, шаг выборки, запас.
     par: [u32; 4],
+    /// lo поля (xyz, знаковые индексы узлов) и слот тела (w) — для публикации
+    /// таблицы частей. Совпадает с `lo_slot` в `convex.comp`.
+    lo_slot: [u32; 4],
 }
 
 /// Одна часть разложения, как её видит хост: только описание, без вокселей.
@@ -4492,8 +4591,13 @@ impl GpuSim {
         let stage_words = n.max(crate::convex::MAX_PARTS * 16);
         let bstage = mk(stage_words * 4, true);
         let blist = mk(n * 4, false);
-        let mut bufs = [bval, bpart, bmeta, bglob, bstage, blist];
+        /* Таблица частей и счётчик — свои: `run_convex` не трогает постоянную
+         * таблицу тел, это разовое разложение одного поля для сверки. */
+        let bptab = mk(PARTS_PER_BODY * PART_WORDS * 4, false);
+        let bpcount = mk(4, true);
+        let mut bufs = [bval, bpart, bmeta, bglob, bstage, blist, bptab, bpcount];
         let grid = [nx as u32, ny as u32, nz as u32, n as u32];
+        let lo_bits = [f.lo[0] as u32, f.lo[1] as u32, f.lo[2] as u32, 0u32];
         let stride = crate::convex::sample_stride(n) as u32;
         let bits: Vec<u32> = f.val.iter().map(|v| v.to_bits()).collect();
         unsafe {
@@ -4513,6 +4617,7 @@ impl GpuSim {
             pushes.push(ConvexPush {
                 grid,
                 par: [mode, 1, stride, 0],
+                lo_slot: lo_bits,
             });
             let p = pushes.last().unwrap() as *const ConvexPush;
             ds.push(VfDispatch {
@@ -4613,6 +4718,7 @@ impl GpuSim {
             let p = ConvexPush {
                 grid,
                 par: [9, 1, stride, 0], /* DOWNLOAD_PART */
+                lo_slot: lo_bits,
             };
             let mut d = VfDispatch {
                 pipeline: self.pipes[P_CONVEX],
