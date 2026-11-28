@@ -313,7 +313,7 @@ pub const PIPE_NAMES: [&str; 37] = [
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
 const PIPE_BUFNS: [u32; 37] = [
-    1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 7, 8, 6, 4, 1, 2, 3, 2, 2, 4, 9, 1, 7, 5, 6,
+    1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 7, 8, 6, 5, 1, 2, 3, 2, 2, 4, 9, 1, 7, 5, 6,
     5, 6, 2, 2, 12,
 ];
 /// Ячеек на блок в параллельном скане (совпадает с 16 * 64 в шейдере).
@@ -890,9 +890,9 @@ impl GpuSim {
             sdf_vals,
             sdf_pairs,
             sdf_paircnt,
-            /* По умолчанию — SAT (рабочий режим пользователя). VF_COLLIDE=sdf
-             * переключает контакты на поля; старый путь остаётся для сверки. */
-            sdf_collide: matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("sdf")),
+            /* По умолчанию — контакты по SDF-полям. Тет-путь (SAT) остаётся за
+             * VF_COLLIDE=gpu: он «жидкий», тела проходят друг сквозь друга. */
+            sdf_collide: !matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("gpu")),
             lcount,
             cellcnt,
             starts,
@@ -1381,9 +1381,18 @@ impl GpuSim {
         /* SDF: одна рабочая группа на пару тел (64 затравки), число пар
          * шейдер читает из буфера. Групп — по ВОЗМОЖНОМУ числу пар текущей
          * сцены (n·(n−1)/2), а не по ёмкости буфера: иначе при 20 телах
-         * запускались бы 2044 группы вместо 4, и слабое GPU уходило в TDR. */
+         * запускались бы 2044 группы вместо 4, и слабое GPU уходило в TDR.
+         *
+         * ВАЖНО: в `sdf_contact.comp` пара = `gl_GlobalInvocationID.x / 64`,
+         * то есть РОВНО ОДНА рабочая группа на пару. Раньше здесь стояло
+         * `ceil(пар / 64)` — и на сцене из 3 тел (3 пары) запускалась ОДНА
+         * группа, то есть обрабатывалась только пара 0; остальные пары
+         * молча не давали контактов («шар пролетает сквозь шар», хотя
+         * широкая фаза пары нашла). Делить на WG нельзя: пары — это группы,
+         * а не потоки. Лишние группы (par >= pcnt[0]) выходят первой же
+         * проверкой, все 64 потока сразу. */
         let pairs_now = ((self.n * self.n.saturating_sub(1) / 2) as u32).min(MAX_SDF_PAIRS as u32);
-        let g_sdf = (pairs_now + WG - 1) / WG;
+        let g_sdf = pairs_now.max(1);
         let push = self.push(h, g_body);
         {
             let zero = vec![0u8; MAX_BODIES * 32];
@@ -1446,7 +1455,7 @@ impl GpuSim {
              * дороже самих контактов. */
             steps.push(Step {
                 pipe: P_BODYAABB,
-                bufs: vec![a, self.tets, self.span, self.baabb],
+                bufs: vec![a, self.tets, self.span, self.baabb, self.sdf_desc],
                 push,
                 groups: [g_body, 1, 1],
             });
@@ -2111,7 +2120,7 @@ impl GpuSim {
         let mut steps = vec![
             Step {
                 pipe: P_BODYAABB,
-                bufs: vec![self.bodies[0], self.tets, self.span, self.baabb],
+                bufs: vec![self.bodies[0], self.tets, self.span, self.baabb, self.sdf_desc],
                 push,
                 groups: [g_body, 1, 1],
             },
@@ -2279,7 +2288,7 @@ impl GpuSim {
         let mut steps = vec![
             Step {
                 pipe: P_BODYAABB,
-                bufs: vec![self.bodies[0], self.tets, self.span, self.baabb],
+                bufs: vec![self.bodies[0], self.tets, self.span, self.baabb, self.sdf_desc],
                 push,
                 groups: [g_body, 1, 1],
             },

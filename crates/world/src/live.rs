@@ -24,9 +24,11 @@ pub const BULLET_TTL_TICKS: u64 = 160;
 const CULL_PERIOD: u64 = 4;
 /// Потолок, после которого SDF-контакты предупреждают о себе. Широкий проход
 /// SDF перебирает пары ТЕЛ (n(n-1)/2) и на каждую пару сканирует узлы поля:
-/// замер на RX 6600 — 65 тел 13 мс, 130 тел ~330 мс, 163 тела ~660 мс, 256
-/// тел роняют контекст. Это свойство прохода SDF, а не ёмкости буферов;
-/// прежний потолок 64 тела его просто скрывал.
+/// замер — 11.6 мс на 66 телах, 234 мс на 128, 801 мс на 194, 1361 мс на 257.
+/// Тет-путь SAT на тех же сценах заметно дешевле (163 тела — 66.7 мс), но он
+/// «жидкий»; автоматического переключения НЕТ — только предупреждение.
+/// Это свойство прохода SDF, а не ёмкости буферов; прежний потолок 64 тела
+/// его просто скрывал.
 const SDF_BODY_WARN: usize = 96;
 /// Дешёвый порог CCD: если самое быстрое тело за такт смещается меньше этого,
 /// читать буфер тел ради continuous не нужно вовсе (метры).
@@ -609,8 +611,22 @@ impl Live {
          * вызывается при каждом спавне в новый слот. */
         gpu.set_active(1);
         /* Режим контактов задаётся здесь один раз: у мира и у устройства он
-         * обязан совпадать, иначе такт соберёт проходы одного режима. */
-        gpu.set_sdf_collide(matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("sdf")));
+         * обязан совпадать, иначе такт соберёт проходы одного режима.
+         *
+         * ПО УМОЛЧАНИЮ — SDF-поля. Тет-путь (SAT) остаётся за VF_COLLIDE=gpu
+         * для сверки: он «жидкий» — тела проходят друг сквозь друга. */
+        let sdf_on = !matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("gpu"));
+        gpu.set_sdf_collide(sdf_on);
+        if windowed {
+            println!(
+                "[контакты] путь: {}",
+                if sdf_on {
+                    "SDF-поля (по умолчанию; старый тет-путь — VF_COLLIDE=gpu)"
+                } else {
+                    "тет-путь SAT (VF_COLLIDE=gpu)"
+                }
+            );
+        }
         /* Пары тетов строятся ВНУТРИ такта одним submit'ом: отдельный submit с
          * ожиданием fence держал поток физики до GPU на каждом такте. */
         let gpu_pairs = std::env::var("VF_PAIRS").map(|v| v == "gpu").unwrap_or(false);
@@ -625,11 +641,12 @@ impl Live {
             free_list: Vec::new(),
             frames: 0,
             bullets: std::collections::VecDeque::new(),
-            gpu_collide: matches!(
-                std::env::var("VF_COLLIDE").as_deref(),
-                Ok("gpu") | Ok("sdf")
-            ),
-            sdf_collide: matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("sdf")),
+            /* Контакты считает устройство в ОБОИХ режимах (меняется только
+             * проход: sdf_contact или sat). Раньше здесь стояло «окружение
+             * равно gpu|sdf», и с новым умолчанием (переменная не задана) мир
+             * молча уходил на CPU-солвер. */
+            gpu_collide: true,
+            sdf_collide: !matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("gpu")),
             /* Разбиение несвязных тел: включено, `VF_SPLIT=0` выключает.
              * Нужно потому, что поле родителя рвётся там, где детали тоньше
              * шага сетки, и в ОДНОМ теле оказываются два раздельных куска. */
@@ -1204,12 +1221,16 @@ impl Live {
             self.cull(false);
         }
         /* SDF-контакты не тянут сотни тел (см. SDF_BODY_WARN): предупредить
-         * ОДИН раз, пока такт ещё вменяемый, а не молчать до зависания. */
+         * ОДИН раз, пока такт ещё вменяемый, а не молчать до зависания.
+         * НЕ переключать автоматически: выбор пути — за пользователем. */
         if self.sdf_collide && !self.sdf_warned && self.alive_count() > SDF_BODY_WARN {
             self.sdf_warned = true;
             eprintln!(
-                "[capacity] SDF-контакты: {} тел (потолок без провала такта ~{SDF_BODY_WARN}). \
-                 Для больших сцен запускайте без VF_COLLIDE=sdf (контакты SAT на CPU)",
+                "[capacity] SDF-контакты: {} тел (порог предупреждения {SDF_BODY_WARN}). \
+                 Стоимость прохода растёт как пары тел: 66 тел — 11.6 мс, 128 — 234 мс, \
+                 194 — 801 мс, 257 — 1361 мс. Тет-путь SAT дешевле (163 тела — 66.7 мс), \
+                 но он «жидкий»: тела проходят друг сквозь друга. Вернуться на него: \
+                 VF_COLLIDE=gpu. Переключения нет — решение за вами",
                 self.alive_count()
             );
         }
@@ -2511,6 +2532,60 @@ impl Live {
         self.refresh_vmax();
         self.last_awake = self.last_awake.max(1);
         true
+    }
+
+    /// Поставить в мир готовое тело (пробы и тесты): та же запись слота, что у
+    /// снаряда, но форма приходит снаружи. Поле берётся запечённое в `tb`
+    /// (без него SDF-контактам у тела нечего считать, и оно живёт только на
+    /// тет-пути).
+    pub fn spawn_tet(
+        &mut self,
+        tb: &TetBody,
+        pos: [f64; 3],
+        vel: [f64; 3],
+        kind: Kind,
+    ) -> Option<usize> {
+        let slot = self.free_slot()?;
+        let id = self.new_id();
+        let mut body = LiveBody {
+            id,
+            crack_after: 0,
+            pos,
+            quat: [1.0, 0.0, 0.0, 0.0],
+            vel,
+            mass: DENSITY * tb.volume(),
+            radius: 0.5,
+            tets: tb.tets.clone(),
+            origin: tb.origin,
+            level_cap: tb.level_cap,
+            sdf: tb.sdf.get().cloned(),
+            sdf_shift: [0.0; 3],
+            local: Vec::new(),
+            mesh: -1,
+            lines: -1,
+            kind,
+            alive: true,
+            /* Возраст считается от такта спавна (TTL снаряда, деспавн). Поле
+             * пришло из merge с jitter-веткой; у `spawn_tet` его не было, и
+             * сборка падала на E0063 — тело-проба рождалось без возраста. */
+            born: self.ticks,
+        };
+        body.rebuild();
+        body.radius = body.radius_of();
+        if slot < self.bodies.len() {
+            self.bodies[slot] = body;
+        } else {
+            self.bodies.push(body);
+        }
+        let gb = gpu_body(&self.bodies[slot]);
+        if !self.gpu_collide {
+            self.mirror[slot] = gb;
+        }
+        self.gpu.write_slots(&[(slot, gb)]);
+        self.geom_dirty = true;
+        self.refresh_vmax();
+        self.last_awake = self.last_awake.max(1);
+        Some(slot)
     }
 
     /// Сброс: снова один цельный объект.
