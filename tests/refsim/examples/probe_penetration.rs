@@ -76,6 +76,10 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(100);
+    let speed: f64 = std::env::var("VF_SPEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(9.0);
     let shots: usize = std::env::var("VF_SHOTS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -90,7 +94,7 @@ fn main() {
     }
     for k in 0..shots {
         let z = -0.35 + 0.35 * k as f64;
-        w.shoot([-3.0, 1.15, z], [1.0, -0.06, 0.0], 26.0);
+        w.shoot([-3.0, 1.15, z], [1.0, -0.06, 0.0], speed);
         for _ in 0..4 {
             w.step(dt, 8, 8);
         }
@@ -99,7 +103,7 @@ fn main() {
     let mut worst_all = 0.0f32;
     for t in 0..ticks {
         w.step(dt, 8, 8);
-        if t % 10 != 9 && t + 1 != ticks {
+        if t < 8 || (t % 4 != 3 && t + 1 != ticks) {
             continue;
         }
         w.gpu.wait_idle();
