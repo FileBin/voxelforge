@@ -75,19 +75,30 @@ fn run(name: &str, body: &TetBody, low: f32, want: f64) -> Row {
 
     let pf = w.bodies[0].sdf.as_ref().unwrap().clone();
     let ppos = w.bodies[0].pos;
-    /* Поле задано в системе с началом в МИРОВОМ ЦЕНТРЕ тела (так его читают
-     * и движок, и CPU-оракул), а не в TetBody::origin. */
-    let po = [ppos[0] as f32, ppos[1] as f32, ppos[2] as f32];
-    let plate_top = cross_y(&pf, po, 0.0, 0.0, ppos[1] as f32, 1.0);
+    /* НАЧАЛО ПОЛЯ В МИРЕ = pos + sdf_shift, а не pos: у тела из BCC-тетов
+     * центроид смещён от центра куба на 4/3 узла (0.0467 м при шаге 0.035), и
+     * движок сдвигает поле на эту величину (node_to_world в sdf_contact.comp).
+     * Пренебречь нельзя: у шара сдвиг нулевой, у плиты — 4.67 см, и пара
+     * «шар на плите» мерилась бы на 4.67 см глубже, чем есть. */
+    let psh = w.bodies[0].sdf_shift;
+    let po = [ppos[0] as f32 + psh[0], ppos[1] as f32 + psh[1], ppos[2] as f32 + psh[2]];
+    let plate_top = cross_y(&pf, po, 0.0, 0.0, po[1], 1.0);
 
-    let y = plate_top as f64 - low as f64 - want;
+    /* тот же сдвиг у нового тела (считается так же, как в Live) */
+    let c = body.world_centroid();
+    let bsh = [
+        body.origin[0] - c[0] as f32,
+        body.origin[1] - c[1] as f32,
+        body.origin[2] - c[2] as f32,
+    ];
+    let y = plate_top as f64 - low as f64 - want - bsh[1] as f64;
     let slot = w
         .spawn_tet(body, [0.0, y, 0.0], [0.0; 3], Kind::Target)
         .expect("нет слота под тело");
-    let o = [0.0, y as f32, 0.0];
+    let o = [bsh[0], y as f32 + bsh[1], bsh[2]];
 
     /* факт — по полям, независимо от оракула */
-    let fact = plate_top - cross_y(body.sdf(), o, 0.0, 0.0, y as f32, -1.0);
+    let fact = plate_top - cross_y(body.sdf(), o, 0.0, 0.0, o[1], -1.0);
     let cpu_cs = contacts(&pf, po, body.sdf(), o, 24);
     let cpu = cpu_cs.iter().fold(f32::MIN, |m, c| m.max(c.depth));
 
@@ -105,6 +116,9 @@ fn run(name: &str, body: &TetBody, low: f32, want: f64) -> Row {
                 .collect::<Vec<_>>()
         );
         println!("  {name}: пары {:?}", pr);
+    }
+    if std::env::var("VF_VERBOSE").is_ok() {
+        println!("  {name}: сдвиг тела расчёт {bsh:?} · в мире {:?}", w.bodies[slot].sdf_shift);
     }
     let cs = w.gpu.read_contacts();
     let gpu_cs: Vec<_> = cs[slot].iter().filter(|c| c.other == 0).copied().collect();
