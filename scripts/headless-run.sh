@@ -28,7 +28,7 @@ mkdir -p "$XDG_RUNTIME_DIR" "$HOME"
 chmod 700 "$XDG_RUNTIME_DIR"
 
 export WLR_BACKENDS=headless
-export WLR_RENDERER=pixman
+export WLR_RENDERER="${WLR_RENDERER:-pixman}"
 export WLR_LIBINPUT_NO_DEVICES=1
 export SDL_VIDEODRIVER=wayland
 export SDL_VIDEO_DRIVER=wayland

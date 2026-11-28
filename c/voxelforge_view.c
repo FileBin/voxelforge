@@ -88,9 +88,16 @@ struct vf_view {
      * дескрипторов и push-констант. Вершины собираются на CPU каждый кадр. */
     VkPipeline pipe_ui;
     VkPipelineLayout lay_ui;
-    VkBuffer ui_vbuf;
-    VkDeviceMemory ui_vmem;
-    float *ui_ptr;
+    /* Вершинный буфер оверлея — СВОЙ на слот кольца. Общего быть не может: с
+     * двумя кадрами в полёте CPU собирает вершины кадра N, пока GPU ещё
+     * читает буфер кадра N-1, — это гонка «запись хоста против чтения
+     * устройства», и лечится она не ожиданием, а разделением по слоту (слот
+     * освобождается его fence'ом в vf_view_begin). */
+    VkBuffer ui_vbuf[VF_FIF];
+    VkDeviceMemory ui_vmem[VF_FIF];
+    float *ui_ptr_fif[VF_FIF];  /* замапленные вершины по слотам */
+    VkBuffer ui_buf;            /* буфер текущего слота (для bind) */
+    float *ui_ptr;              /* то же, указатель текущего слота */
     uint32_t ui_n;      /* вершин в буфере за этот кадр */
     uint32_t ui_cap;    /* вершин максимум */
     vf_perf_row perf_rows[VF_PERF_MAX_ROWS];
@@ -822,13 +829,16 @@ vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *tit
 
 
     /* Вершинный буфер оверлея: host-visible и постоянно замапен — вершины
-     * собираются на CPU каждый кадр, а кадр начинается после fence, так что
-     * прошлый кадр этот буфер уже не читает. */
-    if (!make_buffer(v, VF_UI_VBUF_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &v->ui_vbuf,
-                     &v->ui_vmem,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-        return st(18, "ui vbuf");
-    vkMapMemory(v->dev, v->ui_vmem, 0, VK_WHOLE_SIZE, 0, (void **)&v->ui_ptr);
+     * собираются на CPU каждый кадр. Свой на слот: кадр в полёте читает буфер
+     * СВОЕГО слота, а CPU пишет буфер следующего — пересечься они не могут. */
+    for (int i = 0; i < VF_FIF; i++) {
+        if (!make_buffer(v, VF_UI_VBUF_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &v->ui_vbuf[i],
+                         &v->ui_vmem[i],
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            return st(18, "ui vbuf");
+        vkMapMemory(v->dev, v->ui_vmem[i], 0, VK_WHOLE_SIZE, 0, (void **)&v->ui_ptr_fif[i]);
+    }
+    v->ui_ptr = v->ui_ptr_fif[0];
     v->ui_cap = VF_UI_VBUF_BYTES / (sizeof(float) * 6);
 
     // Порядок важен: конвейерам нужен render pass, а ему — формат swapchain.
@@ -966,7 +976,7 @@ void vf_view_free(vf_view *v) {
     }
     for (uint32_t i = 0; i < MAX_SWAP; i++)
         if (v->sem_done_img[i]) vkDestroySemaphore(v->dev, v->sem_done_img[i], NULL);
-    free_buffer(v, v->ui_vbuf, v->ui_vmem);
+    for (int i = 0; i < VF_FIF; i++) free_buffer(v, v->ui_vbuf[i], v->ui_vmem[i]);
     if (v->cmd_pool) vkDestroyCommandPool(v->dev, v->cmd_pool, NULL);
     /* девайс и instance принадлежат ядру — здесь только своё */
     if (v->surf) vkDestroySurfaceKHR(v->inst, v->surf, NULL);
@@ -1269,6 +1279,10 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
     v->fence = fen;
     v->sem_ready = v->sem_ready_fif[slot];
     v->ubo_ptr = v->ubo_ptr_slot[slot];
+    /* Оверлей — буфер СВОЕГО слота: прошлый кадр этого слота закрыт fence'ом
+     * (ждём выше), другого слота — пишет в свой буфер, не в этот. */
+    v->ui_ptr = v->ui_ptr_fif[slot];
+    v->ui_buf = v->ui_vbuf[slot];
     v->dset = dset_fif_of(v, slot);
 
     uint32_t img = 0;
@@ -1680,7 +1694,7 @@ static void draw_perf_overlay(vf_view *v) {
         ui_text(v, x0 + 12, yhead + lh, sc, head, "waiting for a physics tick");
         vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
         VkDeviceSize off0 = 0;
-        vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_vbuf, &off0);
+        vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off0);
         vkCmdDraw(v->cmd, v->ui_n, 1, 0, 0);
         v->ui_n = 0;
         return;
@@ -1789,7 +1803,7 @@ static void draw_perf_overlay(vf_view *v) {
 
     vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
     VkDeviceSize off = 0;
-    vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_vbuf, &off);
+    vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off);
     vkCmdDraw(v->cmd, v->ui_n, 1, 0, 0);
     v->ui_n = 0;
 }
@@ -1888,13 +1902,14 @@ void vf_view_end(vf_view *v) {
                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
     VkSemaphore tl_ss[2] = {done, v->tl_frame};
     uint64_t tl_wv[2] = {0, v->tl_wait}; /* у бинарного значение игнорируется */
-    uint64_t tl_sv[2] = {0, v->tl_value + 1};
+    uint64_t tl_sv[2] = {0, 0};
     VkTimelineSemaphoreSubmitInfo tsi = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     int tl_on = v->tl_tick != NULL && v->tl_frame != NULL;
     if (tl_on) {
         v->tl_value++;
-        tsi.waitSemaphoreValueCount = 2;
-        tsi.pWaitSemaphoreValues = tl_wv;
+        /* Сигналим ровно то значение, которым отмечаем прочтение банка
+         * (vf_note_bank_read ниже): такт ждёт его, и разойтись они не должны. */
+        tl_sv[1] = v->tl_value;
         tsi.signalSemaphoreValueCount = 2;
         tsi.pSignalSemaphoreValues = tl_sv;
         si.pNext = &tsi;
@@ -1903,6 +1918,11 @@ void vf_view_end(vf_view *v) {
             si.pWaitSemaphores = tl_ws;
             si.pWaitDstStageMask = tl_wss;
         }
+        /* Значений ровно столько, сколько семафоров в ожидании: с публикацией
+         * (tl_wait != 0) — два, без неё — один бинарный. Лишнее значение в
+         * pWaitSemaphoreValues — нарушение VUID-…-waitSemaphoreValueCount-03240. */
+        tsi.waitSemaphoreValueCount = si.waitSemaphoreCount;
+        tsi.pWaitSemaphoreValues = tl_wv;
         si.signalSemaphoreCount = 2;
         si.pSignalSemaphores = tl_ss;
     }
