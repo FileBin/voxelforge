@@ -274,12 +274,14 @@ const P_CCD: usize = 37;
 const P_SHARDFIELD: usize = 38;
 /// Марчинг по тетам на устройстве: вершины и индексы сразу в буферы рендера.
 const P_MESH: usize = 39;
+/// ВЫПУКЛОЕ разложение поля (`convex.comp`): части, их центры и габариты.
+const P_CONVEX: usize = 40;
 
 /// Имена пайплайнов в порядке `pipes` — ТОТ ЖЕ порядок, что у `P_*` выше и у
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
 /// стадии в диагностике производительности, поэтому список — единственный
 /// источник правды и для загрузки, и для таблицы.
-pub const PIPE_NAMES: [&str; 40] = [
+pub const PIPE_NAMES: [&str; 41] = [
     "integrate",
     "clear",
     "count",
@@ -320,11 +322,12 @@ pub const PIPE_NAMES: [&str; 40] = [
     "ccd",
     "shard_field",
     "marching_tets",
+    "convex",
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
-const PIPE_BUFNS: [u32; 40] = [
+const PIPE_BUFNS: [u32; 41] = [
     1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 6, 8, 6, 4, 1, 2, 3, 2, 2, 4, 8, 1, 7, 5, 6,
-    5, 6, 2, 2, 12, 6, 5, 5,
+    5, 6, 2, 2, 12, 6, 5, 5, 6,
 ];
 /// Ячеек на блок в параллельном скане (совпадает с 16 * 64 в шейдере).
 pub const SCAN_BLOCK: usize = 1024;
@@ -3856,6 +3859,260 @@ impl GpuSim {
         unsafe {
             check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "components");
         }
+    }
+}
+
+
+/// Push-константы `convex.comp` (32 байта, как у `components`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ConvexPush {
+    /// nx, ny, nz, всего узлов.
+    grid: [u32; 4],
+    /// режим, число частей, шаг выборки, запас.
+    par: [u32; 4],
+}
+
+/// Одна часть разложения, как её видит хост: только описание, без вокселей.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuConvexPart {
+    pub count: usize,
+    pub center: [f32; 3],
+    pub bounds: crate::parts::Bounds,
+    /// Максимальное нарушение опорной плоскости (в узлах).
+    pub defect: f32,
+    /// Доля поверхностных узлов с нарушением > 4 % габарита.
+    pub frac: f32,
+}
+
+/// Итог разложения на устройстве: описания частей и цена. Метки узлов —
+/// только по запросу (`want_labels`): рабочему пути они не нужны.
+#[derive(Clone, Debug, Default)]
+pub struct GpuConvex {
+    pub parts: Vec<GpuConvexPart>,
+    /// Сколько раундов резки реально понадобилось.
+    pub rounds: u32,
+    /// Сколько раз части резались (сумма по раундам).
+    pub splits: u32,
+    pub ms: f32,
+    /// Шаг узла поля (метров) — для перевода метрик в метры.
+    pub step: f32,
+    /// Номер части на узел (по запросу).
+    pub labels: Vec<u32>,
+}
+
+impl GpuSim {
+    /// ВЫПУКЛОЕ разложение поля НА УСТРОЙСТВЕ (`convex.comp`).
+    ///
+    /// Хост заливает поле и читает обратно только описания частей: счётчик,
+    /// центр, габарит, дефект (десятки чисел). Метки узлов не читаются, если
+    /// `want_labels == false`. CPU-оракул того же алгоритма — `convex::decompose`.
+    ///
+    /// ВСЕ проходы уходят ОДНИМ submit'ом (массив `VfDispatch`): один dispatch
+    /// на RADV стоит ~0.3–1 мс, и 20 отдельных запусков давали бы 20 мс там,
+    /// где счёта на доли миллисекунды. Ранней остановки по числу резов нет:
+    /// лишний раунд — это один проход по полю, дешевле, чем ожидание GPU.
+    ///
+    /// `None` — пустое поле или разложение не влезло в память.
+    pub fn run_convex(
+        &mut self,
+        f: &crate::field::NodeField,
+        want_labels: bool,
+    ) -> Option<crate::convex::GpuConvex> {
+        if f.dims.contains(&0) {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let (nx, ny, nz) = (f.dims[0], f.dims[1], f.dims[2]);
+        let n = nx * ny * nz;
+        if n == 0 || f.val.len() != n {
+            return None;
+        }
+        let ctx = self.ctx;
+        let mk = |bytes: usize, host: bool| -> *mut c_void {
+            let mut b: *mut c_void = std::ptr::null_mut();
+            unsafe {
+                check_status(vf_buffer_new(ctx, bytes, host as i32, &mut b), "convex: buffer");
+            }
+            b
+        };
+        /* ВСЁ горячее — device-local: поле читается в каждом узле, метки и
+         * описания частей — в цикле замера. Host-visible здесь означает PCIe
+         * на каждый доступ (замер: 79 мс вместо единиц). Обмен с хостом идёт
+         * через один staging-буфер режимами 7..9, как в `components.comp`. */
+        let bval = mk(n * 4, false);
+        let bpart = mk(n * 4, false);
+        let bmeta = mk(crate::convex::MAX_PARTS * 16 * 4, false);
+        let bglob = mk(8 * 4, true);
+        let bstage = mk(n * 4, true);
+        let blist = mk(n * 4, false);
+        let mut bufs = [bval, bpart, bmeta, bglob, bstage, blist];
+        let grid = [nx as u32, ny as u32, nz as u32, n as u32];
+        let stride = crate::convex::sample_stride(n) as u32;
+        let bits: Vec<u32> = f.val.iter().map(|v| v.to_bits()).collect();
+        unsafe {
+            check_status(
+                vf_buffer_write(ctx, bstage, 0, bits.as_ptr() as *const c_void, n * 4),
+                "convex: stage val",
+            );
+        }
+        /* Пуш-константы на каждый dispatch: массив с запасом, чтобы указатели
+         * не переехали при росте (VfDispatch держит сырой указатель). */
+        let mut pushes: Vec<ConvexPush> = Vec::with_capacity(32);
+        let mut ds: Vec<VfDispatch> = Vec::with_capacity(32);
+        let mut push_d = |pushes: &mut Vec<ConvexPush>,
+                          ds: &mut Vec<VfDispatch>,
+                          mode: u32,
+                          elems: u32| {
+            pushes.push(ConvexPush {
+                grid,
+                par: [mode, 1, stride, 0],
+            });
+            let p = pushes.last().unwrap() as *const ConvexPush;
+            ds.push(VfDispatch {
+                pipeline: self.pipes[P_CONVEX],
+                buffers: bufs.as_mut_ptr(),
+                n_buffers: bufs.len() as u32,
+                push: p as *const c_void,
+                push_bytes: std::mem::size_of::<ConvexPush>() as u32,
+                groups: [elems.div_ceil(64).max(1), 1, 1],
+                stage: P_CONVEX as u32,
+            });
+        };
+        let maxp = crate::convex::MAX_PARTS as u32;
+        push_d(&mut pushes, &mut ds, 8, n as u32); /* UPLOAD поля */
+        push_d(&mut pushes, &mut ds, 0, maxp * 16); /* CLEAR */
+        push_d(&mut pushes, &mut ds, 1, n as u32); /* INIT: часть 0 */
+        push_d(&mut pushes, &mut ds, 10, n as u32); /* список выборки поверхности */
+        for _ in 0..crate::convex::MAX_ROUNDS {
+            push_d(&mut pushes, &mut ds, 6, maxp); /* RESET замеров */
+            push_d(&mut pushes, &mut ds, 2, n as u32); /* счётчики/габарит */
+            push_d(&mut pushes, &mut ds, 3, n as u32); /* дефект выпуклости */
+            push_d(&mut pushes, &mut ds, 4, maxp); /* решение о резке */
+            push_d(&mut pushes, &mut ds, 5, n as u32); /* резка */
+        }
+        /* Финальный замер — описания частей после последней резки. */
+        push_d(&mut pushes, &mut ds, 6, maxp);
+        push_d(&mut pushes, &mut ds, 2, n as u32);
+        push_d(&mut pushes, &mut ds, 3, n as u32);
+        push_d(&mut pushes, &mut ds, 7, maxp * 16); /* описания -> staging */
+        let t_sub = std::time::Instant::now();
+        unsafe {
+            check_status(
+                vf_run(ctx, ds.as_mut_ptr(), ds.len() as u32),
+                "convex",
+            );
+        }
+        let t_run = std::time::Instant::now();
+        let mut meta = vec![0u32; crate::convex::MAX_PARTS * 16];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    ctx,
+                    bstage,
+                    0,
+                    meta.as_mut_ptr() as *mut c_void,
+                    meta.len() * 4,
+                ),
+                "convex: meta",
+            );
+        }
+        let mut glob = [0u32; 8];
+        unsafe {
+            check_status(
+                vf_buffer_read(ctx, bglob, 0, glob.as_mut_ptr() as *mut c_void, 32),
+                "convex: glob",
+            );
+        }
+        let t_read = std::time::Instant::now();
+        let prof = std::env::var("VF_CONVEX_PROF").is_ok();
+        if prof {
+            eprintln!(
+                "convex: submit+GPU {:.2} мс · чтения {:.2} мс",
+                (t_run.duration_since(t_sub)).as_secs_f32() * 1e3,
+                (t_read.duration_since(t_run)).as_secs_f32() * 1e3
+            );
+        }
+        let k = glob[0].min(crate::convex::MAX_PARTS as u32).max(1);
+        let mut parts = Vec::new();
+        for p in 0..k as usize {
+            let m = &meta[p * 16..p * 16 + 16];
+            let count = m[0] as usize;
+            if count == 0 {
+                continue;
+            }
+            let lo = [m[8] as i32, m[9] as i32, m[10] as i32];
+            let hi = [m[11] as i32, m[12] as i32, m[13] as i32];
+            let c = count as f32;
+            parts.push(crate::convex::GpuConvexPart {
+                count,
+                center: [
+                    m[4] as f32 / c + f.lo[0] as f32,
+                    m[5] as f32 / c + f.lo[1] as f32,
+                    m[6] as f32 / c + f.lo[2] as f32,
+                ],
+                bounds: crate::parts::Bounds {
+                    lo: [lo[0] + f.lo[0], lo[1] + f.lo[1], lo[2] + f.lo[2]],
+                    hi: [hi[0] + f.lo[0], hi[1] + f.lo[1], hi[2] + f.lo[2]],
+                },
+                defect: f32::from_bits(m[2]),
+                frac: if m[1] > 0 { m[3] as f32 / m[1] as f32 } else { 0.0 },
+            });
+        }
+        let mut labels = Vec::new();
+        if want_labels {
+            labels = vec![0u32; n];
+            let p = ConvexPush {
+                grid,
+                par: [9, 1, stride, 0], /* DOWNLOAD_PART */
+            };
+            let mut d = VfDispatch {
+                pipeline: self.pipes[P_CONVEX],
+                buffers: bufs.as_mut_ptr(),
+                n_buffers: bufs.len() as u32,
+                push: &p as *const ConvexPush as *const c_void,
+                push_bytes: std::mem::size_of::<ConvexPush>() as u32,
+                groups: [(n as u32).div_ceil(64).max(1), 1, 1],
+                stage: P_CONVEX as u32,
+            };
+            unsafe {
+                check_status(vf_run(ctx, &mut d, 1), "convex: labels");
+                check_status(
+                    vf_buffer_read(ctx, bstage, 0, labels.as_mut_ptr() as *mut c_void, n * 4),
+                    "convex: part",
+                );
+            }
+            /* Слоты -> плотные номера в том же порядке, что у `parts`. */
+            let mut map = [u32::MAX; crate::convex::MAX_PARTS];
+            let mut next = 0u32;
+            for p in 0..crate::convex::MAX_PARTS {
+                if meta[p * 16] as usize > 0 {
+                    map[p] = next;
+                    next += 1;
+                }
+            }
+            for l in labels.iter_mut() {
+                *l = if *l == u32::MAX || (*l as usize) >= crate::convex::MAX_PARTS {
+                    u32::MAX
+                } else {
+                    map[*l as usize]
+                };
+            }
+        }
+        let out = crate::convex::GpuConvex {
+            parts,
+            rounds: crate::convex::MAX_ROUNDS,
+            splits: glob[2],
+            ms: t0.elapsed().as_secs_f32() * 1e3,
+            step: f.step,
+            labels,
+        };
+        unsafe {
+            for b in bufs {
+                vf_buffer_free(ctx, b);
+            }
+        }
+        Some(out)
     }
 }
 

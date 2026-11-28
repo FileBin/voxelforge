@@ -27,7 +27,7 @@ use crate::field::{self, NodeField};
 use crate::tet::{node_step, Tet, TetBody};
 
 /// Габарит компоненты в координатах узлов поля, включительно (как `lo..=hi`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Bounds {
     pub lo: [i32; 3],
     pub hi: [i32; 3],
