@@ -230,14 +230,21 @@ impl LiveBody {
             /* Меш здесь НЕ строится: раньше этот println марчил поле целиком
              * ради числа треугольников, и каждый осколок считался дважды
              * (здесь и в `shape_for`) — на мелком поле это удваивало время
-             * раскола. Печатаем только то, что и так известно. */
-            println!(
-                "[body {}] поле SDF: {} · тетов {} · узлов {}",
-                self.id,
-                if tb.sdf.get().is_some() { "ЕСТЬ" } else { "НЕТ — вывод из тетов" },
-                self.tets.len(),
-                tb.sdf.get().map(|f| f.val.len()).unwrap_or(0)
-            );
+             * раскола. Печатаем только то, что и так известно.
+             *
+             * Поле осколка приезжает ПОЗЖЕ, запеканием на устройстве, поэтому
+             * на рождении у него всегда «НЕТ». Строка включается только по
+             * VF_DEBUG; счётчик раскола печатает «с полем/без поля» после
+             * запекания — это и есть правда. */
+            if std::env::var("VF_DEBUG").is_ok() {
+                println!(
+                    "[body {}] поле SDF: {} · тетов {} · узлов {}",
+                    self.id,
+                    if tb.sdf.get().is_some() { "ЕСТЬ" } else { "НЕТ — вывод из тетов" },
+                    self.tets.len(),
+                    tb.sdf.get().map(|f| f.val.len()).unwrap_or(0)
+                );
+            }
         }
         let c = tb.world_centroid();
         /* Поле задано в координатах узлов от `origin`; тело физики живёт от
@@ -1754,6 +1761,10 @@ impl Live {
             let t = &self.bodies[ti];
             (t.quat, t.pos, t.vel)
         };
+        /* Сдвиг поля родителя (`lo` относительно центроида) снимаем ДО того,
+         * как слот `ti` займёт осколок: `rebuild()` нового тела перезапишет
+         * `sdf_shift` его собственным. */
+        let parent_shift = self.bodies[ti].sdf_shift;
         /* ПОЛЕ РОДИТЕЛЯ — в осколки. Раньше здесь стоял `sdf: Default::default()`,
          * и `shatter_fields` считал поле заново BFS-ом по занятости: осколки
          * выходили «старой» грубой формы, пока целые тела были гладкими. */
@@ -1945,41 +1956,111 @@ impl Live {
 
         /* --- поле осколков: ЗАПЕКАНИЕ НА УСТРОЙСТВЕ -------------------------
          * CPU отдаёт только параметры (бокс, шаг, плоскости Вороного).
-         * Слот родителя `ti` один из осколков забирает себе, поэтому он идёт
-         * ВТОРЫМ диспатчем: первый пишет в чужие слоты и ещё читает поле
-         * родителя, второй — уже поверх него. */
+         * Шейдер читает поле РОДИТЕЛЯ из его слота таблицы SDF, поэтому слот
+         * обязан быть заполнен ЗДЕСЬ, а не «когда-нибудь на такте»: полная
+         * заливка таблицы живёт в `step_gpu`, и на CPU-пути она не делалась
+         * вовсе — шаг родителя читался как 0, и КАЖДЫЙ осколок оставался без
+         * поля (тело без коллизий). Один слот — 64 Б дескриптора и до 256 КБ
+         * узлов, и только на раскол. */
+        /* Слот родителя уже занят осколком (`self.bodies[ti]` переписан), но
+         * поле родителя живо в `tb` — его и заливаем. `tb.sdf()` — РОВНО то
+         * поле, по которому CPU считал бокс и плоскости, поэтому шейдер и CPU
+         * видят одну геометрию. */
+        {
+            let f = tb.sdf();
+            let ok = self.gpu.upload_sdf_one(ti, f, parent_shift);
+            if std::env::var("VF_BAKE_DEBUG").is_ok() {
+                eprintln!(
+                    "[bake-dbg] upload_sdf_one слот {ti}: узлов {} lo {:?} шаг {:.4} → {ok}",
+                    f.val.len(),
+                    f.lo,
+                    f.step
+                );
+            }
+        }
+        /* Осколок, занявший слот родителя, печётся в служебный слот — это
+         * делает `bake_shard_fields`; здесь остаётся разложить отказы. */
         let jobs: Vec<(usize, usize, &crate::tet::ShardBake)> = born
             .iter()
             .map(|(slot, k)| (ti, *slot, &bakes[*k]))
             .collect();
+        let mut with_field = 0usize;
+        let mut lost: Vec<(usize, &'static str)> = Vec::new();
         if !jobs.is_empty() {
             let (own, rest): (Vec<_>, Vec<_>) = jobs
                 .into_iter()
                 .partition(|(_, slot, _)| *slot == ti);
-            let mut got: Vec<(usize, Option<crate::sim::BakedShard>)> =
+            let mut got: Vec<(usize, Result<crate::sim::BakedShard, crate::sim::BakeFail>)> =
                 Vec::with_capacity(born.len());
             let v1 = self.gpu.bake_shard_fields(&rest, true);
             for (i, (_p, slot, _)) in rest.iter().enumerate() {
-                got.push((*slot, v1.get(i).cloned().flatten()));
+                got.push((*slot, v1[i].clone()));
             }
             let v2 = self.gpu.bake_shard_fields(&own, true);
             for (i, (_p, slot, _)) in own.iter().enumerate() {
-                got.push((*slot, v2.get(i).cloned().flatten()));
+                got.push((*slot, v2[i].clone()));
             }
-            for (slot, b) in got {
-                let Some(b) = b else { continue };
-                if b.vals.is_empty() {
-                    continue;
-                }
+            for (slot, r) in got {
+                let b = match r {
+                    Ok(b) if !b.vals.is_empty() => b,
+                    Ok(_) => {
+                        lost.push((slot, "устройство не вернуло узлы"));
+                        continue;
+                    }
+                    Err(e) => {
+                        /* Резерв для скола тоньше узла сетки: среза в узлах нет,
+                         * но тело без поля — это тело без коллизий. Поле
+                         * выводим из занятости его тетов на CPU (тот же путь,
+                         * что у любого тела без запечённого поля) и заливаем в
+                         * слот сами. Дорого это быть не может: такой скол —
+                         * единицы тетов. */
+                        let f = {
+                            let tb = TetBody {
+                                tets: self.bodies[slot].tets.clone(),
+                                level_cap: self.bodies[slot].level_cap,
+                                origin: self.bodies[slot].origin,
+                                sdf: Default::default(),
+                            };
+                            tb.sdf().clone()
+                        };
+                        let shift = self.bodies[slot].sdf_shift;
+                        if self.gpu.upload_sdf_one(slot, &f, shift) {
+                            self.bodies[slot].sdf = Some(f);
+                            with_field += 1;
+                            continue;
+                        }
+                        lost.push((slot, e.text()));
+                        continue;
+                    }
+                };
                 self.bodies[slot].sdf = Some(crate::field::NodeField {
                     lo: b.lo,
                     dims: b.dims,
                     val: b.vals,
                     step: b.step,
                 });
+                /* Дескриптор слота уже на устройстве, но `shift` в нём нулевой
+                 * (шейдер не знает центроида осколка). 64 байта вместо 250 КБ. */
+                let shift = self.bodies[slot].sdf_shift;
+                let f = self.bodies[slot].sdf.clone().unwrap();
+                self.gpu.upload_sdf_desc(slot, &f, shift);
+                with_field += 1;
             }
         }
         let created = new_slots.len();
+        if std::env::var("VF_DEBUG").is_ok() {
+            println!(
+                "[раскол #{}] осколков {created} · с полем {with_field} · без поля {}",
+                self.cracks + 1,
+                lost.len()
+            );
+            for (slot, why) in &lost {
+                println!(
+                    "  слот {slot} (id {}): поле не запеклось — {why}",
+                    self.bodies[*slot].id
+                );
+            }
+        }
 
         // Слоты осколков ОБЯЗАНЫ уехать на GPU в этом же кадре: иначе снимок
         // вернёт в этот слот старое тело, и новый осколок «телепортируется»
@@ -2047,6 +2128,17 @@ impl Live {
         /* Только этот слот: остальные тела в буфере трогать нельзя, их позы
          * новее зеркала. Ни ожидания, ни полного чтения больше не нужно. */
         self.gpu.write_slots(&[(slot, g)]);
+        /* Поле слота гасим сразу: слот переиспользуется, а таблица SDF
+         * перезаливается только по `geom_dirty`. Иначе до перезаливки пары
+         * считались бы по полю УБРАННОГО тела. */
+        self.gpu.clear_sdf_slot(slot);
+        self.bodies[slot].sdf = None;
+        if std::env::var("VF_BAKE_DEBUG").is_ok() {
+            eprintln!(
+                "[despawn] слот {slot} (id {}, {:?}) — поле погашено",
+                self.bodies[slot].id, self.bodies[slot].kind
+            );
+        }
     }
 
     /// Выстрел из точки from в направлении dir.

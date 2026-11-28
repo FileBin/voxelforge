@@ -388,6 +388,14 @@ const PAIR_STAGE_IDS: [u32; 6] = [
 /// ёмкости 512: 512 × 65536 × 4 Б = 128 МБ (совпадает с SDF_STRIDE в
 /// sdf_contact.comp). Это и есть главный расход при подъёме ёмкости.
 pub const SDF_STRIDE: usize = 65536;
+/// Слотов в таблице SDF: по слоту на тело плюс ОДИН служебный.
+///
+/// Служебный слот нужен расколу: осколок №0 наследует слот родителя, а
+/// `shard_field.comp` читает поле родителя ИЗ ТОГО ЖЕ слота — при записи
+/// «в себя» один узел затирался бы до того, как его прочтут соседние
+/// (`sample_node` берёт 8 узлов с индексами ≤ своего). Поэтому такой осколок
+/// печётся в служебный слот, а потом копируется в слот тела.
+pub const SDF_SLOTS: usize = MAX_BODIES + 1;
 /// Потолок пар тел в широком проходе SDF: worst case для ёмкости буферов,
 /// 512 · 511 / 2 = 130816. Совпадает с MAX_SDF_PAIRS в common.glsl
 /// (проверяется тестом `shader_caps_match_sim`).
@@ -411,6 +419,29 @@ pub struct BakedShard {
     pub dims: [usize; 3],
     pub step: f32,
     pub vals: Vec<f32>,
+}
+
+/// Почему осколку НЕ досталось поля. Молчаливый отказ — это тело без
+/// коллизий, поэтому причина едет на CPU и попадает в лог при `VF_DEBUG=1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BakeFail {
+    /// Скан не нашёл ни одного узла со значением < 0: в боксе осколка нет
+    /// занятой области (скол целиком за плоскостями среза).
+    EmptySolid,
+    /// Поле осколка не влезает в слот `SDF_STRIDE`.
+    TooManyNodes,
+    /// В таблице SDF нет дескриптора родителя (шаг 0) — запекать не от чего.
+    NoParentField,
+}
+
+impl BakeFail {
+    pub fn text(self) -> &'static str {
+        match self {
+            BakeFail::EmptySolid => "в боксе нет занятой области",
+            BakeFail::TooManyNodes => "поле не влезло в слот SDF",
+            BakeFail::NoParentField => "в таблице SDF нет поля родителя",
+        }
+    }
 }
 
 /// Слов под претензии CCD: пары (64×64) и следом тела (по одному на слот).
@@ -789,8 +820,8 @@ impl GpuSim {
          * тело), пары тел широкого прохода и счётчик. Пул создаётся пустым:
          * незанятые дескрипторы — нули (dims = 0 → поля нет), и шейдер пару
          * с таким телом пропускает. */
-        let sdf_desc = mk(MAX_BODIES * 64, true);
-        let sdf_vals = mk(MAX_BODIES * SDF_STRIDE * 4, true);
+        let sdf_desc = mk(SDF_SLOTS * 64, true);
+        let sdf_vals = mk(SDF_SLOTS * SDF_STRIDE * 4, true);
         let sdf_pairs = mk(MAX_SDF_PAIRS * 8, true);
         let sdf_paircnt = mk(4, true);
         /* Претензии CCD: пары (4096) + тела (MAX_BODIES). Своя память, чтобы
@@ -821,7 +852,7 @@ impl GpuSim {
         /* Дескрипторы SDF обязаны стартовать нулями: dims = 0 значит «у тела
          * нет поля», иначе шейдер прочитает мусор буфера как размеры сетки. */
         unsafe {
-            let zeros = vec![0u8; MAX_BODIES * 64];
+            let zeros = vec![0u8; SDF_SLOTS * 64];
             check_status(
                 vf_buffer_write(ctx, sdf_desc, 0, zeros.as_ptr() as *const c_void, zeros.len()),
                 "sdf_desc zero",
@@ -2044,6 +2075,113 @@ impl GpuSim {
         self.bytes_up += (descs.len() * 64) as u64;
     }
 
+    /// Дескриптор поля в 64 байта — ровно то, что лежит в таблице SDF.
+    fn desc_of(f: &crate::field::NodeField, shift: [f32; 3]) -> SdfDescGpu {
+        SdfDescGpu {
+            lo_dims: [f.lo[0], f.lo[1], f.lo[2], f.dims[0] as i32],
+            dims2: [f.dims[1] as i32, f.dims[2] as i32, 0, 0],
+            step_pad: [f.step, 0.0, 0.0, 0.0],
+            shift: [shift[0], shift[1], shift[2], 0.0],
+        }
+    }
+
+    /// Залить поле ОДНОГО тела в его слот таблицы SDF: дескриптор и значения.
+    ///
+    /// Нужно расколу. `shard_field.comp` читает поле РОДИТЕЛЯ с устройства, а
+    /// полная заливка таблицы идёт только там, где строится геометрия такта
+    /// (`Live::step_gpu`). На CPU-пути таблица так и оставалась пустой: шаг
+    /// родителя читался как 0, бокс поля выходил вырожденным, и КАЖДЫЙ осколок
+    /// ложился в мир без поля (`[body N] поле SDF: НЕТ`) — без коллизий.
+    /// Возвращает `false`, если поле не влезает в слот (`SDF_STRIDE`).
+    pub fn upload_sdf_one(
+        &mut self,
+        slot: usize,
+        f: &crate::field::NodeField,
+        shift: [f32; 3],
+    ) -> bool {
+        let n = f.val.len();
+        if slot >= MAX_BODIES || f.dims.contains(&0) || n > SDF_STRIDE {
+            eprintln!(
+                "sdf: поле слота {slot} ({n} узлов) не влезает в слот {SDF_STRIDE} — поле не залито"
+            );
+            return false;
+        }
+        let d = Self::desc_of(f, shift);
+        unsafe {
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.sdf_vals,
+                    slot * SDF_STRIDE * 4,
+                    f.val.as_ptr() as *const c_void,
+                    n * 4,
+                ),
+                "upload_sdf_one values",
+            );
+            let raw = std::slice::from_raw_parts(&d as *const SdfDescGpu as *const u8, 64);
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.sdf_desc,
+                    slot * 64,
+                    raw.as_ptr() as *const c_void,
+                    64,
+                ),
+                "upload_sdf_one desc",
+            );
+        }
+        self.bytes_up += (n * 4 + 64) as u64;
+        true
+    }
+
+    /// Обновить ТОЛЬКО дескриптор слота: значения уже на устройстве (их запёк
+    /// `shard_field.comp`). Так слот получает верный `shift` (центр поля
+    /// относительно центроида осколка) без пересылки 250 КБ узлов обратно.
+    pub fn upload_sdf_desc(&mut self, slot: usize, f: &crate::field::NodeField, shift: [f32; 3]) {
+        if slot >= MAX_BODIES || f.dims.contains(&0) {
+            return;
+        }
+        let d = Self::desc_of(f, shift);
+        unsafe {
+            let raw = std::slice::from_raw_parts(&d as *const SdfDescGpu as *const u8, 64);
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.sdf_desc,
+                    slot * 64,
+                    raw.as_ptr() as *const c_void,
+                    64,
+                ),
+                "upload_sdf_desc",
+            );
+        }
+        self.bytes_up += 64;
+    }
+
+    /// Погасить поле слота: `dims = 0` — «поля нет».
+    ///
+    /// Слоты тел переиспользуются (вытеснили снаряд, убрали осколок за
+    /// границу). Пока таблица не перезалита целиком, в слоте лежит дескриптор
+    /// СТАРОГО тела, и шейдер контактов посчитал бы пару по чужому полю.
+    pub fn clear_sdf_slot(&mut self, slot: usize) {
+        if slot >= MAX_BODIES {
+            return;
+        }
+        unsafe {
+            let zeros = [0u8; 64];
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.sdf_desc,
+                    slot * 64,
+                    zeros.as_ptr() as *const c_void,
+                    64,
+                ),
+                "clear_sdf_slot",
+            );
+        }
+    }
+
     /// Запечь поля осколков НА УСТРОЙСТВЕ: узел = max(f_родителя, плоскости).
     ///
     /// CPU отдаёт только параметры (слот родителя и осколка, плоскости и
@@ -2059,7 +2197,7 @@ impl GpuSim {
         &mut self,
         jobs: &[(usize, usize, &crate::tet::ShardBake)],
         read_back: bool,
-    ) -> Vec<Option<BakedShard>> {
+    ) -> Vec<Result<BakedShard, BakeFail>> {
         if jobs.is_empty() {
             return Vec::new();
         }
@@ -2082,6 +2220,36 @@ impl GpuSim {
             let o = slot * 64 + 32;
             f32::from_le_bytes([dtab[o], dtab[o + 1], dtab[o + 2], dtab[o + 3]])
         };
+        if std::env::var("VF_BAKE_DEBUG").is_ok() {
+            let live = (0..MAX_BODIES)
+                .filter(|&s| step_of(s) > 0.0)
+                .count();
+            let p = jobs[0].0;
+            let o = p * 64;
+            let mut head = [0f32; 4];
+            unsafe {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.sdf_vals,
+                        p * SDF_STRIDE * 4,
+                        head.as_mut_ptr() as *mut c_void,
+                        16,
+                    ),
+                    "dbg vals",
+                );
+            }
+            eprintln!(
+                "[bake-dbg] работ {nj}, дескрипторов с шагом>0: {live}; родитель {p}: lo_dims {:?} dims2 {:?} step {:?} · первые узлы {:?}",
+                i32::from_le_bytes([dtab[o], dtab[o + 1], dtab[o + 2], dtab[o + 3]]),
+                [
+                    i32::from_le_bytes([dtab[o + 16], dtab[o + 17], dtab[o + 18], dtab[o + 19]]),
+                    i32::from_le_bytes([dtab[o + 20], dtab[o + 21], dtab[o + 22], dtab[o + 23]]),
+                ],
+                step_of(p),
+                head
+            );
+        }
 
         let mut make = |bytes: usize| {
             let mut b: *mut c_void = std::ptr::null_mut();
@@ -2168,8 +2336,13 @@ impl GpuSim {
         }
 
         /* --- проход 1: запекание в найденный бокс --------------------------- */
-        let mut out: Vec<Option<BakedShard>> = Vec::with_capacity(nj);
+        let mut out: Vec<Result<BakedShard, BakeFail>> = Vec::with_capacity(nj);
         let mut keep: Vec<usize> = Vec::new();      /* какие работы пойдут */
+        /* Куда ПИШЕТ шейдер: слот тела, а для осколка, наследующего слот
+         * родителя, — служебный слот. Иначе шейдер читал бы поле родителя из
+         * того места, куда сам же пишет (узел j перезаписан раньше, чем его
+         * прочёл узел 2j). */
+        let mut gpu_dst: Vec<usize> = Vec::new();
         let mut jbuf2: Vec<[f32; 4]> = Vec::new();
         let mut descs: Vec<SdfDescGpu> = Vec::new();
         let mut bake_groups = 1u32;
@@ -2179,7 +2352,7 @@ impl GpuSim {
             let mn = [braw[w * 8], braw[w * 8 + 1], braw[w * 8 + 2]];
             let mx = [braw[w * 8 + 4], braw[w * 8 + 5], braw[w * 8 + 6]];
             if mn[0] > mx[0] || mn[1] > mx[1] || mn[2] > mx[2] {
-                out.push(None);       /* занятой области нет — осколок пуст */
+                out.push(Err(BakeFail::EmptySolid));   /* занятой области нет */
                 continue;
             }
             /* запас 3 узла: срезу нужен слой внешних узлов, иначе поверхность
@@ -2190,13 +2363,21 @@ impl GpuSim {
                 (mx[1] - mn[1] + 7) as usize,
                 (mx[2] - mn[2] + 7) as usize,
             ];
+            if pstep <= 0.0 {
+                /* Шаг родителя нулевой = в таблице SDF нет его дескриптора.
+                 * Молча уйти в «вырожденный бокс» нельзя: именно так осколки
+                 * рождались без поля (см. `upload_sdf_one`). */
+                out.push(Err(BakeFail::NoParentField));
+                continue;
+            }
             let (fstep, flo, fdims) = crate::tet::shard_field_box(pstep, &lo, &dims);
             let nodes = (fdims[0] * fdims[1] * fdims[2]) as u32;
             if nodes as usize > SDF_STRIDE {
-                out.push(None);
+                out.push(Err(BakeFail::TooManyNodes));
                 continue;
             }
-            jbuf2.push([*parent as f32, *out_slot as f32, flo[0] as f32, flo[1] as f32]);
+            let dst = if out_slot == parent { SDF_SLOTS - 1 } else { *out_slot };
+            jbuf2.push([*parent as f32, dst as f32, flo[0] as f32, flo[1] as f32]);
             jbuf2.push([
                 flo[2] as f32,
                 fdims[0] as f32,
@@ -2213,7 +2394,8 @@ impl GpuSim {
             });
             meta.push((flo, fdims, fstep));
             keep.push(w);
-            out.push(Some(BakedShard {
+            gpu_dst.push(dst);
+            out.push(Ok(BakedShard {
                 lo: flo,
                 dims: fdims,
                 step: fstep,
@@ -2257,17 +2439,16 @@ impl GpuSim {
                 ),
                 "shard: planes2",
             );
-            for (k, w) in keep.iter().enumerate() {
-                let out_slot = jobs[*w].1;
+            for (k, _w) in keep.iter().enumerate() {
                 let raw = unsafe {
                     std::slice::from_raw_parts(&descs[k] as *const SdfDescGpu as *const u8, 64)
                 };
-                if out_slot < MAX_BODIES {
+                if gpu_dst[k] < SDF_SLOTS {
                     check_status(
                         vf_buffer_write(
                             self.ctx,
                             self.sdf_desc,
-                            out_slot * 64,
+                            gpu_dst[k] * 64,
                             raw.as_ptr() as *const c_void,
                             64,
                         ),
@@ -2297,6 +2478,55 @@ impl GpuSim {
             eprintln!("[bake] запекание {:?} ({} работ, {} групп)", t_bake0.elapsed(), keep.len(), bake_groups);
         }
 
+        /* --- служебный слот → слот тела ------------------------------------
+         * Осколок, занявший слот родителя, пёкся в служебный слот: значения
+         * переносим сюда, и только теперь дескриптор слота тела становится
+         * дескриптором осколка (до запекания по нему читалось поле родителя). */
+        for (k, w) in keep.iter().enumerate() {
+            let slot = jobs[*w].1;
+            if gpu_dst[k] == slot || slot >= MAX_BODIES {
+                continue;
+            }
+            let (_, dims, _) = meta[k];
+            let n = dims[0] * dims[1] * dims[2];
+            let mut v = vec![0.0f32; n];
+            unsafe {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.sdf_vals,
+                        gpu_dst[k] * SDF_STRIDE * 4,
+                        v.as_mut_ptr() as *mut c_void,
+                        n * 4,
+                    ),
+                    "shard: scratch read",
+                );
+                check_status(
+                    vf_buffer_write(
+                        self.ctx,
+                        self.sdf_vals,
+                        slot * SDF_STRIDE * 4,
+                        v.as_ptr() as *const c_void,
+                        n * 4,
+                    ),
+                    "shard: scratch write",
+                );
+                let raw = std::slice::from_raw_parts(&descs[k] as *const SdfDescGpu as *const u8, 64);
+                check_status(
+                    vf_buffer_write(
+                        self.ctx,
+                        self.sdf_desc,
+                        slot * 64,
+                        raw.as_ptr() as *const c_void,
+                        64,
+                    ),
+                    "shard: desc own",
+                );
+            }
+            self.bytes_down += (n * 4) as u64;
+            self.bytes_up += (n * 4 + 64) as u64;
+        }
+
         if read_back {
             for (k, w) in keep.iter().enumerate() {
                 let slot = jobs[*w].1;
@@ -2317,7 +2547,7 @@ impl GpuSim {
                 }
                 self.bytes_down += (n * 4) as u64;
                 if let Some(o) = out.get_mut(*w) {
-                    if let Some(o) = o.as_mut() {
+                    if let Ok(o) = o {
                         o.vals = v;
                     }
                 }
