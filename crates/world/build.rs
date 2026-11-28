@@ -7,6 +7,25 @@ use std::process::Command;
 /// `cargo build --locked` должен работать в офлайне. Хватит gcc и ar.
 /// Статика, а не .so, чтобы бинарник запускался откуда угодно без rpath.
 fn main() {
+    /* Отпечаток сборки: без него невозможно отличить «фикс не сработал» от
+     * «запустился старый бинарь». Печатается в старте окна. */
+    let git = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir("../..")
+        .output();
+    let commit = match git {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => "unknown".to_string(),
+    };
+    let dirty = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir("../..")
+        .output()
+        .map(|o| !o.stdout.is_empty())
+        .unwrap_or(false);
+    println!("cargo:rustc-env=VF_BUILD_COMMIT={commit}{}", if dirty { "-dirty" } else { "" });
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+
     let out = std::env::var("OUT_DIR").expect("OUT_DIR");
     let src = Path::new("../../c/voxelforge_core.c");
     let obj = format!("{out}/voxelforge_core.o");
