@@ -562,10 +562,17 @@ pub struct GpuSim {
     bank: [*mut c_void; 2],
     /// Приёмник кадрового прохода (поза и кватернион на тело).
     draw: *mut c_void,
-    /// Что опубликовано и доступно кадру: номер такта и банк (на такт позади).
+    /// Что опубликовано и доступно кадру: номер ПУБЛИКАЦИИ и банк (на такт позади).
     pub published: (u64, usize),
-    /// Банк, который записал ПОСЛЕДНИЙ такт: (номер такта, банк). Для сверки
-    /// «банк равен физике» сразу после такта.
+    /// Значение тактового таймлайна, которым сигналит submit, записавший
+    /// `published.1`. Именно его ждёт кадр — не номер такта (см. `publish_no`).
+    pub published_value: u64,
+    /// Сколько публикаций сделано (не submit'ов: CCD и спавн добавляют свои).
+    pub publish_no: u64,
+    /// Значение таймлайна каждой публикации, по индексу банка.
+    publish_value: [u64; 2],
+    /// Банк, который записал ПОСЛЕДНИЙ такт: (номер публикации, банк). Для
+    /// сверки «банк равен физике» сразу после такта.
     pub tick_bank: (u64, usize),
     /// Время кадрового submit'а: от отправки до закрытия fence, мс.
     pub frame_ms: f32,
@@ -848,6 +855,9 @@ impl GpuSim {
             bank,
             draw,
             published: (0, 0),
+            published_value: 0,
+            publish_no: 0,
+            publish_value: [0; 2],
             tick_bank: (0, 0),
             frame_ms: 0.0,
             frame_submits: 0,
@@ -1144,9 +1154,17 @@ impl GpuSim {
         unsafe { check_status(vf_wait_stream(self.ctx, VF_STREAM_TICK, 0), "vf_wait_back") };
     }
 
-    /// Опубликованный банк (номер такта, индекс банка) — то, что читает кадр.
+    /// Опубликованный банк (номер публикации, индекс банка) — то, что читает кадр.
     pub fn published_bank(&self) -> (u64, usize) {
         self.published
+    }
+
+    /// Значение тактового таймлайна, которое обязан дождаться кадр, чтобы
+    /// банк `published.1` был дозалит. НЕ равно номеру такта: в тактовый поток
+    /// добавляют submit'ы CCD и спавн (`write_slots`), и номер от счётчика
+    /// submit'ов уезжал бы от того, что лежит в банке.
+    pub fn published_value(&self) -> u64 {
+        self.published_value
     }
 
     /// Буфер банка как VkBuffer: его привязывает окно (или кадровый проход).
@@ -1168,9 +1186,11 @@ impl GpuSim {
             self.frame_ms = 0.0;
             return 0;
         }
-        let (src, stream, tick_no) = if self.split {
-            let (tick_no, bank) = self.published;
-            (self.bank[bank], VF_STREAM_FRAME, tick_no)
+        let (src, stream, wait_value) = if self.split {
+            /* Ждём НЕ номер публикации, а значение таймлайна её submit'а: между
+             * публикацией и счётчиком submit'ов стоят CCD/спавн. */
+            let (_, bank) = self.published;
+            (self.bank[bank], VF_STREAM_FRAME, self.published_value)
         } else {
             (self.bodies[0], VF_STREAM_TICK, 0u64)
         };
@@ -1188,7 +1208,7 @@ impl GpuSim {
         };
         let waits = [VfSemWait {
             stream: VF_STREAM_TICK,
-            value: tick_no,
+            value: wait_value,
         }];
         let n_waits = if self.split { 1 } else { 0 };
         self.frame_t0 = std::time::Instant::now();
@@ -1267,6 +1287,15 @@ impl GpuSim {
     /// Таймлайн-семафор потока (окну): кадровый — сигналить, тактовый — ждать.
     pub fn stream_semaphore(&self, stream: u32) -> *mut c_void {
         unsafe { vf_ctx_semaphore(self.ctx, stream) }
+    }
+
+    /// Сколько submit'ов отправлено в тактовый поток. НЕ равно числу тактов:
+    /// CCD пишет тела на устройство отдельным submit'ом (`write_slots`), и
+    /// номер такта, выведенный из этого счётчика, уезжает на единицу. Поэтому
+    /// банк кадра считается по счётчику ПУБЛИКАЦИЙ (`publish_no`), а не по
+    /// этому значению — см. `published`.
+    pub fn tick_submits(&self) -> u64 {
+        unsafe { vf_stream_value(self.ctx, VF_STREAM_TICK) }
     }
 
     /// Дождаться такта, отправленного предыдущим (к этому моменту он обычно
@@ -1478,32 +1507,43 @@ impl GpuSim {
          * этот банк читал: иначе он перезапишет читаемое — ровно то, от чего
          * первая попытка двух очередей падала в GPUVM fault. */
         let mut waits: Vec<VfSemWait> = Vec::new();
+        /* Номер ПУБЛИКАЦИИ, а не номер такта: в тактовый поток submit'ят ещё
+         * и CCD (`write_slots`) и спавн (`write_slots`) — тогда «значение
+         * таймлайна + 1» уезжает на единицу, публикация уходит в соседний
+         * банк, а кадру объявляется такт, которого в этом банке нет: кадр
+         * берёт пару двухтактовой давности и поза откатывается назад
+         * («скачет туда-обратно»). Счётчик публикаций считает только
+         * публикации, поэтому пара и номер всегда сходятся. */
+        let mut pub_no = 0u64;
+        let mut old_label = 0u64;
+        let bank_old = std::env::var("VF_BANK_OLD").is_ok();
         if self.split {
-            let tick_no = unsafe { vf_stream_value(self.ctx, VF_STREAM_TICK) } + 1;
-            let bank = (tick_no % 2) as usize;
+            self.publish_no += 1;
+            pub_no = self.publish_no;
+            /* VF_BANK_OLD=1 — прежнее поведение для A/B: номер «такта» и банк
+             * выводятся из счётчика submit'ов тактового потока. CCD и спавн
+             * добавляют туда свои submit'ы, номер уезжает на единицу, и кадр
+             * берёт пару двухтактовой давности — это и был откат назад. */
+            let (label, bank) = if bank_old {
+                let t = unsafe { vf_stream_value(self.ctx, VF_STREAM_TICK) } + 1;
+                (t, (t % 2) as usize)
+            } else {
+                (pub_no, (pub_no % 2) as usize)
+            };
+            old_label = label;
             steps.push(Step {
                 pipe: P_PUBLISH,
                 bufs: vec![a, self.bank[bank]],
                 push,
                 groups: [g_body, 1, 1],
             });
-            self.tick_bank = (tick_no, bank);
+            self.tick_bank = (label, bank);
             let read_by = unsafe { vf_bank_read_value(self.ctx, bank as u32) };
             if read_by > 0 {
                 waits.push(VfSemWait {
                     stream: VF_STREAM_FRAME,
                     value: read_by,
                 });
-            }
-            /* Кадру доступен банк ПРОШЛОГО такта (N-1): он опубликован, и на
-             * него есть таймлайн-значение N-1. Текущий такт кадр НЕ ждёт — в
-             * этом весь смысл раздельных очередей. Стоит задержки в один такт
-             * (50 мс при 20 Гц), зато кадр неуязвим к длительности такта.
-             * Первому такту публиковать нечего: published остаётся нулём, и
-             * кадр пропускает submits, пока такт не посчитался. */
-            if tick_no >= 2 {
-                let prev = tick_no - 1;
-                self.published = (prev, (prev % 2) as usize);
             }
         }
 
@@ -1551,6 +1591,30 @@ impl GpuSim {
                 vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32)
             };
             check_status(st, if async_submit { "vf_run_async" } else { "frame_gpu_contacts" });
+        }
+        if self.split {
+            /* Значение таймлайна, которым ЭТОТ submit сигналит такт, — по нему
+             * кадр ждёт дозаливки банка. Оно не равно номеру такта: в поток
+             * добавляют submit'ы CCD и спавн. Кадру отдаём банк ПРОШЛОЙ
+             * публикации (текущий такт он не ждёт — в этом смысл двух
+             * очередей) вместе с ЕГО значением таймлайна, иначе кадр ждёт
+             * не тот submit и читает банк раньше, чем тот дозалит. */
+            let value = unsafe { vf_stream_value(self.ctx, VF_STREAM_TICK) };
+            self.publish_value[(pub_no % 2) as usize] = value;
+            if bank_old {
+                /* Как было: ждём номер «такта» (по счётчику submit'ов) — он
+                 * может указывать на submit CCD, а не на публикацию. */
+                if old_label >= 2 {
+                    let prev = old_label - 1;
+                    self.published = (prev, (prev % 2) as usize);
+                    self.published_value = prev;
+                }
+            } else if pub_no >= 2 {
+                let prev = pub_no - 1;
+                let pb = (prev % 2) as usize;
+                self.published = (prev, pb);
+                self.published_value = self.publish_value[pb];
+            }
         }
     }
 

@@ -24,6 +24,13 @@ name = "vf-two-queues"
 path = "src/bin/vf_two_queues.rs"
 required-features = ["live"]
 
+# Замер дрожания «туда-обратно»: поза кадра из того же банка, что читает
+# шейдер, реверсы, склейка пары prev/cur. Без окна.
+[[bin]]
+name = "vf-jitter"
+path = "src/bin/vf_jitter.rs"
+required-features = ["live"]
+
 # Замер цепочки пар тетов на живой сцене — без окна.
 [[bin]]
 name = "vf-bench"
