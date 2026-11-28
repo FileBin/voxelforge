@@ -351,8 +351,7 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
         lay[n_lay++] = "VK_LAYER_KHRONOS_validation";
         if (has_instance_ext("VK_EXT_debug_utils")) ext_all[n_ext_all++] = "VK_EXT_debug_utils";
         g_val_on = 1;
-        fprintf(stderr, "[validation] слой VK_LAYER_KHRONOS_validation включён%s\n",
-                vf_want_validation_sync() ? ", sync-проверки (VkValidationFeaturesEXT)" : "");
+        fprintf(stderr, "[validation] слой VK_LAYER_KHRONOS_validation включён\n");
     } else if (vf_want_validation()) {
         fprintf(stderr, "[validation] VF_VALIDATION=1, но слой не найден в системе: "
                         "проверки API выключены\n");
