@@ -134,9 +134,26 @@ float field_m(SdfDesc d, uint base, Body bd, vec3 w) {
     return sample_node(d, base, world_to_node(bd, d, w)) * d.step_pad.x;
 }
 
-/* Градиент поля в мировой точке — нормаль изоповерхности в мире. */
+/* Точка внутри сетки поля (с запасом в 1e-3 узла)?
+ *
+ * ВАЖНО: `sample_node` за краем ЗАЖИМАЕТ индексы (так же, как `NodeField::at`
+ * на CPU). У поля без толстого паддинга крайние узлы лежат НА поверхности, то
+ * есть их значения около нуля и легко отрицательны; тогда проба в метре от
+ * тела «внутри» него, и перекрытие мерещится там, где тел рядом нет (куб,
+ * провисевший 10 см над плитой, давал «проникновение» 0.12 по точкам в 30 см
+ * сбоку). Поэтому выборки за сеткой отбрасываем, а не зажимаем. */
+bool in_grid(SdfDesc d, vec3 n) {
+    vec3 lo = vec3(d.lo_dims.xyz) - vec3(1e-3);
+    vec3 hi = vec3(d.lo_dims.xyz + dims_of(d) - ivec3(1)) + vec3(1e-3);
+    return all(greaterThanEqual(n, lo)) && all(lessThanEqual(n, hi));
+}
+
+/* Градиент поля в мировой точке — нормаль изоповерхности в мире.
+ * За сеткой градиент не считается: там выборка зажата и направление врёт. */
 vec3 grad_m(SdfDesc d, uint base, Body bd, vec3 w) {
-    return qrot(bd.quat, gradient_node(d, base, world_to_node(bd, d, w)));
+    vec3 n = world_to_node(bd, d, w);
+    if (!in_grid(d, n)) return vec3(0.0);
+    return qrot(bd.quat, gradient_node(d, base, n));
 }
 
 /* Расстояние ВДОЛЬ dir от p до поверхности поля, со знаком: >0 — поверхность
@@ -151,6 +168,7 @@ bool surface_along(SdfDesc d, uint base, Body bd, vec3 p, vec3 dir, out float t)
     t = 0.0;
     float f0 = field_m(d, base, bd, p);
     if (isnan(f0) || isinf(f0)) return false;
+    if (!in_grid(d, world_to_node(bd, d, p))) return false;
     if (abs(f0) < 1e-5) return true;
     /* предел хода — диагональ сетки: дальше выборка упирается в край */
     float ext = d.step_pad.x * length(vec3(dims_of(d)));
@@ -164,6 +182,7 @@ bool surface_along(SdfDesc d, uint base, Body bd, vec3 p, vec3 dir, out float t)
         prev = tt;
         tt += sgn * stp;
         if (abs(tt) > ext) return false;
+        if (!in_grid(d, world_to_node(bd, d, p + dir * tt))) return false;
         v = field_m(d, base, bd, p + dir * tt);
         if (v * f0 <= 0.0) { crossed = true; break; }
     }
@@ -175,7 +194,12 @@ bool surface_along(SdfDesc d, uint base, Body bd, vec3 p, vec3 dir, out float t)
         float vm = field_m(d, base, bd, p + dir * m);
         if (vm * f0 > 0.0) a = m; else b = m;
     }
-    t = sgn * 0.5 * (a + b);
+    /* ВОЗВРАТ — ПЕРЕМЕЩЕНИЕ ВДОЛЬ dir, а не «расстояние». Знак направляет
+     * вызывающий: pa = p + dir*t. При старте ВНЕ тела (f0 > 0) поверхность
+     * позади, ход tt отрицателен, и множитель sgn из старого кода (как в CPU)
+     * переворачивал значение — опора уезжала на ту же величину в ДРУГУЮ
+     * сторону (куб в 2 мм над плитой давал «глубину» +11 мм). */
+    t = 0.5 * (a + b);
     return true;
 }
 
@@ -261,7 +285,10 @@ Best scan(
          * суммой разных масштабов). */
         float fs = at_node(ds, base_s, node - ds.lo_dims.xyz) * ds.step_pad.x;
         vec3 w = node_to_world(Bs, ds, vec3(node));
-        float ft = sample_node(dt, base_t, world_to_node(Bt, dt, w)) * dt.step_pad.x;
+        vec3 nb0 = world_to_node(Bt, dt, w);
+        /* за сеткой партнёра значение ЗАЖАТО: это не зазор, а край */
+        if (!in_grid(dt, nb0)) continue;
+        float ft = sample_node(dt, base_t, nb0) * dt.step_pad.x;
         float gap0 = fs + ft;
         if (gap0 >= marg) continue;
 
@@ -285,6 +312,8 @@ Best scan(
         for (int it2 = 0; it2 < 4; it2++) {
             vec3 na = world_to_node(Bs, ds, p);
             vec3 nb = world_to_node(Bt, dt, p);
+            /* спуск ушёл за сетку: там значения зажаты, дальше идти нельзя */
+            if (!in_grid(ds, na) || !in_grid(dt, nb)) { bad = true; break; }
             vec3 ga = qrot(Bs.quat, gradient_node(ds, base_s, na));
             vec3 gb = qrot(Bt.quat, gradient_node(dt, base_t, nb));
             float va = sample_node(ds, base_s, na) * ds.step_pad.x;
@@ -300,6 +329,7 @@ Best scan(
 
         vec3 na = world_to_node(Bs, ds, p);
         vec3 nb = world_to_node(Bt, dt, p);
+        if (!in_grid(ds, na) || !in_grid(dt, nb)) continue;
         float va = sample_node(ds, base_s, na) * ds.step_pad.x;
         float vb = sample_node(dt, base_t, nb) * dt.step_pad.x;
         float gap = va + vb;
@@ -309,16 +339,37 @@ Best scan(
         vec3 cp = p;
         float cva = va, cvb = vb, cgap = gap;
         if (gap >= marg) { cp = w; cva = fs; cvb = ft; cgap = gap0; }
+        /* ПОВЕРХНОСТИ ОБЯЗАНЫ СМОТРЕТЬ НАВСТРЕЧУ (`opp = −n_A·n_B > 0`), как на
+         * CPU. Без этого тест «зазор < маржи» ловит пару, у которой поверхности
+         * направлены в ОДНУ сторону: куб, провисевший над плитой на 10 см, и
+         * точка рядом с ним дают оба градиента вверх, и шейдер выдавал
+         * «проникновение» 0.23 м по наклонной нормали — тело подбрасывало. */
+        vec3 cga = qrot(Bs.quat, gradient_node(ds, base_s, world_to_node(Bs, ds, cp)));
+        vec3 cgb = qrot(Bt.quat, gradient_node(dt, base_t, world_to_node(Bt, dt, cp)));
+        float opp = -dot(cga, cgb);
+        if (isnan(opp) || isinf(opp) || opp <= 0.0) continue;
         if (cva < 0.0 && cvb < 0.0) {
             psum += cp;
             pcnt += 1.0;
             if (cgap < pgap) pgap = cgap;
-        } else if (cgap < sgap) {
-            /* спекулятивный (зазор): своего перекрытия нет, берём пару
-             * ближайших точек — она между поверхностями */
-            ssum += cp;
-            scnt += 1.0;
-            sgap = cgap;
+        } else {
+            /* Спекулятивный (зазор): пересечения нет, берём пару ближайших
+             * точек — она между поверхностями. НО только тех, кто в ШАГЕ от
+             * поверхности, как на CPU: маржа тут 3 шага (чтобы пара нашлась до
+             * удара), и если среднее брать по всей её ширине, центр пятна
+             * уезжает на 10 см в сторону, а по нему считаются опоры (куб в
+             * 0.6 мм над плитой давал «глубину» 45 мм). */
+            /* …и точка обязана быть МЕЖДУ поверхностями: у обеих полей
+             * величина не больше шага. Узел в толще плиты СБОКУ от куба имеет
+             * зазор < 0 (сумма signed distance отрицательна, ведь до куба 6 см,
+             * а до верха плиты 10 см), и без этого теста он тянул центр пятна
+             * на свою сторону. */
+            if (abs(cva) <= ds.step_pad.x && abs(cvb) <= ds.step_pad.x
+                && cgap < ds.step_pad.x) {
+                ssum += cp;
+                scnt += 1.0;
+                if (cgap < sgap) sgap = cgap;
+            }
         }
     }
     best.cnt_in = pcnt;
