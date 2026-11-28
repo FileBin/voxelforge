@@ -267,12 +267,19 @@ const P_PUBLISH: usize = 34;
 const P_FRAMEREAD: usize = 35;
 /// Разметка компонент связности поля (`components.comp`): несвязные тела.
 const P_COMPONENTS: usize = 36;
+/// CCD по SDF на устройстве: зазор вдоль пути, сферный трейсинг, бисекция и
+/// событие касания в кольцо. Позы не покидают GPU.
+const P_CCD: usize = 37;
+/// Запекание поля осколка на устройстве: узел = max(f_родителя, плоскости).
+const P_SHARDFIELD: usize = 38;
+/// Марчинг по тетам на устройстве: вершины и индексы сразу в буферы рендера.
+const P_MESH: usize = 39;
 
 /// Имена пайплайнов в порядке `pipes` — ТОТ ЖЕ порядок, что у `P_*` выше и у
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
 /// стадии в диагностике производительности, поэтому список — единственный
 /// источник правды и для загрузки, и для таблицы.
-pub const PIPE_NAMES: [&str; 37] = [
+pub const PIPE_NAMES: [&str; 40] = [
     "integrate",
     "clear",
     "count",
@@ -310,11 +317,14 @@ pub const PIPE_NAMES: [&str; 37] = [
     "publish",
     "frame_read",
     "components",
+    "ccd",
+    "shard_field",
+    "marching_tets",
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
-const PIPE_BUFNS: [u32; 37] = [
-    1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 7, 8, 6, 4, 1, 2, 3, 2, 2, 4, 9, 1, 7, 5, 6,
-    5, 6, 2, 2, 12,
+const PIPE_BUFNS: [u32; 40] = [
+    1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 6, 8, 6, 4, 1, 2, 3, 2, 2, 4, 8, 1, 7, 5, 6,
+    5, 6, 2, 2, 12, 6, 5, 5,
 ];
 /// Ячеек на блок в параллельном скане (совпадает с 16 * 64 в шейдере).
 pub const SCAN_BLOCK: usize = 1024;
@@ -379,6 +389,30 @@ pub const SDF_STRIDE: usize = 65536;
 /// 512 · 511 / 2 = 130816. Совпадает с MAX_SDF_PAIRS в common.glsl
 /// (проверяется тестом `shader_caps_match_sim`).
 pub const MAX_SDF_PAIRS: usize = MAX_BODIES * (MAX_BODIES - 1) / 2;
+/// Вершин меша на тело в буферах рендера (совпадает с MAX_VERTS в
+/// marching_tets.comp). Вершины не делятся между треугольниками, поэтому
+/// потолок держим с запасом: у плиты на шаге 0.035 — ~24 тыс.
+pub const MAX_MESH_VERTS: usize = 98304;
+/// Сколько ячеек марчинга может быть у одного тела (потолок диспатча).
+const MAX_MESH_CELLS: u32 = 12288;
+
+/// Плоскостей Вороного на осколок в запекании (совпадает с MAX_PLANES в
+/// shard_field.comp). У Вороного их n−1, у нас тел не больше 64.
+pub const SHARD_MAX_PLANES: usize = 64;
+
+/// Что уехало в слот SDF после запекания осколка: бокс, шаг и (по запросу)
+/// сами значения. CPU узнаёт про поле только это.
+#[derive(Clone, Debug, Default)]
+pub struct BakedShard {
+    pub lo: [i32; 3],
+    pub dims: [usize; 3],
+    pub step: f32,
+    pub vals: Vec<f32>,
+}
+
+/// Слов под претензии CCD: пары (64×64) и следом тела (по одному на слот).
+/// Совпадает с PAIR_SLOTS в ccd.comp и сбрасывается в нули перед каждым тактом.
+pub const CCD_PAIR_SLOTS: usize = 4096;
 
 /// Потоки submit'ов ядра (см. `vf_run_stream`): такт — compute с приоритетом
 /// 0.0, кадр — graphics с приоритетом 1.0.
@@ -566,6 +600,18 @@ pub struct GpuSim {
     sdf_paircnt: *mut c_void,
     /// Контакты считает `sdf_contact` по полям вместо `sat` (VF_COLLIDE=sdf).
     pub sdf_collide: bool,
+    /// CCD по SDF на устройстве (по умолчанию включён; VF_CCD=0 выключает).
+    pub ccd: bool,
+    /// Претензии CCD: пары и тела. Сбрасывается в нули перед тактом.
+    ccd_claim: *mut c_void,
+    /// Буферы меша на устройстве: вершины (6 float), индексы (u32) и
+    /// indirect-команды (5 uint на тело). Вершины CPU не читает — окно рисует
+    /// прямо отсюда, vkCmdDrawIndexedIndirect берёт счётчик из памяти.
+    mesh_verts: *mut c_void,
+    mesh_idx: *mut c_void,
+    mesh_cmd: *mut c_void,
+    /// Готовые нули под сброс претензий (не аллоцируем каждый такт).
+    ccd_zero: Vec<u8>,
     lcount: *mut c_void,
     cellcnt: *mut c_void,
     starts: *mut c_void,
@@ -744,6 +790,18 @@ impl GpuSim {
         let sdf_vals = mk(MAX_BODIES * SDF_STRIDE * 4, true);
         let sdf_pairs = mk(MAX_SDF_PAIRS * 8, true);
         let sdf_paircnt = mk(4, true);
+        /* Претензии CCD: пары (4096) + тела (MAX_BODIES). Своя память, чтобы
+         * atomicCompSwap в шейдере никого не толкал локтем. */
+        let ccd_claim = mk((CCD_PAIR_SLOTS + MAX_BODIES) * 4, true);
+        /* Меши: вершины и индексы — только на устройстве (окно рисует из них),
+         * indirect-команды — host-visible: их поля (instanceCount, firstIndex)
+         * ставит CPU, а count набирает atomicAdd в шейдере. */
+        /* VF_MESH_DEBUG=1 — буферы меша host-visible: только для сверки вершин
+         * в пробах (в обычном прогоне вершины с устройства не читаются). */
+        let mesh_host = std::env::var("VF_MESH_DEBUG").is_ok();
+        let mesh_verts = mk(MAX_BODIES * MAX_MESH_VERTS * 6 * 4, mesh_host);
+        let mesh_idx = mk(MAX_BODIES * MAX_MESH_VERTS * 4, mesh_host);
+        let mesh_cmd = mk(MAX_BODIES * 5 * 4, true);
         // Тела обязаны попасть на устройство до первого dispatch.
         unsafe {
             check_status(
@@ -893,6 +951,12 @@ impl GpuSim {
             /* По умолчанию — SAT (рабочий режим пользователя). VF_COLLIDE=sdf
              * переключает контакты на поля; старый путь остаётся для сверки. */
             sdf_collide: matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("sdf")),
+            ccd: !matches!(std::env::var("VF_CCD").as_deref(), Ok("0")),
+            ccd_claim,
+            ccd_zero: vec![0u8; (CCD_PAIR_SLOTS + MAX_BODIES) * 4],
+            mesh_verts,
+            mesh_idx,
+            mesh_cmd,
             lcount,
             cellcnt,
             starts,
@@ -1088,9 +1152,15 @@ impl GpuSim {
             /* lo.w — порог энергии раскола: отдельного vec4 в push-константах
              * нет (128 Б — гарантированный минимум), а это поле пустовало. */
             lo: [p.lo[0], p.lo[1], p.lo[2], FRACTURE_ENERGY],
-            /* hi.w — флаг диагностики прохода пар: в такте это поле больше
-             * никто не читает (число тел для body_init ставит write_slots). */
-            hi: [p.hi[0], p.hi[1], p.hi[2], if self.pair_stats { 1.0 } else { 0.0 }],
+            /* hi.w — БИТОВЫЕ флаги прохода: 1 — CCD (`ccd.comp`), 2 — диагностика
+             * прохода пар (`tet_pairs_flat.comp`). Поле одно, потребители
+             * разные, поэтому биты, а не «кто последний записал». */
+            hi: [
+                p.hi[0],
+                p.hi[1],
+                p.hi[2],
+                (if self.ccd { 1.0 } else { 0.0 }) + (if self.pair_stats { 2.0 } else { 0.0 }),
+            ],
         }
     }
 
@@ -1396,6 +1466,18 @@ impl GpuSim {
                 vf_buffer_write(self.ctx, self.impact_cnt, 0, [0u8; 4].as_ptr() as *const c_void, 4);
                 /* статистика такта: 8 Б на запись и 8 Б на чтение */
                 vf_buffer_write(self.ctx, self.stat, 0, [0u8; 8].as_ptr() as *const c_void, 8);
+                if self.ccd {
+                    /* претензии прошлого такта — в ноль (16 КБ, memcpy в
+                     * отображённую память; без этого пары не считались бы
+                     * дважды, а не считались бы вовсе) */
+                    vf_buffer_write(
+                        self.ctx,
+                        self.ccd_claim,
+                        0,
+                        self.ccd_zero.as_ptr() as *const c_void,
+                        self.ccd_zero.len(),
+                    );
+                }
                 if self.sdf_collide {
                     /* счётчик пар тел — 4 Б; пары строятся один раз на такт
                      * (внутри такта позы меняются, но пересборка пар каждый
@@ -1413,6 +1495,29 @@ impl GpuSim {
 
         let mut steps: Vec<Step> = Vec::new();
         let (a, b) = (self.bodies[0], self.bodies[1]);
+
+        /* CCD — ПЕРВЫМ: он двигает тело в позу касания и гасит нормальную
+         * скорость до того, как такт начнёт интегрировать. Позы при этом не
+         * покидают устройство: наружу уходит только событие (48 Б). */
+        if self.ccd {
+            /* CCD ищет касание вдоль ВСЕГО шага такта, а не подшага: такт потом
+             * дробится на подшаги, и тело, прошедшее партнёра за подшаг, снова
+             * окажется за ним. Push — с полным dt (на CPU-этапе было то же). */
+            let push_ccd = self.push(dt, g_body);
+            steps.push(Step {
+                pipe: P_CCD,
+                bufs: vec![
+                    a,
+                    self.sdf_desc,
+                    self.sdf_vals,
+                    self.impact_ring,
+                    self.impact_cnt,
+                    self.ccd_claim,
+                ],
+                push: push_ccd,
+                groups: [self.n as u32, 1, 1],
+            });
+        }
 
         /* Пары тетов — первыми: контакты ниже читают их. Раньше это был
          * отдельный submit с ожиданием fence, то есть такт на своём же пути
@@ -1934,6 +2039,440 @@ impl GpuSim {
             );
         }
         self.bytes_up += (descs.len() * 64) as u64;
+    }
+
+    /// Запечь поля осколков НА УСТРОЙСТВЕ: узел = max(f_родителя, плоскости).
+    ///
+    /// CPU отдаёт только параметры (слот родителя и осколка, плоскости и
+    /// ЧЕРНОВОЙ бокс по тетам) — значения узлов с хоста не заливаются.
+    /// Два прохода:
+    ///   1) скан: где у осколка значение < 0 (бокс занятой области);
+    ///   2) запекание в этот бокс, с шагом настолько мелким, насколько влезает
+    ///      слот SDF.
+    /// Наружу (на CPU) из первого прохода уходят ШЕСТЬ ЦЕЛЫХ на осколок — сам
+    /// бокс. Значения узлов CPU видит только при `read_back` (сверка и
+    /// временный CPU-мешер).
+    pub fn bake_shard_fields(
+        &mut self,
+        jobs: &[(usize, usize, &crate::tet::ShardBake)],
+        read_back: bool,
+    ) -> Vec<Option<BakedShard>> {
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        let nj = jobs.len();
+        /* шаг родителя — из таблицы дескрипторов одним чтением */
+        let mut dtab = vec![0u8; MAX_BODIES * 64];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_desc,
+                    0,
+                    dtab.as_mut_ptr() as *mut c_void,
+                    dtab.len(),
+                ),
+                "shard: read descs",
+            );
+        }
+        let step_of = |slot: usize| -> f32 {
+            let o = slot * 64 + 32;
+            f32::from_le_bytes([dtab[o], dtab[o + 1], dtab[o + 2], dtab[o + 3]])
+        };
+
+        let mut make = |bytes: usize| {
+            let mut b: *mut c_void = std::ptr::null_mut();
+            unsafe {
+                check_status(vf_buffer_new(self.ctx, bytes, 1, &mut b), "shard: buffer");
+            }
+            b
+        };
+        let jb = make(nj * 3 * 16);
+        let pb = make(nj * SHARD_MAX_PLANES * 16);
+        let bb = make(nj * 8 * 4);
+
+        /* --- проход 0: скан занятой области -------------------------------- */
+        let mut jbuf: Vec<[f32; 4]> = Vec::with_capacity(nj * 3);
+        let mut pbuf: Vec<[f32; 4]> = vec![[0.0; 4]; nj * SHARD_MAX_PLANES];
+        let mut scan_groups = 1u32;
+        for (w, (parent, _out, b)) in jobs.iter().enumerate() {
+            let pstep = step_of(*parent);
+            jbuf.push([*parent as f32, 0.0, b.lo[0] as f32, b.lo[1] as f32]);
+            jbuf.push([
+                b.lo[2] as f32,
+                b.dims[0] as f32,
+                b.dims[1] as f32,
+                b.dims[2] as f32,
+            ]);
+            /* в скане узел — родительский, поэтому шаг «осколка» = шаг родителя */
+            jbuf.push([pstep, pstep, b.planes.len() as f32, 0.0]);
+            for (k, (n, d)) in b.planes.iter().take(SHARD_MAX_PLANES).enumerate() {
+                pbuf[w * SHARD_MAX_PLANES + k] = [n[0], n[1], n[2], *d];
+            }
+            scan_groups = scan_groups.max(
+                ((b.dims[0] * b.dims[1] * b.dims[2]) as u32).div_ceil(64),
+            );
+        }
+        let mut binit = vec![0u8; nj * 32];
+        for w in 0..nj {
+            let min = [i32::MAX; 4];
+            let max = [i32::MIN; 4];
+            for (k, v) in min.iter().chain(max.iter()).enumerate() {
+                binit[w * 32 + k * 4..w * 32 + 4 + k * 4]
+                    .copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        unsafe {
+            check_status(
+                vf_buffer_write(self.ctx, jb, 0, jbuf.as_ptr() as *const c_void, jbuf.len() * 16),
+                "shard: jobs",
+            );
+            check_status(
+                vf_buffer_write(self.ctx, pb, 0, pbuf.as_ptr() as *const c_void, pbuf.len() * 16),
+                "shard: planes",
+            );
+            check_status(
+                vf_buffer_write(self.ctx, bb, 0, binit.as_ptr() as *const c_void, binit.len()),
+                "shard: box",
+            );
+        }
+        let mut bufs = [self.sdf_desc, self.sdf_vals, jb, pb, bb];
+        let mut push = self.push(0.0, 0);
+        push.prm1[3] = 1.0;   /* режим «скан» */
+        let mut d = VfDispatch {
+            pipeline: self.pipes[P_SHARDFIELD],
+            buffers: bufs.as_mut_ptr(),
+            n_buffers: 5,
+            push: &push as *const Push as *const c_void,
+            push_bytes: 80,
+            groups: [scan_groups, nj as u32, 1],
+            stage: P_SHARDFIELD as u32,
+        };
+        unsafe {
+            check_status(vf_run(self.ctx, &mut d, 1), "shard_scan");
+        }
+        let t_scan = std::time::Instant::now();
+        let mut braw = vec![0i32; nj * 8];
+        unsafe {
+            check_status(
+                vf_buffer_read(self.ctx, bb, 0, braw.as_mut_ptr() as *mut c_void, braw.len() * 4),
+                "shard: box read",
+            );
+        }
+        self.bytes_down += (braw.len() * 4) as u64;
+        if std::env::var("VF_BAKE_TIME").is_ok() {
+            eprintln!("[bake] скан {:?} ({nj} работ, {} групп)", t_scan.elapsed(), scan_groups);
+        }
+
+        /* --- проход 1: запекание в найденный бокс --------------------------- */
+        let mut out: Vec<Option<BakedShard>> = Vec::with_capacity(nj);
+        let mut keep: Vec<usize> = Vec::new();      /* какие работы пойдут */
+        let mut jbuf2: Vec<[f32; 4]> = Vec::new();
+        let mut descs: Vec<SdfDescGpu> = Vec::new();
+        let mut bake_groups = 1u32;
+        let mut meta: Vec<([i32; 3], [usize; 3], f32)> = Vec::new();
+        for (w, (parent, out_slot, b)) in jobs.iter().enumerate() {
+            let pstep = step_of(*parent);
+            let mn = [braw[w * 8], braw[w * 8 + 1], braw[w * 8 + 2]];
+            let mx = [braw[w * 8 + 4], braw[w * 8 + 5], braw[w * 8 + 6]];
+            if mn[0] > mx[0] || mn[1] > mx[1] || mn[2] > mx[2] {
+                out.push(None);       /* занятой области нет — осколок пуст */
+                continue;
+            }
+            /* запас 3 узла: срезу нужен слой внешних узлов, иначе поверхность
+             * обрывается на границе бокса (как в CPU-эталоне) */
+            let lo = [mn[0] - 3, mn[1] - 3, mn[2] - 3];
+            let dims = [
+                (mx[0] - mn[0] + 7) as usize,
+                (mx[1] - mn[1] + 7) as usize,
+                (mx[2] - mn[2] + 7) as usize,
+            ];
+            let (fstep, flo, fdims) = crate::tet::shard_field_box(pstep, &lo, &dims);
+            let nodes = (fdims[0] * fdims[1] * fdims[2]) as u32;
+            if nodes as usize > SDF_STRIDE {
+                out.push(None);
+                continue;
+            }
+            jbuf2.push([*parent as f32, *out_slot as f32, flo[0] as f32, flo[1] as f32]);
+            jbuf2.push([
+                flo[2] as f32,
+                fdims[0] as f32,
+                fdims[1] as f32,
+                fdims[2] as f32,
+            ]);
+            jbuf2.push([pstep, fstep, b.planes.len() as f32, 0.0]);
+            bake_groups = bake_groups.max(nodes.div_ceil(64));
+            descs.push(SdfDescGpu {
+                lo_dims: [flo[0], flo[1], flo[2], fdims[0] as i32],
+                dims2: [fdims[1] as i32, fdims[2] as i32, 0, 0],
+                step_pad: [fstep, 0.0, 0.0, 0.0],
+                shift: [0.0; 4],
+            });
+            meta.push((flo, fdims, fstep));
+            keep.push(w);
+            out.push(Some(BakedShard {
+                lo: flo,
+                dims: fdims,
+                step: fstep,
+                vals: Vec::new(),
+            }));
+        }
+        if keep.is_empty() {
+            unsafe {
+                vf_buffer_free(self.ctx, jb);
+                vf_buffer_free(self.ctx, pb);
+                vf_buffer_free(self.ctx, bb);
+            }
+            return out;
+        }
+        /* плоскости — заново, уже в порядке keep */
+        let mut pbuf2: Vec<[f32; 4]> = vec![[0.0; 4]; keep.len() * SHARD_MAX_PLANES];
+        for (k, w) in keep.iter().enumerate() {
+            let b = jobs[*w].2;
+            for (q, (n, d)) in b.planes.iter().take(SHARD_MAX_PLANES).enumerate() {
+                pbuf2[k * SHARD_MAX_PLANES + q] = [n[0], n[1], n[2], *d];
+            }
+        }
+        unsafe {
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    jb,
+                    0,
+                    jbuf2.as_ptr() as *const c_void,
+                    jbuf2.len() * 16,
+                ),
+                "shard: jobs2",
+            );
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    pb,
+                    0,
+                    pbuf2.as_ptr() as *const c_void,
+                    pbuf2.len() * 16,
+                ),
+                "shard: planes2",
+            );
+            for (k, w) in keep.iter().enumerate() {
+                let out_slot = jobs[*w].1;
+                let raw = unsafe {
+                    std::slice::from_raw_parts(&descs[k] as *const SdfDescGpu as *const u8, 64)
+                };
+                if out_slot < MAX_BODIES {
+                    check_status(
+                        vf_buffer_write(
+                            self.ctx,
+                            self.sdf_desc,
+                            out_slot * 64,
+                            raw.as_ptr() as *const c_void,
+                            64,
+                        ),
+                        "shard: desc",
+                    );
+                }
+            }
+        }
+        let t_bake0 = std::time::Instant::now();
+        let mut bufs2 = [self.sdf_desc, self.sdf_vals, jb, pb, bb];
+        let mut push2 = self.push(0.0, 0);
+        push2.prm1[3] = 0.0;  /* режим «запекание» */
+        let mut d2 = VfDispatch {
+            pipeline: self.pipes[P_SHARDFIELD],
+            buffers: bufs2.as_mut_ptr(),
+            n_buffers: 5,
+            push: &push2 as *const Push as *const c_void,
+            push_bytes: 80,
+            groups: [bake_groups, keep.len() as u32, 1],
+            stage: P_SHARDFIELD as u32,
+        };
+        unsafe {
+            check_status(vf_run(self.ctx, &mut d2, 1), "shard_bake");
+        }
+        self.bytes_up += (jbuf2.len() * 16 + pbuf2.len() * 16 + keep.len() * 64) as u64;
+        if std::env::var("VF_BAKE_TIME").is_ok() {
+            eprintln!("[bake] запекание {:?} ({} работ, {} групп)", t_bake0.elapsed(), keep.len(), bake_groups);
+        }
+
+        if read_back {
+            for (k, w) in keep.iter().enumerate() {
+                let slot = jobs[*w].1;
+                let (_, dims, _) = meta[k];
+                let n = dims[0] * dims[1] * dims[2];
+                let mut v = vec![0.0f32; n];
+                unsafe {
+                    check_status(
+                        vf_buffer_read(
+                            self.ctx,
+                            self.sdf_vals,
+                            slot * SDF_STRIDE * 4,
+                            v.as_mut_ptr() as *mut c_void,
+                            n * 4,
+                        ),
+                        "shard: read",
+                    );
+                }
+                self.bytes_down += (n * 4) as u64;
+                if let Some(o) = out.get_mut(*w) {
+                    if let Some(o) = o.as_mut() {
+                        o.vals = v;
+                    }
+                }
+            }
+        }
+        unsafe {
+            vf_buffer_free(self.ctx, jb);
+            vf_buffer_free(self.ctx, pb);
+            vf_buffer_free(self.ctx, bb);
+        }
+        out
+    }
+
+
+    /// Собрать МЕШИ ВСЕХ ТЕЛ на устройстве (марчинг по тетам).
+    ///
+    /// Вершины и индексы уходят прямо в буферы рендера, CPU видит только
+    /// indirect-команду (5 uint на тело) — окно рисует её через
+    /// vkCmdDrawIndexedIndirect. Зовётся при смене геометрии (спавн, раскол,
+    /// сброс), а не каждый такт.
+    pub fn build_meshes(&mut self) {
+        if self.n == 0 {
+            return;
+        }
+        /* поля indirect-команд: count — из шейдера, остальные ставим здесь */
+        let mut cmd = vec![0u32; self.n * 5];
+        for (b, c) in cmd.chunks_mut(5).enumerate() {
+            c[0] = 0;                                   /* indexCount */
+            c[1] = 1;                                   /* instanceCount */
+            c[2] = (b * MAX_MESH_VERTS) as u32;         /* firstIndex */
+            c[3] = 0;                                   /* vertexOffset */
+            c[4] = 0;                                   /* firstInstance */
+        }
+        unsafe {
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.mesh_cmd,
+                    0,
+                    cmd.as_ptr() as *const c_void,
+                    cmd.len() * 4,
+                ),
+                "mesh cmd",
+            );
+        }
+        /* число ячеек у самого подробного тела — из таблицы дескрипторов */
+        let mut dtab = vec![0u8; MAX_BODIES * 64];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_desc,
+                    0,
+                    dtab.as_mut_ptr() as *mut c_void,
+                    dtab.len(),
+                ),
+                "mesh: read descs",
+            );
+        }
+        let mut cells_max = 1u32;
+        for b in 0..self.n.min(MAX_BODIES) {
+            let o = b * 64;
+            let rd = |i: usize| {
+                i32::from_le_bytes([dtab[o + i * 4], dtab[o + i * 4 + 1], dtab[o + i * 4 + 2], dtab[o + i * 4 + 3]])
+            };
+            let (nx, ny, nz) = (rd(3), rd(4), rd(5));
+            if nx <= 1 || ny <= 1 || nz <= 1 {
+                continue;
+            }
+            let cells = (((nx - 1) / 2).max(0) as u32)
+                * (((ny - 1) / 2).max(0) as u32)
+                * (((nz - 1) / 2).max(0) as u32);
+            cells_max = cells_max.max(cells);
+        }
+        let mut bufs = [
+            self.sdf_desc,
+            self.sdf_vals,
+            self.mesh_verts,
+            self.mesh_idx,
+            self.mesh_cmd,
+        ];
+        let push = self.push(0.0, 0);
+        let mut d = VfDispatch {
+            pipeline: self.pipes[P_MESH],
+            buffers: bufs.as_mut_ptr(),
+            n_buffers: 5,
+            push: &push as *const Push as *const c_void,
+            push_bytes: 80,
+            groups: [
+                cells_max.min(MAX_MESH_CELLS).div_ceil(64).max(1),
+                self.n as u32,
+                1,
+            ],
+            stage: P_MESH as u32,
+        };
+        unsafe {
+            check_status(vf_run(self.ctx, &mut d, 1), "build_meshes");
+        }
+    }
+
+    /// Сколько индексов нарисовать у тела (из indirect-команды) — для сверок.
+    pub fn mesh_index_count(&mut self, body: usize) -> u32 {
+        let mut c = [0u32; 5];
+        unsafe {
+            check_status(
+                vf_buffer_read(self.ctx, self.mesh_cmd, body * 20, c.as_mut_ptr() as *mut c_void, 20),
+                "mesh cmd read",
+            );
+        }
+        c[0]
+    }
+
+    /// Буферы меша для окна: (вершины, индексы, indirect, смещение команды).
+    pub fn mesh_buffers(&self, body: usize) -> (*mut c_void, *mut c_void, *mut c_void, u64) {
+        unsafe {
+            (
+                vf_buffer_handle(self.mesh_verts),
+                vf_buffer_handle(self.mesh_idx),
+                vf_buffer_handle(self.mesh_cmd),
+                (body * 20) as u64,
+            )
+        }
+    }
+
+    /// Отладочное чтение ВЕРШИН меша (только для сверки в пробах: в такте и в
+    /// окне вершины с устройства не читаются).
+    pub fn read_mesh_debug(&mut self, body: usize, count: usize) -> (Vec<[f32; 6]>, Vec<u32>) {
+        let n = count.min(MAX_MESH_VERTS);
+        let mut f = vec![0f32; n * 6];
+        let mut i = vec![0u32; n];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.mesh_verts,
+                    (body * MAX_MESH_VERTS) * 6 * 4,
+                    f.as_mut_ptr() as *mut c_void,
+                    n * 6 * 4,
+                ),
+                "mesh verts read",
+            );
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.mesh_idx,
+                    (body * MAX_MESH_VERTS) * 4,
+                    i.as_mut_ptr() as *mut c_void,
+                    n * 4,
+                ),
+                "mesh idx read",
+            );
+        }
+        self.bytes_down += (n * 6 * 4 + n * 4) as u64;
+        let verts: Vec<[f32; 6]> = f
+            .chunks(6)
+            .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]])
+            .collect();
+        (verts, i)
     }
 
     /// Пары тел из широкого прохода SDF (диагностика: сколько их нашлось и
