@@ -1556,9 +1556,12 @@ impl Live {
                 let age = self.ticks.saturating_sub(b.born);
                 if age > BULLET_TTL_TICKS {
                     kill.push((i, Despawn::Ttl));
-                } else if self.mirror[i].misc[1] > 0.5 {
+                } else if !self.gpu_collide && self.mirror[i].misc[1] > 0.5 {
                     /* Снаряд лёг и уснул — слот нужен следующему. Осколки не
-                     * трогаем: они и есть мир. */
+                     * трогаем: они и есть мир. Зеркало ведёт только CPU-солвер:
+                     * на GPU-пути его при спавне не пишут (`spawn`), и в слоте
+                     * лежит заглушка «спит» — по ней КАЖДЫЙ снаряд умирал через
+                     * такт после выстрела. На GPU-пути остаются TTL и границы. */
                     kill.push((i, Despawn::Sleep));
                 }
             }
