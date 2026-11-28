@@ -340,46 +340,29 @@ Best scan(
             continue;
         }
 
-        /* спуск к паре ближайших точек поверхностей */
-        vec3 p = w;
-        bool bad = false;
-        for (int it2 = 0; it2 < 4; it2++) {
-            vec3 na = world_to_node(Bs, ds, p);
-            vec3 nb = world_to_node(Bt, dt, p);
-            /* спуск ушёл за сетку: там значения зажаты, дальше идти нельзя */
-            if (!in_grid(ds, na) || !in_grid(dt, nb)) { bad = true; break; }
-            vec3 ga = qrot(Bs.quat, gradient_node(ds, base_s, na));
-            vec3 gb = qrot(Bt.quat, gradient_node(dt, base_t, nb));
-            float va = sample_node(ds, base_s, na) * ds.step_pad.x;
-            float vb = sample_node(dt, base_t, nb) * dt.step_pad.x;
-            vec3 d = 0.5 * (va * ga + vb * gb);
-            float lim = 0.5 * ds.step_pad.x;
-            float len = length(d);
-            if (len > lim) d *= lim / len;
-            p -= d;
-            if (any(isnan(p)) || any(isinf(p))) { bad = true; break; }
-        }
-        if (bad) continue;
-
-        vec3 na = world_to_node(Bs, ds, p);
-        vec3 nb = world_to_node(Bt, dt, p);
-        if (!in_grid(ds, na) || !in_grid(dt, nb)) continue;
-        float va = sample_node(ds, base_s, na) * ds.step_pad.x;
-        float vb = sample_node(dt, base_t, nb) * dt.step_pad.x;
-        float gap = va + vb;
-        if (isnan(gap) || isinf(gap)) continue;
-        /* Кандидат — точка пары ближайших точек (если спуск сошёлся), иначе
-         * узел-затравка — как на CPU. */
-        vec3 cp = p;
-        float cva = va, cvb = vb, cgap = gap;
-        if (gap >= marg) { cp = w; cva = fs; cvb = ft; cgap = gap0; }
+        /* КАНДИДАТ — САМ УЗЕЛ, без спуска к паре ближайших точек.
+         *
+         * Здесь было 4 итерации спуска: на каждой два градиента (по 6
+         * трилинейных выборок) и два значения — то есть ~500 выборок поля на
+         * узел. Замер на сцене «плита + осколки»: отключение спуска снимает
+         * стадию с 210 до 30 мс, это и было 85% её времени.
+         *
+         * Нормаль и глубина от узла НЕ зависят: их считает МАНИФЕСТ ниже (центр
+         * пятна → 3 итерации опорных плоскостей), а узел нужен лишь как точка
+         * пятна — и он лежит на поверхности с точностью полушага сетки. Тот же
+         * кандидат (`w`) уже был запасным путём при несходящемся спуске, так
+         * что поведение не новое; на CPU-оракуле затравочный узел тоже
+         * годится как точка пары. */
+        vec3 cp = w;
+        float cva = fs, cvb = ft, cgap = gap0;
+        if (isnan(cgap) || isinf(cgap)) continue;
         /* ПОВЕРХНОСТИ ОБЯЗАНЫ СМОТРЕТЬ НАВСТРЕЧУ (`opp = −n_A·n_B > 0`), как на
          * CPU. Без этого тест «зазор < маржи» ловит пару, у которой поверхности
          * направлены в ОДНУ сторону: куб, провисевший над плитой на 10 см, и
          * точка рядом с ним дают оба градиента вверх, и шейдер выдавал
          * «проникновение» 0.23 м по наклонной нормали — тело подбрасывало. */
-        vec3 cga = qrot(Bs.quat, gradient_node(ds, base_s, world_to_node(Bs, ds, cp)));
-        vec3 cgb = qrot(Bt.quat, gradient_node(dt, base_t, world_to_node(Bt, dt, cp)));
+        vec3 cga = qrot(Bs.quat, gradient_node(ds, base_s, vec3(node)));
+        vec3 cgb = qrot(Bt.quat, gradient_node(dt, base_t, nb0));
         float opp = -dot(cga, cgb);
         if (isnan(opp) || isinf(opp) || opp <= 0.0) continue;
         if (cva < 0.0 && cvb < 0.0) {
