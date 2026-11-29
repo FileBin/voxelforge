@@ -4,6 +4,7 @@
 //! сетка пар. CPU за кадр делает ровно одно дело — отправляет пачку
 //! dispatch'ей и (в тестовом режиме) читает обратно результат для сверки.
 
+use crate::tet_pack::{self, GeomRefusals};
 use crate::types::{Body, Shape};
 use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
@@ -781,6 +782,9 @@ pub struct GpuSim {
     /// Потолок тетов в общем пуле (= cap · 1024). Растёт вместе с ёмкостью:
     /// пул тетов — такой же «на этот запуск» ресурс, как и слоты тел.
     pool_tets: usize,
+    /// Отказы заливки геометрии (тела, не влезшие в пул ЦЕЛИКОМ). Счётчик, а не
+    /// тишина: см. `tet_pack` и `geom_refusals`.
+    geom_refusals: GeomRefusals,
     pub dims: [i32; 3],
     pub ncells: i32,
     pub params: Params,
@@ -1172,6 +1176,12 @@ impl GpuSim {
     /// Потолок пула тетов на этот запуск (растёт вместе с ёмкостью).
     pub fn tets_capacity(&self) -> usize {
         self.pool_tets
+    }
+
+    /// Отказы заливки геометрии: тела, не влезшие в пул ЦЕЛИКОМ (накопительно).
+    /// Пустые — пока ни одно тело не упиралось в потолок пула.
+    pub fn geom_refusals(&self) -> GeomRefusals {
+        self.geom_refusals
     }
 
     /// Задать число ДЕЙСТВУЮЩИХ тел. Пока оно влезает в ёмкость — буферы не
@@ -1821,6 +1831,7 @@ impl GpuSim {
             sdf_slots,
             sdf_pair_slots,
             pool_tets,
+            geom_refusals: GeomRefusals::default(),
             dims,
             ncells,
             params,
@@ -3027,64 +3038,64 @@ impl GpuSim {
     /// записать на каждое тело смещение и число. Вызывается при спавне и
     /// расколе, а не каждый кадр: поза берётся шейдером из самого тела.
     pub fn upload_geometry(&mut self, shapes: &[Vec<[[f32; 3]; 4]>]) {
-        let mut flat: Vec<[f32; 4]> = Vec::new();
-        let mut spans: Vec<[u32; 2]> = vec![[0, 0]; shapes.len()];
-        for (bi, tets) in shapes.iter().enumerate() {
-            let start = flat.len() / 4;
-            for t in tets {
-                for v in t {
-                    flat.push([v[0], v[1], v[2], 0.0]);
-                }
-            }
-            let count = flat.len() / 4 - start;
-            spans[bi] = [start as u32, count as u32];
+        /* Размер пула — ОДИН на все три буфера заливки (теты, span[], работа
+         * статики), и решается он в `tet_pack`. Раньше здесь span[] считался
+         * по ПОЛНОМУ числу тетов тела, а данные резались по `pool_tets`: при
+         * переполнении пула span указывал за буфер, и шейдеры читали тет,
+         * которого в памяти нет (GPU-AV на RADV: 12 ×
+         * VUID-vkCmdDispatch-storageBuffers-06936, буфер 262144 Б, обращение
+         * [393215]). Теперь тело, не влезающее в пул ЦЕЛИКОМ, не кладётся
+         * вовсе, а отказ уходит в счётчик и событие (`[pool]`). */
+        let pack = tet_pack::pack(shapes, self.pool_tets, self.cap, WG, WORK_TAIL);
+        self.work_groups = pack.groups();
+        /* Счётчик накопительный, событие — на каждую заливку, где что-то не
+         * влезло: это спавн/раскол, а не кадр, спама в логе не даёт. */
+        self.geom_refusals.pool = self.pool_tets as u32;
+        self.geom_refusals.bodies += pack.refused_bodies as u64;
+        self.geom_refusals.tets += pack.refused_tets;
+        self.geom_refusals.slots += pack.dropped_slots as u64;
+        self.geom_refusals.work += pack.work_dropped;
+        if pack.refused_any() {
+            eprintln!("{}", self.geom_refusals.line());
         }
-        let n = flat.len().min(self.pool_tets * 4);
-        /* Нарезка контактов со статикой по РАБОТЕ (один элемент = один тет).
-         * Строится здесь, потому что геометрия меняется ровно здесь (спавн,
-         * раскол, сброс), а в такте список только читается. Хвост добит до
-         * кратности рабочей группы: шейдеру не нужен счётчик работы в
-         * push-константах, он просто выходит на WORK_TAIL. */
-        let wg = WG as usize;
-        let mut work: Vec<u32> = Vec::with_capacity((flat.len() / 4).min(self.pool_tets) + wg);
-        for (bi, s) in spans.iter().enumerate() {
-            let start = s[0] as usize;
-            let cnt = (s[1] as usize).min(0xFFFF);
-            for t in 0..cnt {
-                if start + t >= self.pool_tets {
-                    break; /* пул кончился — сверх потолка тетов не читаем */
-                }
-                work.push(((bi as u32) << 16) | t as u32);
-            }
-        }
-        while work.len() % wg != 0 {
-            work.push(WORK_TAIL);
-        }
-        self.work_groups = (work.len() / wg) as u32;
-        self.bytes_up += (n * 16 + spans.len() * 8 + work.len() * 4) as u64;
+        debug_assert_eq!(
+            pack.check(self.pool_tets),
+            Ok(()),
+            "упаковка тетов вышла за пул"
+        );
+        self.bytes_up +=
+            (pack.tets.len() * 16 + pack.spans.len() * 8 + pack.work.len() * 4) as u64;
         unsafe {
-            check_status(
-                vf_buffer_write(self.ctx, self.tets, 0, flat.as_ptr() as *const c_void, n * 16),
-                "upload_geometry",
-            );
+            if !pack.tets.is_empty() {
+                check_status(
+                    vf_buffer_write(
+                        self.ctx,
+                        self.tets,
+                        0,
+                        pack.tets.as_ptr() as *const c_void,
+                        pack.tets.len() * 16,
+                    ),
+                    "upload_geometry",
+                );
+            }
             check_status(
                 vf_buffer_write(
                     self.ctx,
                     self.span,
                     0,
-                    spans.as_ptr() as *const c_void,
-                    spans.len() * 8,
+                    pack.spans.as_ptr() as *const c_void,
+                    pack.spans.len() * 8,
                 ),
                 "upload_spans",
             );
-            if !work.is_empty() {
+            if !pack.work.is_empty() {
                 check_status(
                     vf_buffer_write(
                         self.ctx,
                         self.work,
                         0,
-                        work.as_ptr() as *const c_void,
-                        work.len() * 4,
+                        pack.work.as_ptr() as *const c_void,
+                        pack.work.len() * 4,
                     ),
                     "upload_work",
                 );
@@ -4375,9 +4386,17 @@ impl GpuSim {
         }
     }
 
-    /// Обратное чтение пула — только для проверок, в кадре не используется.
-    pub fn read_geometry(&self, bodies: usize) -> Vec<[[f32; 3]; 4]> {
-        let mut spans = vec![[0u32; 2]; bodies];
+    /// Сырая таблица `span[]` с устройства (не больше ёмкости буфера).
+    ///
+    /// Нужна ПРОВЕРКАМ: «ни один span не выходит за пул» надо видеть как есть, а
+    /// не выводить из уже обрезанного чтения. Шейдеры клампят span[] сами
+    /// (`TET_POOL_TETS`), заливка — в `tet_pack`; это чтение для сверки.
+    pub fn read_spans(&self, slots: usize) -> Vec<[u32; 2]> {
+        let slots = slots.min(self.cap);
+        if slots == 0 {
+            return Vec::new();
+        }
+        let mut spans = vec![[0u32; 2]; slots];
         unsafe {
             check_status(
                 vf_buffer_read(
@@ -4385,10 +4404,26 @@ impl GpuSim {
                     self.span,
                     0,
                     spans.as_mut_ptr() as *mut c_void,
-                    bodies * 8,
+                    slots * 8,
                 ),
                 "read_spans",
             );
+        }
+        spans
+    }
+
+    /// Обратное чтение пула — только для проверок, в кадре не используется.
+    ///
+    /// Кламп на ЧТЕНИЕ такой же, как на запись (`tet_pack`): читаем не больше
+    /// ёмкости таблицы `span[]` и не дальше пула. Без него проба на
+    /// переполненном пуле сама выходила за буфер (host-чтение за границей
+    /// выделения — тот же класс, что VUID 06936).
+    pub fn read_geometry(&self, bodies: usize) -> Vec<[[f32; 3]; 4]> {
+        let mut spans = self.read_spans(bodies);
+        for s in spans.iter_mut() {
+            let start = (s[0] as usize).min(self.pool_tets);
+            let cnt = (s[1] as usize).min(self.pool_tets - start);
+            *s = [start as u32, cnt as u32];
         }
         let total: usize = spans.iter().map(|s| s[1] as usize).sum();
         let mut flat = vec![[0.0f32; 4]; total * 4];
@@ -4421,9 +4456,24 @@ impl GpuSim {
 
     /// Пары тетраэдров на такт: `(body<<20|tet, body<<20|tet)`. Добиваем до
     /// кратности 64 пустыми — шейдер их отбросит.
+    ///
+    /// Длина списка режется ПО ЁМКОСТИ БУФЕРА (`MAX_PAIRS`), а не берётся из
+    /// вызывающего: запись длиннее буфера — тот же выход за границу, что был у
+    /// `span[]` (см. `tet_pack`). `live.rs` уже режет свой CPU-путь, но
+    /// публичный API обязан быть безопасным сам по себе.
     pub fn set_pairs(&mut self, pairs: &[(u32, u32)]) {
         self.pairs_on_gpu = false;
-        let mut flat: Vec<[u32; 2]> = pairs.iter().map(|(a, b)| [*a, *b]).collect();
+        if pairs.len() > MAX_PAIRS {
+            eprintln!(
+                "[pairs] CPU-путь: {} пар не влезли в буфер {MAX_PAIRS} — отброшены",
+                pairs.len() - MAX_PAIRS
+            );
+        }
+        let mut flat: Vec<[u32; 2]> = pairs
+            .iter()
+            .take(MAX_PAIRS)
+            .map(|(a, b)| [*a, *b])
+            .collect();
         while flat.len() % 64 != 0 {
             flat.push([0xFFFF_FFFF, 0xFFFF_FFFF]);
         }
