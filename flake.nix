@@ -80,6 +80,10 @@
               # Electron, и битая запись ломает отрисовку у всего рабочего стола
               # (квады композитора начинают выводиться обрезанными).
               export MESA_SHADER_CACHE_DIR="''${MESA_SHADER_CACHE_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/voxelforge-mesa}"
+              # Шейдеры принадлежат рапперу: он их и передаёт (и аргументом, и в
+              # окружение), так что запуск никогда не зависит от того, что лежит
+              # в репозитории или в чужом каталоге сборки.
+              export VF_SHADERS=${self.packages.${system}.spirv}
               # Путь контактов НЕ фиксируем: по умолчанию SDF-поля (VF_COLLIDE=sdf),
               # старый тет-путь — VF_COLLIDE=gpu. Пусть решает код, а не обёртка.
               exec ${self.packages.${system}.live}/bin/voxelforge-live \
@@ -190,6 +194,7 @@
         spirv = pkgs.runCommand "voxelforge-spv" {
           nativeBuildInputs = [ pkgs.shaderc ];
         } ''
+          set -eu
           mkdir -p "$out"
           cd ${./shaders}
           for f in *.comp; do
@@ -198,6 +203,18 @@
           for f in view_*.vert view_*.frag; do
             glslc -O -o "$out/''${f%.*}.''${f##*.}.spv" "$f"
           done
+          # Пустой или недописанный .spv не должен попасть в store: такой путь потом
+          # не отличить от исправного (существует, зарегистрирован), а приложение
+          # падает на старте с VUID-VkShaderModuleCreateInfo-codeSize-01085
+          # (codeSize = 0) и без внятной причины. Лучше упасть здесь.
+          n=0
+          for f in "$out"/*.spv; do
+            [ -s "$f" ] || { echo "пустой шейдер: $f" >&2; exit 1; }
+            [ "$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')" = "03022307" ] || {
+              echo "не SPIR-V (нет magic): $f" >&2; exit 1; }
+            n=$((n + 1))
+          done
+          echo "шейдеров собрано: $n"
         '';
 
         default = pkgs.rustPlatform.buildRustPackage {
