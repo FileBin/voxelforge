@@ -2395,6 +2395,30 @@ impl Live {
         if bakes.len() < 2 {
             return;
         }
+        /* СПРОС НА ПУЛ ТЕТОВ — до записи осколков: сумма тетов живых тел (без
+         * родителя, его теты уйдут раскладкам) + теты ВСЕХ раскладок. Пул
+         * растёт по спросу (`GpuSim::reserve_pool_tets`: запас 25 %, шаг
+         * удвоения, потолок `MAX_POOL_TETS`).
+         *
+         * Почему проверка ДО цикла: слот родителя (`ti`) занимает осколок №0
+         * (`k == 0`), и если остаток раскладок потом не влезет — родитель уже
+         * переписан, а его масса потеряна. При упоре в потолок раскол теперь
+         * ОТМЕНЯЕТСЯ целиком: родитель остаётся живым, объём мира сохраняется,
+         * а отказ виден счётчиком `refused` и событием `[capacity]`. */
+        let parent_tets = self.bodies[ti].tets.len();
+        let need: usize = bakes.iter().map(|b| b.tets.len()).sum();
+        let demand = self.tets_in_use().saturating_sub(parent_tets) + need;
+        let pool = self.gpu.reserve_pool_tets(demand);
+        if !crate::capacity::fits(demand, pool) {
+            self.refused += 1;
+            eprintln!(
+                "[capacity] потолок пула тетов: раскол отменён — спрос {demand} тетов при пуле \
+{pool} (потолок {}); тело {} остаётся целым",
+                crate::sim::MAX_POOL_TETS,
+                self.bodies[ti].id
+            );
+            return;
+        }
         let mass_total: f64 = bakes.iter().map(|b| DENSITY * b.volume as f64).sum();
         let v_rms = (2.0 * 0.20 * energy as f64 / mass_total.max(1e-6))
             .sqrt()
@@ -2431,12 +2455,11 @@ impl Live {
 
         let mut rng = crate::tet::Lcg::new(0xB17E_5EED ^ (self.cracks as u64));
         let mut new_slots: Vec<usize> = Vec::new();
-        /* Бюджет общего пула тетов: родитель уже учтён, его теты уйдут
-         * осколкам. Если пул кончился — осколок не создаётся с честным логом. */
-        let mut pool_left = self
-            .gpu
-            .tets_capacity()
-            .saturating_sub(self.tets_in_use().saturating_sub(self.bodies[ti].tets.len()));
+        /* Бюджет общего пула тетов: пул уже выращен под спрос (см. выше), а
+         * `pool_left` — остаток ПОСЛЕ тетов других живых тел. Проверка ниже
+         * остаётся последней линией обороны: если она срабатывает, значит
+         * спрос посчитан неверно, и об этом обязан быть лог, а не молчание. */
+        let mut pool_left = pool.saturating_sub(self.tets_in_use().saturating_sub(parent_tets));
         /* (слот, номер раскладки) — поле поедет на устройство следующим шагом */
         let mut born: Vec<(usize, usize)> = Vec::new();
 
@@ -2796,16 +2819,19 @@ impl Live {
             return false;
         };
         /* Пул тетов: если он исчерпан, тело не создаётся — но об этом честно
-         * сообщается, а не «мир молча перестал стрелять». */
+         * сообщается, а не «мир молча перестал стрелять». Сначала растим пул
+         * под спрос (`tets_in_use + теты снаряда`), отказ — только на потолке. */
         let ball_tets = TetBody::ball([0.0, 0.0, 0.0], 0.14, 0).tets.len();
-        if self.tets_in_use() + ball_tets > self.gpu.tets_capacity() {
+        let demand = self.tets_in_use() + ball_tets;
+        let pool = self.gpu.reserve_pool_tets(demand);
+        if !crate::capacity::fits(demand, pool) {
             self.release_slot(slot, "отказ снаряда по пулу тетов");
             self.refused += 1;
             eprintln!(
-                "[capacity] пул тетов исчерпан: {} + {} > {} — снаряд не создан",
+                "[capacity] потолок пула тетов: {} + {} > {} — снаряд не создан",
                 self.tets_in_use(),
                 ball_tets,
-                self.gpu.tets_capacity()
+                pool
             );
             return false;
         }
@@ -2876,7 +2902,9 @@ impl Live {
         kind: Kind,
     ) -> Option<usize> {
         let slot = self.free_slot()?;
-        /* Пул тетов проверяем ДО записи слота — ровно как `shoot` и раскол.
+        /* Пул тетов: спрос = сумма тетов живых + тетов нового тела. Пул
+         * сначала РАСТЁТ по спросу (`reserve_pool_tets`), и только на потолке
+         * `MAX_POOL_TETS` тело не создаётся — с отказом, счётчиком и событием.
          *
          * Без этой проверки спавн сам выводил общий пул за предел (в пробе
          * 66144 тета при пуле 65536): тело рождалось, `upload_geometry`
@@ -2886,14 +2914,18 @@ impl Live {
          * через `release_slot` (единственная точка возврата), инкремент
          * `refused` и событие в лог; тело не создаётся. */
         let need = tb.tets.len();
-        if self.tets_in_use() + need > self.gpu.tets_capacity() {
+        let demand = self.tets_in_use() + need;
+        let pool = self.gpu.reserve_pool_tets(demand);
+        if !crate::capacity::fits(demand, pool) {
             self.release_slot(slot, "отказ spawn_tet по пулу тетов");
             self.refused += 1;
             eprintln!(
-                "[capacity] пул тетов исчерпан: {} + {} > {} — тело spawn_tet не создано",
+                "[capacity] потолок пула тетов: {} + {} > {} — тело spawn_tet не создано \
+(потолок {})",
                 self.tets_in_use(),
                 need,
-                self.gpu.tets_capacity()
+                pool,
+                crate::sim::MAX_POOL_TETS
             );
             return None;
         }
