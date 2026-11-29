@@ -82,7 +82,12 @@ fn penetration(w: &Live, a: usize, b: usize) -> f32 {
     worst
 }
 
-fn field_pen(w: &Live) -> (f32, usize, usize, usize) {
+fn field_pen(w: &mut Live) -> (f32, usize, usize, usize) {
+    w.gpu.wait_idle();
+    /* Позы в GPU-пути в такте на CPU не попадают: без этого меряются
+     * устаревшие (см. probe_pile_deep — из-за этого «куча 100» давала 99 мм
+     * при реальных 0.9). */
+    w.refresh_poses();
     let alive: Vec<usize> = (0..w.bodies.len())
         .filter(|&i| w.bodies[i].alive && w.bodies[i].sdf.is_some())
         .collect();
@@ -125,7 +130,7 @@ fn main() {
     for tick in 0..600 {
         w.step(1.0 / 60.0, 4, 10);
         if tick % 30 == 29 || tick == 599 {
-            let (fp, a, b, n) = field_pen(&w);
+            let (fp, a, b, n) = field_pen(&mut w);
             println!(
                 "такт {:3}: тел {n} · vmax {:.4} · ТЕТЫ max_pen {:.4} · ПОЛЯ {:.4} (тела {a},{b})",
                 tick + 1,

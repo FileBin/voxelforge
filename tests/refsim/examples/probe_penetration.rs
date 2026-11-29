@@ -107,6 +107,9 @@ fn main() {
             continue;
         }
         w.gpu.wait_idle();
+        /* Позы в GPU-пути в такте не читаются обратно (см. probe_pile_deep):
+         * без refresh замер по полям меряет позы рождения тел. */
+        w.refresh_poses();
         let alive: Vec<usize> = (0..w.bodies.len())
             .filter(|&i| w.bodies[i].alive && w.bodies[i].sdf.is_some())
             .collect();
