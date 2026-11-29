@@ -27,12 +27,18 @@ fn main() {
     let every: usize = std::env::var("VF_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let cube = TetBody::cube([0.0, 0.0, 0.0], 2, 1);
     let y: f32 = std::env::var("VF_Y").ok().and_then(|v| v.parse().ok()).unwrap_or(0.141);
+    let mu: f32 = std::env::var("VF_MU").ok().and_then(|v| v.parse().ok()).unwrap_or(0.6);
+    let ii: f64 = std::env::var("VF_II")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
     let mut b = Body::block([0.0, y as f64, 0.0], [0.14, 0.14, 0.14]);
     b.mass = 20.0;
+    b.inv_inertia = ii;
     b.vel = [2.0, 0.0, 0.0];
     let gb = GpuBody::from_cpu(&b);
     let params = Params {
-        friction: 0.6,
+        friction: mu,
         lo: [-8.0, 0.0, -8.0],
         hi: [8.0, 10.0, 8.0],
         ..Params::default()
@@ -98,7 +104,7 @@ fn main() {
                 let t = if vt > 1e-9 { [vt_vec[0] / vt, vt_vec[1] / vt, vt_vec[2] / vt] } else { [0.0; 3] };
                 let ra_xt = cross(r, t);
                 let wt = im + dot(ra_xt, ra_xt) * ii;
-                let cap = params.friction * dl.max(0.02 / wn);
+                let cap = params.friction * dl.max(inv * 0.02 / wn);
                 let dlt = (-vt / wt).clamp(-cap, cap);
                 println!(
                     "   контакт {k}: n {:?} pen {:+.4} p {:?} | dl {:.4} cap {:.4} (низ {:.4}) dlt {:+.4} -> dv_t {:+.4}",
