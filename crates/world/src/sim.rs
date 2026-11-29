@@ -351,8 +351,10 @@ pub const PIPE_NAMES: [&str; 44] = [
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
 const PIPE_BUFNS: [u32; 44] = [
-    1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 8, 8, 6, 5, 1, 2, 3, 2, 2, 4, 9, 1, 9, 5, 6,
-    5, 6, 2, 2, 12, 6, 5, 6, 8, 7, 2, 1,
+    1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4,
+    7, 3, 2, 4, 3, 8, 8, 6, 5, 1, 2, 3,
+    2, 2, 4, 9, 1, 9, 5, 6, 5, 6, 2, 2,
+    12, 6, 5, 5, 8, 7, 2, 1,
 ];
 /// Ячеек на блок в параллельном скане (совпадает с 16 * 64 в шейдере).
 pub const SCAN_BLOCK: usize = 1024;
@@ -3712,10 +3714,10 @@ impl GpuSim {
         let mut cmd_bufs: Vec<[*mut c_void; 1]> = Vec::with_capacity(n_chunks);
         let mut cmd_pushes: Vec<Push> = Vec::with_capacity(n_chunks);
         let mut cmd_groups: Vec<u32> = Vec::with_capacity(n_chunks);
-        let mut bufs_all: Vec<[*mut c_void; 6]> = Vec::with_capacity(n_chunks);
+        let mut bufs_all: Vec<[*mut c_void; 5]> = Vec::with_capacity(n_chunks);
         let mut pushes: Vec<Push> = Vec::with_capacity(n_chunks);
-        let mut offs_all: Vec<[u64; 6]> = Vec::with_capacity(n_chunks);
-        let mut lens_all: Vec<[u64; 6]> = Vec::with_capacity(n_chunks);
+        let mut offs_all: Vec<[u64; 5]> = Vec::with_capacity(n_chunks);
+        let mut lens_all: Vec<[u64; 5]> = Vec::with_capacity(n_chunks);
         let mut groups_y: Vec<u32> = Vec::with_capacity(n_chunks);
         for m in 0..n_chunks {
             /* Первый глобальный слот этого буфера — тем же раскладчиком, что и
@@ -3736,7 +3738,6 @@ impl GpuSim {
                 self.mesh_verts[wb][m],
                 self.mesh_idx[wb][m],
                 self.mesh_cmd[wb][m],
-                self.mesh_ready,
             ]);
             let mut push_k = push;
             /* grid.x в марчинге не используется по назначению (диспатч идёт
@@ -3745,8 +3746,8 @@ impl GpuSim {
              * счётчик готовности пишет марчер. */
             push_k.grid[0] = first as i32;
             push_k.grid[2] = wb as i32;
-            let mut ofs = [0u64; 6];
-            let mut len = [0u64; 6];
+            let mut ofs = [0u64; 5];
+            let mut len = [0u64; 5];
             /* 0,1 — SDF (пул маленький), 2 — вершины, 3 — индексы, 4 — команды.
              * Все окна начинаются с НАЧАЛА своего буфера, поэтому
              * `offset + range` не зависит от номера тела и окно никогда не
@@ -3797,13 +3798,13 @@ impl GpuSim {
             steps.push(VfDispatch {
                 pipeline: self.pipes[P_MESH],
                 buffers: bufs_all[k].as_mut_ptr(),
-                n_buffers: 6,
+                n_buffers: 5,
                 push: &pushes[k] as *const Push as *const c_void,
                 push_bytes: 80,
                 groups: [groups_x, groups_y[k], 1],
                 stage: P_MESH as u32,
-                buf_off: &offs_all[k] as *const [u64; 6] as *const u64,
-                buf_range: &lens_all[k] as *const [u64; 6] as *const u64,
+                buf_off: &offs_all[k] as *const [u64; 5] as *const u64,
+                buf_range: &lens_all[k] as *const [u64; 5] as *const u64,
                 /* Окна дескриптора + прямой диспатч. */
                 indirect: std::ptr::null_mut(),
                 indirect_off: 0,
@@ -3819,25 +3820,15 @@ impl GpuSim {
         }
         self.mesh_bank_valid[wb] = true;
         self.mesh_bank_built = wb;
-        /* Готовность банка — С ГПУ и сразу после сборки: `vf_run` синхронный
-         * (ждёт fence), поэтому счётчик уже актуален. 4 байта на смену
-         * геометрии — и метрика кадра видит результат устройства, а не
-         * CPU-догадку «тело живое, значит меш есть». */
-        let mut r = [0u32; 1];
-        unsafe {
-            check_status(
-                vf_buffer_read(
-                    self.ctx,
-                    self.mesh_ready,
-                    wb * 4,
-                    r.as_mut_ptr() as *mut c_void,
-                    4,
-                ),
-                "mesh_ready read",
-            );
-        }
-        self.mesh_ready_built[wb] = r[0];
-        if dbg {
+        /* Готовность банка — по ФАКТУ содержимого команд, которые увидит кадр:
+         * считаем на CPU слоты с indexCount>0, прочитав буфер команд этого
+         * банка. Это чтение устройства (команды пишет марчер), а не CPU-догадка
+         * «тело живое — значит меш есть». Событие (раскол/спавн), не кадр.
+         *
+         * Прежний счётчик внутри marching_tets.comp (биндинг 5) убран: валидатор
+         * давал на нём VUID-vkCmdDispatch-None-08114 («Ready is invalid»), а число
+         * выходило мусорным («мин 1» при 41 теле). */
+        self.mesh_ready_built[wb] = self.count_mesh_ready_dbg(wb);        if dbg {
             /* Сколько треугольников НЕ влезло в слот вершины: молчаливая
              * потеря геометрии должна быть видна числом. Команды лежат по
              * буферам пула, поэтому складываем счётчики каждого. */
