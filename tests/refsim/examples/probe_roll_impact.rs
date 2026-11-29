@@ -252,6 +252,7 @@ fn main() {
     let trace = std::env::var("VF_TRACE").map(|v| v != "0").unwrap_or(true);
     let vtrace = envb("VF_VTRACE", false);
     let park = envb("VF_PARK", true);
+    let restore = envb("VF_RESTORE", true);
     let fracture = envb("VF_FRACTURE", false);
     let kind = match std::env::var("VF_KIND").unwrap_or_else(|_| "bullet".into()).as_str() {
         "target" | "body" => Kind::Target,
@@ -275,25 +276,14 @@ fn main() {
                  * а нам нужны сравнимые числа. */
                 let mut w = Live::new(&sh);
                 w.set_fracture(fracture);
-                let alive0 = build_shards(&mut w);
-                let mut asleep = 0usize;
-                for t in 0..settle {
-                    w.step(dt, sub, it);
-                    if t % 100 == 99 {
-                        sync_mirror(&mut w);
-                        asleep = alive0
-                            .iter()
-                            .filter(|&&i| w.bodies[i].alive && w.mirror[i].misc[1] > 0.5)
-                            .count();
-                        if trace {
-                            println!(
-                                "  усадка {t:4}: живых {} · спят {asleep}/{}",
-                                alive0.iter().filter(|&&i| w.bodies[i].alive).count(),
-                                alive0.len()
-                            );
-                        }
-                    }
+                /* VF_MU=<мю> — трение сцены (по умолчанию 0.45, как в живой
+                 * игре): проверка «трение пола съедает скорость шара до удара»
+                 * без правок солвера. */
+                if let Some(m) = std::env::var("VF_MU").ok().and_then(|v| v.parse::<f32>().ok()) {
+                    w.params.friction = m;
+                    w.gpu.params.friction = m;
                 }
+                let alive0 = build_shards(&mut w);
                 sync_mirror(&mut w);
                 /* Цель — САМЫЙ ПРАВЫЙ осколок с материалом: дорога к нему пуста. */
                 let mut best: Option<(usize, Solid)> = None;
@@ -314,7 +304,7 @@ fn main() {
                     continue;
                 };
                 let lift: f32 = envf("VF_LIFT", 0.0);
-                let slept0 = w.mirror[target].misc[1] > 0.5;
+                let mut slept0 = w.mirror[target].misc[1] > 0.5;
                 /* ДОРОГА: остальные осколки — на «стоянку» (вниз, спят).
                  * Иначе шар бьёт не цель, а первый осколок на пути, и все числа
                  * относятся к чужому удару: в живой игре выстрел идёт в осколок
@@ -365,6 +355,37 @@ fn main() {
                         s = s2;
                     }
                 }
+                /* УСАДКА — ПОСЛЕ стоянки: в куче усадка идёт через atomicAdd в
+                 * контактах и НЕДЕТЕРМИНИРОВАНА, поэтому каждая скорость била
+                 * по своему осколку (замер: при одном и том же коде нормаль
+                 * пары выходила то -0.98, то -0.42, а энергия 2606 против 64
+                 * Дж). Оставшись одна цель + пол, усадка детерминирована и
+                 * вдесятеро дешевле; VF_PARK=0 сохраняет прежний порядок. */
+                {
+                    let mut asleep = 0usize;
+                    for t in 0..settle {
+                        w.step(dt, sub, it);
+                        if t % 100 == 99 {
+                            sync_mirror(&mut w);
+                            asleep = alive0
+                                .iter()
+                                .filter(|&&i| w.bodies[i].alive && w.mirror[i].misc[1] > 0.5)
+                                .count();
+                            if trace {
+                                println!(
+                                    "  усадка {t:4}: живых {} · спят {asleep}/{}",
+                                    alive0.iter().filter(|&&i| w.bodies[i].alive).count(),
+                                    alive0.len()
+                                );
+                            }
+                        }
+                    }
+                    sync_mirror(&mut w);
+                    if let Some(s2) = solid(&w.bodies[target]) {
+                        s = s2;
+                    }
+                    slept0 = w.mirror[target].misc[1] > 0.5;
+                }
                 let h = s.y_hi - s.y_lo;
                 let frac = match *aim {
                     "low" => 0.15,
@@ -413,6 +434,12 @@ fn main() {
                          vn     эн Дж  | порог | оск vx   сон | трещ"
                     );
                 }
+                /* СЛЕПОК ЦЕЛИ до выстрела: после прогона поза/скорость/сон
+                 * возвращаются, чтобы следующая скорость била по ТОЙ ЖЕ
+                 * геометрии. Иначе каждая скорость — новая усадка кучи
+                 * (atomicAdd в контактах), и «стало лучше» не отличить от
+                 * «осколок другой». VF_RESTORE=0 — не возвращать. */
+                let tgt0 = w.mirror[target];
                 let tb = TetBody::ball([0.0, 0.0, 0.0], BALL_R, 0);
                 let Some(slot) = w.spawn_tet(
                     &tb,
@@ -632,6 +659,30 @@ fn main() {
                     w.mirror[slot] = g;
                 }
                 w.bodies[slot].alive = false;
+                /* Вернуть цель в исходную позу и сон — та же геометрия для
+                 * следующей скорости. Пишем и зеркало, и CPU-тело: `solid()`
+                 * следующего прогона читает позу из `w.bodies`. */
+                if restore {
+                    w.mirror[target] = tgt0;
+                    w.gpu.write_slots(&[(target, tgt0)]);
+                    w.bodies[target].pos = [
+                        tgt0.pos_r[0] as f64,
+                        tgt0.pos_r[1] as f64,
+                        tgt0.pos_r[2] as f64,
+                    ];
+                    w.bodies[target].vel = [
+                        tgt0.vel_m[0] as f64,
+                        tgt0.vel_m[1] as f64,
+                        tgt0.vel_m[2] as f64,
+                    ];
+                    w.bodies[target].quat = [
+                        tgt0.quat[0] as f64,
+                        tgt0.quat[1] as f64,
+                        tgt0.quat[2] as f64,
+                        tgt0.quat[3] as f64,
+                    ];
+                    sync_mirror(&mut w);
+                }
             }
         }
     }
