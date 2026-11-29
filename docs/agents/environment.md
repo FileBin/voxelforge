@@ -23,7 +23,7 @@ nix develop .#headless --command bash -c \
   "VF_PERF=1 VF_SHADERS=$SPV scripts/headless-run.sh ./target/release/voxelforge-live 40 20"
 
 # пробы (измерения): probe_depth, probe_pen_pile, probe_shard_audit, probe_ccd,
-# probe_mesh_shadow, probe_components, probe_scan …
+# probe_mesh_shadow, probe_components, probe_scan, probe_drop_counts …
 nix develop --command bash -c "VF_SHADERS=$PWD/shaders/spv-out cargo run --release --example probe_depth"
 ```
 

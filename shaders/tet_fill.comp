@@ -14,6 +14,8 @@ layout(std430, set = 0, binding = 5) buffer CellTets { uvec2 cell_tets[]; };
 /* Номер ячейки для каждой записи — чтобы проход пар не искал её бинарным
  * поиском по префиксу (17 зависимых чтений на запись вместо одного). */
 layout(std430, set = 0, binding = 6) buffer CellId { uint cellid[]; };
+/* Счётчики переполнения (слова PC_* в common.glsl): дроп не молчит. */
+layout(std430, set = 0, binding = 7) buffer PairCount { uint pcnt[]; };
 
 /* Потолок записей раскладки — ровно размер `cell_tets`/`cellid`
  * (sim::MAX_CELL_TETS): больше в буфер не влезает, а хвост ячейки,
@@ -73,9 +75,22 @@ void main() {
                     int ci = cell_index(ivec3(xx, y, z));
                     uint slot = atomicAdd(cursor[ci], 1u);
                     uint at = start[ci] + slot;
-                    if (at < MAX_ENTRIES) {
+                    /* Окно ячейки — [start[ci], start[ci+1]), потолок буфера —
+                     * MAX_ENTRIES. Запись обязана лежать в ОБОИХ: за окном —
+                     * это чужие записи (соседняя ячейка), за буфером — OOB и
+                     * GPUVM fault. Раньше вне потолка запись просто
+                     * пропускалась — молча, без следа в счётчиках. */
+                    uint win_end = min(start[ci + 1u], MAX_ENTRIES);
+                    if (at < win_end) {
                         cell_tets[at] = uvec2(body, base + t);
                         cellid[at] = uint(ci);
+                    } else if (at >= MAX_ENTRIES) {
+                        atomicAdd(pcnt[PC_CELL_DROP], 1u);
+                    } else {
+                        /* разъехалась раскладка: курсор вышел за окно ячейки.
+                         * В норме ноль; отдельное слово, чтобы не путать с
+                         * переполнением буфера. */
+                        atomicAdd(pcnt[PC_CELL_WIN], 1u);
                     }
                 }
             }

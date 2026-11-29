@@ -64,8 +64,12 @@ void main() {
         /* обе спят — решать нечего (как в sat.comp) */
         if (sleep_a && b[j].misc.y > 0.5) continue;
 
-        uint slot = atomicAdd(pcnt[0], 1u);
-        if (slot >= MAX_SDF_PAIRS) continue;
+        uint slot = atomicAdd(pcnt[SDF_PAIRS], 1u);
+        if (slot >= MAX_SDF_PAIRS) {
+            /* за буфер пар не пишем — и не молчим (SDF_PAIR_DROP) */
+            atomicAdd(pcnt[SDF_PAIR_DROP], 1u);
+            continue;
+        }
         pairs[slot] = uvec2(part_pack(i, PART_WHOLE), part_pack(j, PART_WHOLE));
     }
 }
