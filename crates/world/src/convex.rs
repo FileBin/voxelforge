@@ -276,7 +276,7 @@ pub fn decompose_tol(f: &NodeField, rounds: u32, defect_tol: f32, abs_steps: f32
         return Vec::new();
     }
     /* 1. Связность — до выпуклости. */
-    let lab = parts::label_field(f, DEFAULT_ERODE);
+    let lab = parts::label_field(f, parts::erode());
     if lab.count() == 0 {
         return Vec::new();
     }

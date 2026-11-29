@@ -375,7 +375,7 @@ unsafe impl Send for Live {}
 fn split_into_parts(frags: Vec<TetBody>, log_id: Option<u64>) -> Vec<TetBody> {
     let mut out = Vec::with_capacity(frags.len());
     for fr in frags {
-        match fr.split_disconnected(crate::parts::DEFAULT_ERODE, crate::parts::DEFAULT_PAD) {
+        match fr.split_disconnected(crate::parts::erode(), crate::parts::DEFAULT_PAD) {
             Some(parts) => {
                 if let Some(id) = log_id {
                     println!("тело {id} распалось на {} компонент", parts.len());
@@ -518,7 +518,7 @@ fn shard_box_for_tets(
 ///
 /// Возвращает `(поле изменилось — нужна повторная заливка, компонент С ТЕТАМИ)`.
 fn drop_massless_parts(f: &mut crate::field::NodeField, tets: &[Tet]) -> (bool, usize) {
-    let lab = crate::parts::label_field(f, crate::parts::DEFAULT_ERODE);
+    let lab = crate::parts::label_field(f, crate::parts::erode());
     if lab.count() < 2 {
         return (false, lab.count());
     }
@@ -622,9 +622,9 @@ fn split_bakes_by_parts(
     bakes: Vec<crate::tet::ShardBake>,
     log_id: Option<u64>,
 ) -> PartsSplit {
-    let lab = match gpu.run_components(f, crate::parts::DEFAULT_ERODE) {
+    let lab = match gpu.run_components(f, crate::parts::erode()) {
         Some(g) => g.labels,
-        None => crate::parts::label_field(f, crate::parts::DEFAULT_ERODE),
+        None => crate::parts::label_field(f, crate::parts::erode()),
     };
     if lab.count() < 2 {
         return PartsSplit::untouched(bakes);
@@ -2271,9 +2271,9 @@ impl Live {
         for fr in frags {
             let lab = {
                 let f = fr.sdf();
-                match self.gpu.run_components(f, crate::parts::DEFAULT_ERODE) {
+                match self.gpu.run_components(f, crate::parts::erode()) {
                     Some(g) => g.labels,
-                    None => crate::parts::label_field(f, crate::parts::DEFAULT_ERODE),
+                    None => crate::parts::label_field(f, crate::parts::erode()),
                 }
             };
             let seeds = crate::parts::split_with_labels(&fr, &lab, crate::parts::DEFAULT_PAD);
