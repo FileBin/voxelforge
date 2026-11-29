@@ -139,6 +139,13 @@ struct vf_ctx {
 
     char name[256];
     uint32_t api;
+    /* Барьеры такта — через vkCmdPipelineBarrier2 (VK 1.3 synchronization2).
+     * NULL, если фичи нет или устройство её не включило: тогда остаётся
+     * vkCmdPipelineBarrier 1.0. Оба пути описывают ОДНУ И ТУ ЖЕ зависимость
+     * (compute SKEWED → compute, запись → чтение|запись); разница только в том,
+     * что 2.x держит stage и access в одном 64-битном пространстве. */
+    PFN_vkCmdPipelineBarrier2 barrier2;
+    int sync2;
     /* Пределы дескриптора SSBO: диапазон одного биндинга не может быть больше
      * max_storage_range, а смещение — не меньше align. */
     uint64_t max_storage_range;
@@ -572,10 +579,25 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
     }
 
     /* apiVersion 1.3, но без лишних фич: ядру нужны storage buffers и
-     * таймлайн-семафоры. synchronization2 не включаем — барьеры старые. */
+     * таймлайн-семафоры. Барьеры: sync2 включаем, если драйвер умеет — тогда
+     * такт строит vkCmdPipelineBarrier2, где stage и access одного поколения
+     * (см. vf_cmd_tick_barrier). Фича аддитивная: барьеры 1.0 остаются
+     * валидными, семантика зависимостей не меняется. */
     VkPhysicalDeviceVulkan12Features f12 = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     f12.timelineSemaphore = VK_TRUE;
+    VkPhysicalDeviceVulkan13Features have13 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceFeatures2 havef2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    havef2.pNext = &have13;
+    vkGetPhysicalDeviceFeatures2(c->phys, &havef2);
+    VkPhysicalDeviceVulkan13Features f13 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    int want_sync2 = have13.synchronization2 == VK_TRUE;
+    if (want_sync2) {
+        f13.synchronization2 = VK_TRUE;
+        f12.pNext = &f13;
+    }
 
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = nqci;
@@ -600,6 +622,17 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
     vkGetDeviceQueue(c->dev, c->family, 0, &c->queue);
     vkGetDeviceQueue(c->dev, c->tick_family, c->split && c->tick_family == c->family ? 1 : 0,
                      &c->tick_queue);
+    /* Символ берём через device proc addr: ядро линкуется с загрузчиком, а не
+     * с его конкретной версией, и на старом загрузчике vkCmdPipelineBarrier2
+     * может отсутствовать. Указатель валиден только вместе с включённой фичей —
+     * иначе VUID-vkCmdPipelineBarrier2-synchronization2-03848. */
+    if (want_sync2)
+        c->barrier2 = (PFN_vkCmdPipelineBarrier2)vkGetDeviceProcAddr(c->dev, "vkCmdPipelineBarrier2");
+    c->sync2 = want_sync2 && c->barrier2 != NULL;
+    if (getenv("VF_DEBUG"))
+        fprintf(stderr, "[barrier] API такта: %s · synchronization2 %s\n",
+                c->sync2 ? "vkCmdPipelineBarrier2" : "vkCmdPipelineBarrier (1.0)",
+                c->sync2 ? "включён" : (want_sync2 ? "нет символа" : "не поддержан"));
 
     /* Очереди: кадровая и такт. Если split = 0, обе ссылки — на одну очередь,
      * и потоки по-прежнему сериализуются замком контекста. */
@@ -975,6 +1008,63 @@ void vf_pipeline_free(vf_ctx *c, vf_pipeline *p) {
     free(p);
 }
 
+/* ---------------------------------------------------------------------------
+ * Барьер между соседними диспатчами такта: запись предыдущего → чтение|запись
+ * следующего. Обе стороны — COMPUTE_SHADER, пары масок те же, что были.
+ *
+ * Почему sync2, когда драйвер его умеет: у vkCmdPipelineBarrier 1.0 stage и
+ * access живут в 32-битном мире sync1, а валидатор сверяет access со stage по
+ * таблице поколения ВЫЗОВА. Стоит в аргументы 1.0-вызова попасть значению из
+ * 2.x (или наоборот — в vkCmdPipelineBarrier2 отдать 1.0-маску), и та же самая
+ * пара выглядит как «access не поддержан stage» — ровно
+ * VK_ACCESS_2_SHADER_WRITE_BIT против VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT и
+ * два dst-бита рядом. VkMemoryBarrier2 держит src/dst stage и access в одном
+ * 64-битном пространстве, поэтому смешать поколения масок нечем: пара
+ * «COMPUTE_SHADER ← SHADER_WRITE» проверяется как пара, а не как два
+ * независимых 32-битных числа.
+ *
+ * Семантика зависимостей не меняется: тот же src scope (compute, запись), тот
+ * же dst scope (compute, чтение+запись), те же флаги (без BY_REGION — она
+ * недействительна вне render pass).
+ * ------------------------------------------------------------------------- */
+static void vf_barrier_note(int sync2, uint32_t family) {
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    static unsigned long long n, logged;
+    if (!getenv("VF_DEBUG")) return;
+    pthread_mutex_lock(&m);
+    n++;
+    if (logged < 3) {
+        logged++;
+        fprintf(stderr,
+                "[barrier] такт #%llu: семья очереди %u · %s · "
+                "src=(COMPUTE_SHADER, SHADER_WRITE) → dst=(COMPUTE_SHADER, SHADER_READ|SHADER_WRITE)\n",
+                n, family, sync2 ? "VkMemoryBarrier2" : "VkMemoryBarrier (1.0)");
+    }
+    pthread_mutex_unlock(&m);
+}
+
+static void vf_cmd_tick_barrier(vf_ctx *c, VkCommandBuffer cb, uint32_t family) {
+    if (c->sync2) {
+        VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &mb;
+        c->barrier2(cb, &di);
+    } else {
+        /* Драйвер без synchronization2: та же зависимость в 1.0-масках. */
+        VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    vf_barrier_note(c->sync2, family);
+}
+
 /* Записать пачку dispatch'ей в слот кольца потока и отправить в его очередь.
  * waits — значения таймлайнов, которых этот submit дожидается ДО начала работы
  * (например «кадр дочитал банк состояния»). Сам submit всегда сигналит
@@ -1077,11 +1167,7 @@ static vf_status submit(vf_ctx *c, vf_dispatch *list, uint32_t count, uint32_t s
         vkCmdDispatch(cb, dp->groups[0], dp->groups[1], dp->groups[2]);
 
         /* Шейдерная запись → шейдерное чтение следующего прохода. */
-        VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        vf_cmd_tick_barrier(c, cb, stream == VF_TICK ? c->tick_family : c->family);
     }
 
     /* Последняя метка и копирование результатов. Порядок в буфере: count+1
