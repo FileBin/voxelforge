@@ -601,6 +601,12 @@ pub const PART_WORDS: usize = 16;
 /// marching_tets.comp). Вершины не делятся между треугольниками, поэтому
 /// потолок держим с запасом: у плиты на шаге 0.035 — ~24 тыс.
 pub const MAX_MESH_VERTS: usize = 98304;
+/// Порог «тонкого поля» в узлах: если самая глубокая точка занятой области
+/// (`val < 0`, значение = расстояние до границы + 0.5 узла) ближе этого, тело
+/// тоньше ~5 узлов — и ячейка с шагом 2 может целиком «перешагнуть» его
+/// поверхность. Такие тела марчатся по всем восьми подрешёткам чётности.
+/// Толстые (плита, шары) остаются на прежнем одном классе — бит в бит.
+const THIN_HALF_NODES: f32 = 2.5;
 /// Сколько ячеек марчинга может быть у одного тела (потолок диспатча).
 /// 32³ = 32768 — хватает полю 65³ узлов; при больших полях диспатч
 /// обрезается и пишет об этом в лог (молча терять поверхность нельзя).
@@ -637,6 +643,77 @@ fn mesh_cells(lo: [i32; 3], dims: [i32; 3]) -> u32 {
         cells *= n;
     }
     cells
+}
+
+/// Тонкое ли поле — решение ВСЕГО адаптивного покрытия.
+///
+/// Признак — толщина ЗАНЯТОЙ области, а не размер блока: в блоке уже лежит
+/// запас в 6 пустых узлов (`pad`), поэтому габарит поля у тонкой пластины
+/// такой же, как у толстой. Значение поля у занятого узла — `-(d + 0.5)`, где
+/// `d` — расстояние до ближайшего пустого узла, то есть `-val` и есть
+/// полутощина. Тело тоньше `2·THIN_HALF_NODES` узлов марчится по всем
+/// подрешёткам: у него поверхность может лежать ЦЕЛИКОМ на классах чётности,
+/// которых базовое покрытие не сэмплирует.
+fn thin_field(f: &crate::field::NodeField) -> bool {
+    let mut any = false;
+    for v in &f.val {
+        if *v >= 0.0 {
+            continue;
+        }
+        any = true;
+        if -*v > THIN_HALF_NODES {
+            return false;
+        }
+    }
+    any
+}
+
+/// Наименьшее основание >= `lo` с чётностью `s`.
+fn sub_base(lo: i32, s: i32) -> i32 {
+    lo + (((lo & 1) ^ s) != 0) as i32
+}
+
+/// Ячеек в подрешётке сдвига `s` на отрезке узлов `lo..hi`.
+fn sub_bases(lo: i32, hi: i32, s: i32) -> u32 {
+    let a = sub_base(lo, s);
+    let h = hi - (((hi & 1) ^ s) != 0) as i32;
+    if h >= a {
+        ((h - a) / 2 + 1) as u32
+    } else {
+        0
+    }
+}
+
+/// Сколько ячеек даёт обход ВСЕХ восьми подрешёток чётности — та же формула,
+/// что в `marching_tets.comp` (порядок сдвигов: биты 0,1,2 — x,y,z). Хост
+/// обязан считать потолок диспатча ИМЕННО так: меньшее число обрежет марчинг
+/// (часть поверхности не построится), большее — просто лишние группы.
+fn adaptive_cells(lo: [i32; 3], dims: [i32; 3]) -> u32 {
+    let hi = [lo[0] + dims[0] - 1, lo[1] + dims[1] - 1, lo[2] + dims[2] - 1];
+    let mut cn = [[0u32; 3]; 2];
+    for s in 0..2 {
+        for k in 0..3 {
+            cn[s][k] = sub_bases(lo[k], hi[k], s as i32);
+        }
+    }
+    let mut total = 0u64;
+    for sh in 0..8usize {
+        total += cn[sh & 1][0] as u64 * cn[(sh >> 1) & 1][1] as u64 * cn[(sh >> 2) & 1][2] as u64;
+    }
+    total.min(u32::MAX as u64) as u32
+}
+
+/// (тонкое, ячеек) — одно место, где решается покрытие поля. Адаптивный обход
+/// берём ТОЛЬКО если он влезает в потолок диспатча: иначе тело осталось бы с
+/// обрезанной поверхностью (молчаливая потеря геометрии), а так — прежний
+/// путь, честно неполный, как до правки.
+fn march_plan(f: &crate::field::NodeField) -> (bool, u32) {
+    let lo = [f.lo[0], f.lo[1], f.lo[2]];
+    let dims = [f.dims[0] as i32, f.dims[1] as i32, f.dims[2] as i32];
+    let adaptive = adaptive_cells(lo, dims);
+    let thin = thin_field(f) && adaptive <= MAX_MESH_CELLS;
+    let cells = if thin { adaptive } else { mesh_cells(lo, dims) };
+    (thin, cells.min(MAX_MESH_CELLS))
 }
 
 /// Сколько слотов меша влезает в ОДИН буфер при пределе диапазона `limit`.
@@ -1014,6 +1091,11 @@ pub struct GpuSim {
     /// на CPU при заливке полей (`upload_sdf`) — таблицу дескрипторов с
     /// устройства больше НЕ читаем: она нужна только шейдеру.
     mesh_cells_max: u32,
+    /// Есть ли в таблице полей ХОТЬ ОДНО тонкое (см. `thin_field`). Бит 8 в
+    /// `pc.hi.w` марчера: без него шейдер идёт прежним путём и не трогает
+    /// дополнительные подрешётки. Флаг только включает ветку — КАКОЕ поле
+    /// тонкое, шейдер читает из дескриптора (`dims2.z`).
+    mesh_thin_any: bool,
     /// Слотов меша в одном буфере (считается от `maxStorageBufferRange`).
     mesh_slots_per_buf: u32,
     /// Треугольников, отброшенных марчером из-за переполнения слота вершин
@@ -2132,6 +2214,7 @@ impl GpuSim {
             mesh_ready_built: 0,
             geom_gen: 1,
             mesh_cells_max: 1,
+            mesh_thin_any: false,
             mesh_slots_per_buf,
             mesh_drops: 0,
             lcount,
@@ -3357,6 +3440,7 @@ impl GpuSim {
          * `build_meshes` читал таблицу дескрипторов ОБРАТНО с устройства только
          * ради этого числа. */
         let mut cells_max = 1u32;
+        let mut thin_any = false;
         for (i, item) in fields.iter().take(self.sdf_slots).enumerate() {
             let Some((f, shift)) = item else { continue };
             let n = f.val.len();
@@ -3366,12 +3450,14 @@ impl GpuSim {
                 );
                 continue;
             }
-            let lo = [f.lo[0] as i32, f.lo[1] as i32, f.lo[2] as i32];
-            let dims = [f.dims[0] as i32, f.dims[1] as i32, f.dims[2] as i32];
-            cells_max = cells_max.max(mesh_cells(lo, dims).min(MAX_MESH_CELLS));
+            /* Тонкое поле — все 8 подрешёток; толстое — прежний один класс
+             * (бит-в-бит). Ячейки и признак считает ОДНА функция. */
+            let (thin, cells) = march_plan(f);
+            cells_max = cells_max.max(cells);
+            thin_any |= thin;
             descs[i] = SdfDescGpu {
                 lo_dims: [f.lo[0], f.lo[1], f.lo[2], f.dims[0] as i32],
-                dims2: [f.dims[1] as i32, f.dims[2] as i32, 0, 0],
+                dims2: [f.dims[1] as i32, f.dims[2] as i32, thin as i32, 0],
                 step_pad: [f.step, 0.0, 0.0, 0.0],
                 shift: [shift[0], shift[1], shift[2], 0.0],
             };
@@ -3410,13 +3496,17 @@ impl GpuSim {
         }
         self.bytes_up += (descs.len() * 64) as u64;
         self.mesh_cells_max = cells_max;
+        self.mesh_thin_any = thin_any;
     }
 
     /// Дескриптор поля в 64 байта — ровно то, что лежит в таблице SDF.
+    /// `dims2.z` — признак «тонкое поле» (см. `thin_field`): марчер обходит
+    /// для него все восемь подрешёток чётности.
     fn desc_of(f: &crate::field::NodeField, shift: [f32; 3]) -> SdfDescGpu {
+        let (thin, _) = march_plan(f);
         SdfDescGpu {
             lo_dims: [f.lo[0], f.lo[1], f.lo[2], f.dims[0] as i32],
-            dims2: [f.dims[1] as i32, f.dims[2] as i32, 0, 0],
+            dims2: [f.dims[1] as i32, f.dims[2] as i32, thin as i32, 0],
             step_pad: [f.step, 0.0, 0.0, 0.0],
             shift: [shift[0], shift[1], shift[2], 0.0],
         }
@@ -3444,9 +3534,9 @@ impl GpuSim {
             return false;
         }
         let d = Self::desc_of(f, shift);
-        let lo = [f.lo[0] as i32, f.lo[1] as i32, f.lo[2] as i32];
-        let dims = [f.dims[0] as i32, f.dims[1] as i32, f.dims[2] as i32];
-        self.mesh_cells_max = self.mesh_cells_max.max(mesh_cells(lo, dims).min(MAX_MESH_CELLS));
+        let (thin, cells) = march_plan(f);
+        self.mesh_cells_max = self.mesh_cells_max.max(cells);
+        self.mesh_thin_any |= thin;
         unsafe {
             check_status(
                 vf_buffer_write(
@@ -3483,6 +3573,14 @@ impl GpuSim {
             return;
         }
         let d = Self::desc_of(f, shift);
+        /* Потолок диспатча и признак «в сцене есть тонкое поле» обязаны
+         * обновиться и здесь: у запечённого на устройстве осколка поле может
+         * быть ТОНКИМ, а значение слота — новым (у тонкого тела ячеек
+         * адаптивного обхода до восьми раз больше базового). Иначе диспатч
+         * остался бы старым и поверхность обрезалась бы молча. */
+        let (thin, cells) = march_plan(f);
+        self.mesh_cells_max = self.mesh_cells_max.max(cells);
+        self.mesh_thin_any |= thin;
         unsafe {
             let raw = std::slice::from_raw_parts(&d as *const SdfDescGpu as *const u8, 64);
             check_status(
@@ -3953,6 +4051,12 @@ impl GpuSim {
         let dbg = std::env::var("VF_DEBUG").is_ok();
         if dbg {
             push.hi[3] += 4.0;
+        }
+        /* Бит 8 — «в таблице есть ТОНКИЕ поля»: марчер обходит для них все
+         * восемь подрешёток чётности (какое поле тонкое — из дескриптора).
+         * Толстым телам бит не меняет ничего: путь тот же, бит в бит. */
+        if self.mesh_thin_any {
+            push.hi[3] += 8.0;
         }
         /* --- РАСКЛАДКА ПУЛА МЕШЕЙ -----------------------------------------
          * Пул — НЕСКОЛЬКО буферов по `spb` слотов (см. `MESH_BUF_BUDGET`):
@@ -7109,6 +7213,126 @@ mod shader_caps {
          * больше чем на слой: 36 узлов от чётного и от нечётного lo. */
         assert_eq!(mesh_cells([-16, -16, -16], [36, 36, 36]), 18 * 18 * 18);
         assert_eq!(mesh_cells([-17, -17, -17], [36, 36, 36]), 18 * 18 * 18);
+    }
+
+    /// Покрытие классов чётности: базовая ячейка (основание — чётные координаты)
+    /// видит углы только класса (чёт,чёт,чёт) и центр (нечёт,нечёт,нечёт) — два
+    /// класса из восьми. Адаптивный обход (сдвиг основания 0/1 по каждой оси)
+    /// обязан дать углы ВСЕХ восьми классов: иначе часть узлов поля не участвует
+    /// ни в одной ячейке и тонкая поверхность рвётся.
+    #[test]
+    fn adaptive_coverage_uses_every_node_class() {
+        use super::{adaptive_cells, mesh_cells, sub_base};
+        let lo: [i32; 3] = [-3, -2, -3];
+        let dims: [i32; 3] = [7, 6, 7];
+        let hi = [lo[0] + dims[0] - 1, lo[1] + dims[1] - 1, lo[2] + dims[2] - 1];
+        /* База: классы углов всех ячеек. */
+        let a = [lo[0] + (lo[0] & 1), lo[1] + (lo[1] & 1), lo[2] + (lo[2] & 1)];
+        let h = [hi[0] - (hi[0] & 1), hi[1] - (hi[1] & 1), hi[2] - (hi[2] & 1)];
+        let mut base_classes = std::collections::BTreeSet::new();
+        for bz in (a[2]..=h[2]).step_by(2) {
+            for by in (a[1]..=h[1]).step_by(2) {
+                for bx in (a[0]..=h[0]).step_by(2) {
+                    base_classes.insert((bx.rem_euclid(2), by.rem_euclid(2), bz.rem_euclid(2)));
+                }
+            }
+        }
+        assert_eq!(
+            base_classes.len(),
+            1,
+            "база обязана покрывать ОДИН класс углов, а покрыла {base_classes:?}"
+        );
+        assert!(
+            mesh_cells(lo, dims) > 0,
+            "базовое покрытие обязано иметь ячейки"
+        );
+
+        /* Адаптив: объединение классов углов всех подрешёток, плюс счёт ячеек
+         * обязан совпасть с `adaptive_cells` (та же формула, что у шейдера). */
+        let mut classes = std::collections::BTreeSet::new();
+        let mut n = 0u32;
+        for sx in 0..2i32 {
+            for sy in 0..2i32 {
+                for sz in 0..2i32 {
+                    let b0 = [
+                        sub_base(lo[0], sx),
+                        sub_base(lo[1], sy),
+                        sub_base(lo[2], sz),
+                    ];
+                    /* Последнее основание той же чётности, что сдвиг. */
+                    let b1 = [
+                        hi[0] - (((hi[0] & 1) ^ sx) != 0) as i32,
+                        hi[1] - (((hi[1] & 1) ^ sy) != 0) as i32,
+                        hi[2] - (((hi[2] & 1) ^ sz) != 0) as i32,
+                    ];
+                    if (0..3).any(|k| b0[k] > b1[k]) {
+                        continue;
+                    }
+                    for bx in (b0[0]..=b1[0]).step_by(2) {
+                        for by in (b0[1]..=b1[1]).step_by(2) {
+                            for bz in (b0[2]..=b1[2]).step_by(2) {
+                                classes.insert((
+                                    bx.rem_euclid(2),
+                                    by.rem_euclid(2),
+                                    bz.rem_euclid(2),
+                                ));
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            classes.len(),
+            8,
+            "адаптив обязан покрыть все 8 классов чётности, покрыто {}: {classes:?}",
+            classes.len()
+        );
+        assert_eq!(
+            n,
+            adaptive_cells(lo, [dims[0] as i32, dims[1] as i32, dims[2] as i32]),
+            "число ячеек адаптивного обхода разошлось с формулой шейдера"
+        );
+    }
+
+    /// Признак «тонкое поле» — по ТОЛЩИНЕ ЗАНЯТОСТИ, а не по габариту блока
+    /// (в блоке уже лежит запас 6 пустых узлов). Тонкое — все 8 подрешёток,
+    /// толстое — прежний один класс (бит в бит).
+    #[test]
+    fn thin_field_is_decided_by_occupancy_thickness() {
+        use super::{march_plan, thin_field, THIN_HALF_NODES};
+        /* Поле 9³ с плоским срезом толщиной `layers` узлов: значения —
+         * ±(d + 0.5) узла, как у настоящего поля. */
+        let slab = |layers: usize| {
+            let dims = [9usize, 9, 9];
+            let mut f = crate::field::NodeField {
+                lo: [-4, -4, -4],
+                dims,
+                val: vec![9.5; dims[0] * dims[1] * dims[2]],
+                step: 0.07,
+            };
+            for y in 0..layers {
+                for z in 0..dims[2] {
+                    for x in 0..dims[0] {
+                        f.val[(z * dims[1] + y) * dims[0] + x] = -0.5;
+                    }
+                }
+            }
+            f
+        };
+        assert!(thin_field(&slab(1)), "срез в 1 узел обязан быть тонким");
+        assert!(thin_field(&slab(2)), "срез в 2 узла обязан быть тонким");
+        /* Толстая занятость: середина дальше порога от поверхности. */
+        let mut thick = slab(1);
+        thick.val[4 * 9 + 4] = -(THIN_HALF_NODES + 1.0);
+        assert!(!thin_field(&thick), "толстая занятость не должна быть тонкой");
+        /* Нет занятости вовсе — марчить нечего, адаптив не нужен. */
+        assert!(!thin_field(&slab(0)));
+
+        /* Тонкое поле просит ячеек БОЛЬШЕ базового (8 подрешёток). */
+        let (thin, cells) = march_plan(&slab(1));
+        assert!(thin && cells > super::mesh_cells([-4, -4, -4], [9, 9, 9]));
     }
 
     /// Пул мешей разложен по НЕСКОЛЬКИМ буферам, и каждое окно дескриптора
