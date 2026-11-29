@@ -5242,14 +5242,26 @@ impl GpuSim {
     /// Сколько слотов меша ГПУ собрало в банке `bank` по данным `mesh_cmd`
     /// (отладочная сверка/пробы: читает команды, в такте не зовётся).
     pub fn count_mesh_ready_dbg(&mut self, bank: usize) -> u32 {
+        self.mesh_stats_dbg(bank).0
+    }
+
+    /// Подробности банка мешей по `mesh_cmd`: (слотов с мешем, всего
+    /// треугольников, максимум треугольников на одно тело, отброшено
+    /// треугольников из-за переполнения слота).
+    ///
+    /// Зачем: «меши пропадают / геометрия мусорная» нельзя объяснить, не зная
+    /// реальных чисел — сколько треугольников собирает типичное тело и не
+    /// упирается ли какое-то в `MAX_VERTS` (тогда поверхность обрезана, а
+    /// счётчик дропа молчит в обычном прогоне). Только для проб и `VF_DEBUG`.
+    pub fn mesh_stats_dbg(&mut self, bank: usize) -> (u32, u64, u32, u64) {
         let b = bank & 1;
         let spb = self.mesh_slots_per_buf.max(1) as usize;
-        let mut n = 0u32;
+        let mut ready = 0u32;
+        let mut tris = 0u64;
+        let mut max_tris = 0u32;
+        let mut drops = 0u64;
         for m in 0..self.mesh_cmd[b].len() {
-            let slots = self
-                .cap
-                .saturating_sub(m * spb)
-                .min(spb);
+            let slots = self.cap.saturating_sub(m * spb).min(spb);
             let mut c = vec![0u32; slots * 5];
             unsafe {
                 check_status(
@@ -5260,12 +5272,20 @@ impl GpuSim {
                         c.as_mut_ptr() as *mut c_void,
                         c.len() * 4,
                     ),
-                    "mesh cmd read (ready)",
+                    "mesh cmd read (stats)",
                 );
             }
-            n += c.chunks(5).filter(|e| e[0] > 0).count() as u32;
+            for e in c.chunks(5) {
+                if e[0] > 0 {
+                    ready += 1;
+                    let t = e[0] / 3;
+                    tris += t as u64;
+                    max_tris = max_tris.max(t);
+                }
+                drops += e[4] as u64;
+            }
         }
-        n
+        (ready, tris, max_tris, drops)
     }
 
     /// Одно тело обратно — только по событию (раскол, включение каркаса),
