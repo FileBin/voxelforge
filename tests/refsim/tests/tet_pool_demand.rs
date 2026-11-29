@@ -179,3 +179,62 @@ fn pool_grows_with_demand_and_volume_is_kept() {
         100.0 * (added - live) / added
     );
 }
+
+/// Потолок `MAX_POOL_TETS` — единственный оставшийся отказ, и он обязан быть
+/// ГРОМКИМ: тело не рождается, счётчик `refused` растёт, событие печатается.
+/// Молчаливой потери (тело есть, геометрии нет) быть не может.
+///
+/// Сцена детерминирована числом тел: 48 тел по 10 878 тетов влезают в
+/// 524 288 (522 144), 49-е — нет. Тактов здесь не нужно: спрос считается по
+/// `tets_in_use`, а заливка проверяется отдельным тактом в конце.
+#[test]
+fn ceiling_refuses_loudly_and_keeps_world_whole() {
+    if !common::require_vulkan("tet_pool_demand/ceiling") {
+        return;
+    }
+    let Some(sh) = common::shaders_or_skip("tet_pool_demand/ceiling") else {
+        return;
+    };
+    let mut w = Live::new(&sh);
+    let body = body_from_nodes(&ring_and_core());
+    let per = body.tets.len();
+    let mut spawned = 0usize;
+    let mut refused_at: Option<usize> = None;
+    /* Потолок 524 288 / 10 878 ≈ 48 тел — плюс плита сцены. Больше 64 слотов
+     * всё равно не будет: ёмкость тел растёт отдельно. */
+    for i in 0..64usize {
+        let pos = [(i % 8) as f64 * 1.5 - 5.0, (i / 8) as f64 * 1.5 + 3.0, 0.0];
+        match w.spawn_tet(&body, pos, [0.0; 3], Kind::Target) {
+            Some(_) => spawned += 1,
+            None => {
+                refused_at = Some(i);
+                break;
+            }
+        }
+    }
+    let pool = w.gpu.tets_capacity();
+    let used = w.tets_in_use();
+    let refused = refused_at.expect("на потолке спавн обязан отказать, а не молча пропустить тело");
+    println!(
+        "потолок: спавнов {spawned} (+ плита), отказ на {refused}-м · занято {used} · пул {pool} · \
+отказов {}",
+        w.refused
+    );
+    assert_eq!(pool, MAX_POOL_TETS, "пул обязан упереться в потолок, а не в другое число");
+    assert!(used > pool - per, "отказ обязан случиться у самого потолка: занято {used}");
+    assert!(used + per > pool, "спрос обязан быть больше потолка: {used} + {per} ≤ {pool}");
+    assert_eq!(w.refused, 1, "отказ потолка обязан попасть в счётчик, и ровно один раз");
+    assert_eq!(w.alive_count(), spawned + 1, "отказанное тело не должно попадать в мир");
+
+    /* Заливка при полном пуле: все РОЖДЁННЫЕ тела влезают целиком — ни одного
+     * тела «есть в мире, нет в пуле». */
+    w.step(1.0 / 20.0, 2, 2);
+    let g = w.gpu.geom_refusals();
+    assert_eq!(
+        (g.bodies, g.tets),
+        (0, 0),
+        "заливка отказала при пуле {pool}: {}",
+        g.line()
+    );
+    assert!(w.tets_in_use() <= w.gpu.tets_capacity());
+}

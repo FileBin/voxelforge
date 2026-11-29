@@ -126,15 +126,16 @@ fn spam_shots_and_despawns_keep_slots_clean() {
     assert!(w.despawned() > 0, "деспавнов не было — сцена не та");
 }
 
-/// Бюджет пула тетов: спавн сверх него ОТКАЗЫВАЕТ и возвращает слот, а раскол
-/// при заполненном пуле оставляет учёт слотов целым.
+/// Бюджет пула тетов: спавн сверх ТЕКУЩЕГО пула РАСТИТ пул (политика «по
+/// спросу»), слоты и учёт остаются целыми; отказ остаётся только на потолке
+/// `MAX_POOL_TETS` (его проверяет `tet_pool_demand::ceiling_*`).
 ///
 /// Раньше `spawn_tet` бюджет не проверял, и тест использовал именно это:
 /// заливал пул «мимо» и ждал отказа РАСКОЛА, на котором слот ЖИВОГО родителя
 /// попадал в `free_list` (bug free-slots). После фикса спавна сверх пула не
-/// бывает, поэтому отказ проверяется на спавне, а раскол — на инвариантах:
-/// сумма тетов осколков не больше тетов родителя, значит при пуле в пределах
-/// ёмкости бюджет раскола всегда есть (отказ раскола по бюджету недостижим).
+/// бывает; теперь (ветка `tet-pool-demand`) на этом месте не отказ, а рост
+/// пула — и тест сторожит, что рост не ломает слоты, а раскол при полном пуле
+/// оставляет учёт целым.
 #[test]
 fn spawn_and_split_respect_tet_pool_budget() {
     let Some(mut w) = world("free_slots/split") else {
@@ -149,25 +150,43 @@ fn spawn_and_split_respect_tet_pool_budget() {
         .spawn_tet(&small, [0.0, 3.0, 0.0], [0.0; 3], Kind::Target)
         .expect("под маленького родителя место есть");
 
-    /* 1) Спавн сверх пула: отказ, слот возвращается, тело не рождается. */
+    /* 1) Спавн сверх текущего пула: пул РАСТЁТ по спросу (а не отказывает —
+     * константа `cap × 1024` больше не потолок), слот занят один раз, теты
+     * влезают в новый пул, `refused` не растёт. */
     fill_tets(&mut w, &big, &small, 0);
     let used = w.tets_in_use();
     assert!(used <= cap, "пул {used} уже больше ёмкости {cap}");
     let refused_before = w.refused;
-    let (alive_before, free_before) = (w.alive_count(), w.free_slots());
+    let pool_before = w.gpu.tets_capacity();
+    let (alive_before, _) = (w.alive_count(), w.free_slots());
+    let big_tets = big.tets.len();
+    let slot2 = w
+        .spawn_tet(&big, [0.0, 9.0, 0.0], [0.0; 3], Kind::Shard)
+        .unwrap_or_else(|| {
+            panic!(
+                "спавн сверх пула ({used} + {big_tets} > {pool_before}) отказал, а обязан вырасти \
+до потолка MAX_POOL_TETS"
+            )
+        });
     assert!(
-        w.spawn_tet(&big, [0.0, 9.0, 0.0], [0.0; 3], Kind::Shard).is_none(),
-        "спавн сверх пула ({used} + {} > {cap}) обязан отказать",
-        big.tets.len()
+        w.gpu.tets_capacity() > pool_before,
+        "пул не вырос по спросу: было {pool_before}, занято {used} + {big_tets}"
     );
-    assert_eq!(w.tets_in_use(), used, "отказ не должен занимать теты");
-    assert_eq!(w.alive_count(), alive_before);
-    assert_eq!(w.free_slots(), free_before, "слот обязан вернуться в оборот");
-    assert!(w.refused > refused_before, "отказ обязан попасть в счётчик");
-    assert_clean(&w, "после отказа спавна");
+    assert_eq!(w.refused, refused_before, "рост по спросу — не отказ");
+    assert_eq!(w.tets_in_use(), used + big_tets, "теты тела не попали в учёт");
+    assert!(
+        w.tets_in_use() <= w.gpu.tets_capacity(),
+        "занято {} больше нового пула {}",
+        w.tets_in_use(),
+        w.gpu.tets_capacity()
+    );
+    assert_eq!(w.alive_count(), alive_before + 1, "тело обязано родиться целиком");
+    assert!(slot2 < w.bodies.len() && w.bodies[slot2].alive);
+    assert_clean(&w, "после роста пула");
 
     /* 2) Раскол при заполненном пуле: осколки влезают (их сумма не больше
      * тетов родителя), учёт слотов обязан остаться целым. */
+    let cap = w.gpu.tets_capacity();
     assert_clean(&w, "до раскола");
     let p = w.bodies[slot].pos;
     for k in 0..5 {
