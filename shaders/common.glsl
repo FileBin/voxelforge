@@ -43,7 +43,10 @@ struct C {
  * dims = 0 значит «у тела нет поля»: пара с ним не строится и не считается. */
 struct SdfDesc {
     ivec4 lo_dims;   /* lo.xyz, dims.x */
-    ivec4 dims2;     /* dims.y, dims.z, 0, 0 */
+    ivec4 dims2;     /* dims.y, dims.z, ФЛАГ тонкого поля (1), 0
+                      * z≠0 — марчить по всем восьми подрешёткам чётности
+                      * (см. marching_tets.comp); поле решает хост
+                      * (`sim::thin_field`), остальные проходы его не читают. */
     vec4  step_pad;  /* step, 0, 0, 0 */
     vec4  shift;     /* центр поля относительно центроида тела (система тела) */
 };
