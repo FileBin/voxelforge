@@ -23,8 +23,27 @@ fn world() -> Live {
     let mut w = Live::new(&sh);
     /* Первый такт: в конструкторе `geom_dirty = true`, меш плиты обязан
      * собраться. Иначе проверять нечего — и это уже провал. */
-    w.step(1.0 / 20.0, 2, 2);
+    step_and_draw(&mut w);
     w
+}
+
+/// ОДИН кадр: такт + исполнение прохода марчинга, который в жизни делает кадр.
+///
+/// Марчер переехал в кадровую очередь (`docs/plan-mesh-on-frame-queue.md`),
+/// поэтому «живое тело без меша» проверяется ровно так же, как это увидит окно:
+/// такт выставляет флаг и раскладывает проходы, кадр их исполняет. Ручного
+/// `build_meshes()` здесь нет намеренно — он маскирует класс бага «событие
+/// состава не выставило флаг».
+fn step_and_draw(w: &mut Live) {
+    w.step(1.0 / 20.0, 2, 2);
+    draw(w);
+}
+
+/// Исполнить готовый проход марчинга, как это сделал бы кадр.
+fn draw(w: &mut Live) {
+    if let Some((_gen, steps)) = w.take_mesh_pass() {
+        w.gpu.run_mesh_pass_sync(steps);
+    }
 }
 
 fn counts(w: &mut Live, bank: usize) -> Vec<u32> {
@@ -74,12 +93,13 @@ fn despawn_clears_the_indirect_command_of_its_slot() {
     assert_meshes_match_alive(&mut w, "старт");
 
     assert!(w.shoot([0.0, 3.0, 0.0], [0.0, -1.0, 0.0], 26.0), "выстрел не создал шар");
-    w.step(1.0 / 20.0, 2, 2);
+    step_and_draw(&mut w);
     let slot = *w.bullets.back().expect("шар не попал в пул снарядов");
     assert!(counts(&mut w, 1)[slot] > 0, "у шара нет меша в том же такте, что и спавн");
     assert_meshes_match_alive(&mut w, "после спавна шара");
 
     assert!(w.despawn_manual(slot), "деспавн не нашёл живое тело");
+    draw(&mut w);
     let c1 = counts(&mut w, 1);
     assert_eq!(
         c1[slot], 0,
@@ -89,7 +109,7 @@ fn despawn_clears_the_indirect_command_of_its_slot() {
     assert_meshes_match_alive(&mut w, "сразу после деспавна");
 
     /* И такт: пересборка по флагу обязана закрыть и span[], и меши. */
-    w.step(1.0 / 20.0, 2, 2);
+    step_and_draw(&mut w);
     assert_meshes_match_alive(&mut w, "такт после деспавна");
 }
 
@@ -100,17 +120,16 @@ fn despawn_clears_the_indirect_command_of_its_slot() {
 fn spawn_into_a_reused_slot_gets_a_mesh_in_the_same_tick() {
     let mut w = world();
     assert!(w.shoot([0.0, 3.0, 0.0], [0.0, -1.0, 0.0], 26.0));
-    w.step(1.0 / 20.0, 2, 2);
+    step_and_draw(&mut w);
     let slot = *w.bullets.back().expect("шар не попал в пул снарядов");
     assert!(w.despawn_manual(slot));
-    w.step(1.0 / 20.0, 2, 2);
-
+    step_and_draw(&mut w);
     let ball = TetBody::ball([0.0, 0.0, 0.0], 0.14, 0);
     let s2 = w
         .spawn_tet(&ball, [0.0, 2.0, 0.0], [0.0; 3], Kind::Shard)
         .expect("нет свободного слота под новое тело");
     assert_eq!(s2, slot, "free-list LIFO отдал не освобождённый слот");
-    w.step(1.0 / 20.0, 2, 2);
+    step_and_draw(&mut w);
     for bank in 0..2 {
         assert!(
             counts(&mut w, bank)[s2] > 0,
@@ -129,7 +148,7 @@ fn shard_split_builds_meshes_in_the_same_tick() {
     assert_meshes_match_alive(&mut w, "старт");
     /* Точка удара — по плите, энергия заведомо выше порога раскола. */
     w.split(0, [0.0, 0.5, 0.0], 4000.0, 8);
-    w.step(1.0 / 20.0, 2, 2);
+    step_and_draw(&mut w);
     assert!(w.alive_count() > 1, "раскол не создал ни одного осколка");
     assert_meshes_match_alive(&mut w, "такт раскола");
 }

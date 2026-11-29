@@ -130,23 +130,35 @@ pub fn snapshot() -> Snapshot {
 
 #[cfg(test)]
 mod tests {
-    /// Инвариант раскладки банков, на котором стоит находка: сборка мешей на
-    /// спавне (до публикации) пишет ПУБЛИКУЕМЫЙ банк вторым проходом
-    /// (`build_meshes` собирает `wb` и `rb = 1 - wb`), потому что при двух
-    /// банках `1 - mesh_write_bank(p) == published.1(p)`.
+    /// Инвариант раскладки банков после переноса марчинга в кадровую очередь.
     ///
-    /// Проверяется только арифметика номеров — GPU и очереди не нужны.
+    /// Раньше сборка мешей на спавне писала ПУБЛИКУЕМЫЙ банк вторым проходом
+    /// (`build_meshes` собирал оба банка) — это и была доказанная гонка
+    /// `docs/bank-sync-audit.md`. Теперь марчинг и draw живут в ОДНОМ submit'е
+    /// кадра, у мешей вообще нет банков, а `note_bank_write` вызывается только
+    /// для банков состояния тел — то есть записей в банк от мешей в аудите
+    /// больше не появляется.
+    ///
+    /// Тест держит арифметику номеров, на которой стояла находка, и тот факт,
+    /// что аудит по-прежнему считает устаревание для банков тел.
     #[test]
-    fn spawn_rebuild_writes_the_published_bank() {
+    fn body_banks_are_the_only_bank_writers_left() {
+        /* Банк публикации такта `p` и банк, который в это время читает кадр. */
         for p in 1..16u64 {
-            /* `p` — номер публикации, которую сделает ЭТОТ такт. Сборка мешей
-             * идёт раньше, когда счётчик публикаций ещё `p - 1`. */
-            let publish_no = p - 1;
-            let wb = ((publish_no + 1) & 1) as usize; /* mesh_write_bank() */
-            let published = (publish_no & 1) as usize; /* published.1 кадра */
-            let rebuilt_second = 1 - wb; /* второй проход build_meshes */
-            assert_ne!(wb, published);
-            assert_eq!(rebuilt_second, published);
+            let published = (p & 1) as usize;
+            let next = ((p + 1) & 1) as usize;
+            assert_ne!(published, next);
+            crate::bank_audit::note_bank_write(published, p);
+            crate::bank_audit::note_publish(published, p);
+            assert_eq!(crate::bank_audit::write_value(published), p);
+            /* Кадр, ждавший это же значение, не устарел. */
+            assert_eq!(crate::bank_audit::note_frame(published, p), (false, 0));
+            /* А кадр, ждавший прошлое, — устарел ровно на один. */
+            assert_eq!(
+                crate::bank_audit::note_frame(published, p - 1),
+                (true, 1)
+            );
         }
+        crate::bank_audit::reset();
     }
 }

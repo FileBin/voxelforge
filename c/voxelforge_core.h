@@ -123,6 +123,12 @@ vf_status vf_device_info(vf_ctx *c, char *name, size_t name_len,
 /* host_visible != 0 — память, доступная из CPU (для upload/download). */
 vf_status vf_buffer_new(vf_ctx *c, size_t bytes, int host_visible,
                         vf_buffer **out);
+/* Буфер, который НЕ пересекает семейства очередей: его пишет и читает один
+ * поток (марчинг мешей — обе стороны в кадре). CONCURRENT здесь не нужен:
+ * с ним драйвер обязан считать буфер доступным всем семействам и теряет
+ * сжатие/локальность. */
+vf_status vf_buffer_new_excl(vf_ctx *c, size_t bytes, int host_visible,
+                             vf_buffer **out);
 void vf_buffer_free(vf_ctx *c, vf_buffer *b);
 /* Сам VkBuffer (void*) — окну, чтобы читать буфер тел на том же девайсе. */
 void *vf_buffer_handle(vf_buffer *b);
@@ -167,6 +173,38 @@ typedef struct {
 
 vf_status vf_run_stream(vf_ctx *c, vf_dispatch *list, uint32_t count, uint32_t stream,
                         const vf_semwait *waits, uint32_t n_waits, int wait_now);
+
+/* --- проход, который записывает КТО-ТО ДРУГОЙ ---------------------------------
+ *
+ * Марчинг мешей живёт в очереди КАДРА: он пишет вершины/индексы/indirect-
+ * команды, которые этот же кадр тут же рисует. Поэтому его диспатчи пишутся
+ * в command buffer КАДРА (до render pass'а), а не в свой submit: тогда порядок
+ * «меш записан → меш нарисован» держит барьер внутри ОДНОГО command buffer'а,
+ * без второго банка и без рукопожатия «банк прочитан».
+ *
+ * `vf_step` — САМОДОСТАТОЧНЫЙ проход (никаких указателей на массивы
+ * вызывающего): его можно сложить в очередь и записать позже, когда буфер
+ * кадра уже начат.
+ *
+ * `vf_cmd_steps` пишет проходы в готовый command buffer (в кадровый, между
+ * vkBeginCommandBuffer и render pass'ом). Дескрипторные наборы берутся из
+ * `descpool` ВЫЗЫВАЮЩЕГО: пул принадлежит тому, кто владеет command buffer'ом,
+ * и сбрасывается им, когда слот кадра закрыт fence'ом. */
+typedef struct {
+    vf_pipeline *pipeline;
+    vf_buffer *buffers[5];   /* не больше VF_MAX_BINDINGS */
+    uint32_t n_buffers;
+    uint32_t push[20];       /* push-константы как есть, ≤ 80 Б */
+    uint32_t groups[3];
+    uint64_t buf_off[5];     /* окна дескрипторов (0 — весь буфер) */
+    uint64_t buf_range[5];   /* 0 — VK_WHOLE_SIZE */
+} vf_step;
+
+vf_status vf_cmd_steps(vf_ctx *c, void *cmdbuf, void *descpool, const vf_step *list,
+                       uint32_t count);
+/* Барьер ПОСЛЕ проходов, ПЕРЕД draw: вершины/индексы/indirect-команды записал
+ * compute, читает вершинный ввод и DRAW_INDIRECT. */
+vf_status vf_cmd_steps_to_draw(vf_ctx *c, void *cmdbuf);
 vf_status vf_wait_stream(vf_ctx *c, uint32_t stream, uint32_t back);
 /* Сколько submit'ов отправлено в поток (= значение его таймлайна). */
 uint64_t vf_stream_value(vf_ctx *c, uint32_t stream);

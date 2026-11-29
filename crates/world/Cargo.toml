@@ -50,3 +50,9 @@ required-features = ["live"]
 name = "vf-bank-audit"
 path = "src/bin/vf_bank_audit.rs"
 required-features = ["live"]
+
+# Замер стоимости марчинга на событии состава (1/10/50 тел) и VRAM пула
+# мешей: что теперь платит такт, что кадр, и что платил такт до переноса.
+[[bin]]
+name = "vf-mesh-cost"
+path = "src/bin/vf_mesh_cost.rs"

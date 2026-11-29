@@ -76,6 +76,15 @@ unsafe extern "C" {
         cmd_off: u64,
     );
     fn vf_view_begin(v: *mut c_void, r: f32, g: f32, b: f32);
+    /// МАРЧИНГ НА КАДРОВОЙ ОЧЕРЕДИ: проходы (`VfStep`) окно записывает в СВОЙ
+    /// command buffer перед render pass'ом — меш и его draw одним submit'ом.
+    fn vf_view_mesh_pass(v: *mut c_void, steps: *const c_void, n: u32);
+    /// Номер последнего отправленного кадра (= значение кадрового таймлайна
+    /// при двух очередях). Такт ждёт по нему окончания марчинга.
+    fn vf_view_frame_value(v: *const c_void) -> u64;
+    /// Был ли марчинг записан в последний кадр (0 — нет: проходы остались в
+    /// очереди окна до следующего кадра, поколение НЕ прочитано).
+    fn vf_view_mesh_marched(v: *const c_void) -> i32;
     fn vf_view_set_bodies(v: *mut c_void, buffer: *mut c_void, count: u32);
     fn vf_view_present_mode(v: *mut c_void) -> i32;
     fn vf_view_draw_lines(v: *mut c_void, lines: i32, model: *const f32, tint: *const f32);
@@ -440,6 +449,14 @@ struct Shared {
     pub_bank: u32,
     /// Сколько слотов меша ГПУ собрал в читаемом банке (из `stat` такта).
     mesh_ready: u32,
+    /// Поколение геометрии, которого ещё не марчил кадр, и проходы для него.
+    /// Такт кладёт их сюда на событии состава; кадр забирает
+    /// (`Sim::frame` → `SnapOut::mesh_steps`) и записывает в свой command buffer.
+    mesh_gen: u64,
+    mesh_steps: Vec<voxelforge_world::sim::VfStep>,
+    /// Замок рукопожатия «поля поколения прочитаны» (см. `MeshSync`): кадр
+    /// держит его от «взял проход» до submit'а, такт — пока пишет поля.
+    mesh_sync: std::sync::Arc<voxelforge_world::sim::MeshSync>,
     bodies: Vec<BSnap>,
     pending: Vec<(u64, MeshData)>,
     tick: f32,
@@ -498,6 +515,9 @@ enum Cmd {
     /// Vulkan: окно можно освобождать, не гоняя `vkDeviceWaitIdle` против его
     /// submit'а (валидатор: UNASSIGNED-Threading-MultipleThreads-Write).
     Pause,
+    /// Кадр отправил марчинг поколения: прогнать диагностику готовности мешей
+    /// (только такт трогает девайс).
+    MeshMarched(u64, u64),
     /// Выйти из потока. `Live` уничтожается в нём — девайс умирает ПОСЛЕ окна.
     Quit,
 }
@@ -511,6 +531,10 @@ struct SnapOut {
     /// Сколько слотов меша ГПУ собрал в читаемом банке (из `stat` такта):
     /// по нему метрика пропажи судит о результате УСТРОЙСТВА, а не о догадке.
     mesh_ready: u32,
+    /// Поколение геометрии, которое нужно смарчить в ЭТОМ кадре (0 — нечего), и
+    /// готовые проходы (`VfStep`) для него. Пусто — марчинга в кадре нет.
+    mesh_gen: u64,
+    mesh_steps: Vec<voxelforge_world::sim::VfStep>,
     bodies: Vec<BSnap>,
     interval: f32,
     pending: Vec<(u64, MeshData)>,
@@ -663,6 +687,9 @@ impl Sim {
             pub_value: init_value,
             pub_bank: init_bank as u32,
             mesh_ready: 0,
+            mesh_gen: 0,
+            mesh_steps: Vec::new(),
+            mesh_sync: live.mesh_sync(),
             bodies: Vec::new(),
             pending: Vec::new(),
             tick,
@@ -713,6 +740,9 @@ impl Sim {
                         }
                         Cmd::Reset => live.reset(),
                         Cmd::SetLines(on) => live.lines_on = on,
+                        Cmd::MeshMarched(generation, value) => {
+                            live.note_frame_marched(generation, value);
+                        }
                         Cmd::TogglePerf => {
                             let on = live.gpu.perf_toggle();
                             sh.lock().unwrap().perf_on = on;
@@ -813,6 +843,13 @@ impl Sim {
                         } else {
                             g.body_buf = live.gpu.body_buffer() as usize as u64;
                             g.mesh_ready = live.gpu.mesh_ready(0);
+                        }
+                        /* Новое поколение геометрии — проходы марчинга кадру.
+                         * Забираем их из такта ЗДЕСЬ, под замком `Shared`: кадр
+                         * получит поколение и проходы одним снимком. */
+                        if let Some((generation, steps)) = live.take_mesh_pass() {
+                            g.mesh_gen = generation;
+                            g.mesh_steps = steps;
                         }
                         g.bodies = bodies;
                         g.pending.append(&mut fresh);
@@ -989,6 +1026,26 @@ impl Sim {
 
     /// Снимок для рисования. В скриптовом режиме (Direct) шагает физику сам
     /// и отдаёт alpha = 1: прогон должен быть воспроизводимым.
+    /// Замок рукопожатия с тактом вокруг полей геометрии (см. `MeshSync`).
+    fn mesh_sync(&self) -> std::sync::Arc<voxelforge_world::sim::MeshSync> {
+        match self {
+            Sim::Direct(l, _) => l.mesh_sync(),
+            Sim::Thread { shared, .. } => shared.lock().unwrap().mesh_sync.clone(),
+        }
+    }
+
+    /// Кадр отправил марчинг поколения `generation` submit'ом `value`.
+    /// Такт по этому значению ждёт окончания марчинга, прежде чем переписать
+    /// поля; он же читает готовность мешей для строки «mesh N/M».
+    fn note_mesh_marched(&mut self, generation: u64, value: u64) {
+        match self {
+            Sim::Direct(l, _) => l.note_frame_marched(generation, value),
+            Sim::Thread { tx, .. } => {
+                let _ = tx.send(Cmd::MeshMarched(generation, value));
+            }
+        }
+    }
+
     fn frame(&mut self, tick: f32, scripted: bool, substeps: u32, iterations: u32) -> SnapOut {
         match self {
             Sim::Direct(l, held) => {
@@ -1020,7 +1077,13 @@ impl Sim {
                 } else {
                     bodies_new
                 };
+                let (mesh_gen, mesh_steps) = match l.take_mesh_pass() {
+                    Some((g, s)) => (g, s),
+                    None => (0, Vec::new()),
+                };
                 SnapOut {
+                    mesh_gen,
+                    mesh_steps,
                     body_buf: if l.gpu.queues().4 {
                         l.gpu.bank_buffer(pub_bank) as usize as u64
                     } else {
@@ -1076,6 +1139,11 @@ impl Sim {
                 }
                 let mut g = shared.lock().unwrap();
                 let step = if g.interval > 0.0 { g.interval } else { g.tick };
+                /* Проходы марчинга забираем ОДИН раз: поколение + проходы идут
+                 * кадру вместе, иначе кадр смарчил бы старое поколение новыми
+                 * адресами. */
+                let mesh_steps = std::mem::take(&mut g.mesh_steps);
+                let mesh_gen = if mesh_steps.is_empty() { 0 } else { g.mesh_gen };
                 /* ВАЖНО: такт «в полёте» НЕ повод рисовать alpha = 1. При 20 Гц
                  * такте и 60 fps каждый третий кадр попадал в это состояние, и
                  * картинка шагала целым тактом (пуля на 26 м/с — 1.3 м за кадр).
@@ -1090,6 +1158,8 @@ impl Sim {
                     (g.t_pub_at.elapsed().as_secs_f32() / step).clamp(0.0, 1.0)
                 };
                 SnapOut {
+                    mesh_gen,
+                    mesh_steps,
                     body_buf: g.body_buf,
                     pub_tick: g.pub_tick,
                     pub_value: g.pub_value,
@@ -1626,6 +1696,31 @@ fn main() {
         let mut alive_ids: Vec<u64> = Vec::with_capacity(out.bodies.len());
         let mut drawn_ids: Vec<u64> = Vec::with_capacity(out.bodies.len());
         let mut no_shape_now = 0u32;
+        /* МАРЧИНГ: если такт приготовил новое поколение геометрии, проходы
+         * уходят в ЭТОТ кадр (окно запишет их в свой command buffer до
+         * render pass'а). Замок `MeshSync` держим от «взяли проход» до конца
+         * submit'а: такт не начнёт перезаписывать поля, пока кадр не отправил
+         * марчинг, а значение кадрового таймлайна, снятое после submit'а, —
+         * сигнал «поколение прочитано» для этого поколения. */
+        /* `Arc` живёт до конца кадра: замок заимствует его, а снимаем мы замок
+         * уже ПОСЛЕ submit'а. */
+        let march_sync = if out.mesh_steps.is_empty() {
+            None
+        } else {
+            Some(sim.mesh_sync())
+        };
+        let mut march = None;
+        if let Some(sync) = march_sync.as_ref() {
+            let gate = sync.lock.lock().unwrap();
+            unsafe {
+                vf_view_mesh_pass(
+                    view,
+                    out.mesh_steps.as_ptr() as *const c_void,
+                    out.mesh_steps.len() as u32,
+                );
+            }
+            march = Some((gate, out.mesh_gen));
+        }
         unsafe {
             vf_view_camera(view, vp.as_ptr(), [eye[0], eye[1], eye[2], near].as_ptr(), near, far);
             vf_view_begin(view, 0.055, 0.07, 0.10);
@@ -1738,6 +1833,23 @@ fn main() {
                 if out.perf_on { &mesh_last } else { std::ptr::null() },
             );
             vf_view_end(view);
+            /* Марчинг отправлен: сообщаем такту значение кадрового таймлайна
+             * этого submit'а. Оно и есть «поколение прочитано» — такт обязан
+             * его дождаться, прежде чем писать поля следующего поколения. */
+            if let Some((mut gate, generation)) = march.take() {
+                /* Кадр мог не записать проходы (не дали образ / окно закрыто):
+                 * тогда проходы остались в очереди окна, поколение НЕ прочитано,
+                 * и публиковать нечего — такт подождёт следующий марчинг. */
+                if vf_view_mesh_marched(view) != 0 {
+                    let value = vf_view_frame_value(view);
+                    gate.marched_gen = generation;
+                    gate.marched_value = value;
+                    drop(gate);
+                    sim.note_mesh_marched(generation, value);
+                } else {
+                    drop(gate);
+                }
+            }
         }
         /* Сводка кадра: тело живое (в снимке кадра) и форма для него вызвана.
          * Только когда меши вообще рисуются: в каркасе (T) их нет, и кадр

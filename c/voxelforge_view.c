@@ -19,6 +19,10 @@
 #define MAX_SWAP 8
 /* Кадров в полёте и число фаз кадра, которые меряются на CPU. */
 #define VF_FIF 2
+/* Сколько проходов марчинга кадр записывает за кадр: 2 на буфер пула
+ * (команды + марчер) × до 16 буферов пула (ёмкость 512 при 42 слотах/буфер).
+ * Хвост обрезается с предупреждением — молча терять геометрию нельзя. */
+#define VF_MESH_STEPS_MAX 64
 #define VF_PH_SAMPLES 512
 /* Фазы кадра — по порядку в таблице. IVL — интервал между кадрами: если он
  * равен сумме фаз, поток занят целиком; если больше — стоим на развёртке. */
@@ -227,6 +231,25 @@ struct vf_view {
     float eye[4];
     float far_m;
     const char *shader_dir;
+
+    /* --- МАРЧИНГ МЕШЕЙ НА КАДРОВОЙ ОЧЕРЕДИ -------------------------------
+     * Проходы (`vf_step`: mesh_cmd.comp → marching_tets.comp) ставит хост
+     * (`vf_view_mesh_pass`), а ЗАПИСЫВАЕТ их vf_view_begin — в СВОЙ command
+     * buffer, до render pass'а. Так порядок «меш записан → меш нарисован»
+     * держит барьер внутри одного submit'а: второй банк и ожидание «банк
+     * прочитан» не нужны (docs/plan-mesh-on-frame-queue.md).
+     *
+     * Список копируется внутрь окна: указатель хоста живёт один вызов.
+     * Очередь — одна на кадр, больше одного прохода за кадр не бывает. */
+    vf_step mesh_steps[VF_MESH_STEPS_MAX];
+    uint32_t mesh_steps_n;
+    /* Слот меша записал проход в ЭТОТ кадр: в кадровых метриках и в сигнале
+     * «поля поколения прочитаны» (см. vf_view_frame_value) это отдельный факт. */
+    int mesh_marched;
+    /* Пул дескрипторов под наборы проходов — СВОЙ на слот кольца: сброс пула,
+     * чей command buffer ещё исполняется, освобождает дескрипторы под работающим
+     * шейдером. Слот сбрасывается после fence'а (как в ядре, см. submit). */
+    VkDescriptorPool dpool_mesh[VF_FIF];
 };
 
 static int ok(VkResult r, const char *what) {
@@ -800,6 +823,22 @@ vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *tit
     dpi.pPoolSizes = ps;
     if (!ok(vkCreateDescriptorPool(v->dev, &dpi, NULL, &v->dpool), "dpool")) return st(9, "dpool");
 
+    /* Пул наборов под ПРОХОДЫ МАРЧИНГА (см. vf_view_mesh_pass): один набор на
+     * проход, до VF_MESH_STEPS_MAX проходов, в каждом до 5 storage-буферов.
+     * Пул свой на слот кадра: сбрасывается в vf_view_begin, когда fence слота
+     * уже дождались. */
+    {
+        VkDescriptorPoolSize mps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * VF_MESH_STEPS_MAX};
+        VkDescriptorPoolCreateInfo mpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        mpi.maxSets = VF_MESH_STEPS_MAX;
+        mpi.poolSizeCount = 1;
+        mpi.pPoolSizes = &mps;
+        for (int i = 0; i < VF_FIF; i++) {
+            if (!ok(vkCreateDescriptorPool(v->dev, &mpi, NULL, &v->dpool_mesh[i]), "dpool_mesh"))
+                return st(19, "dpool_mesh");
+        }
+    }
+
     /* Набор — СВОЙ на кадр в полёте: пока GPU читает UBO кадра N, CPU пишет
      * камеру кадра N+1. */
     for (int i = 0; i < VF_FIF; i++) {
@@ -965,6 +1004,9 @@ void vf_view_free(vf_view *v) {
     if (v->lay_ui) vkDestroyPipelineLayout(v->dev, v->lay_ui, NULL);
     if (v->rp) vkDestroyRenderPass(v->dev, v->rp, NULL);
     if (v->dpool) vkDestroyDescriptorPool(v->dev, v->dpool, NULL);
+    for (int i = 0; i < VF_FIF; i++) {
+        if (v->dpool_mesh[i]) vkDestroyDescriptorPool(v->dev, v->dpool_mesh[i], NULL);
+    }
     if (v->dsl) vkDestroyDescriptorSetLayout(v->dev, v->dsl, NULL);
     for (int i = 0; i < VF_FIF; i++) {
         free_buffer(v, v->ubo_slot[i], v->ubo_mem_slot[i]);
@@ -1253,6 +1295,9 @@ static VkDescriptorSet dset_fif_of(vf_view *v, int slot) {
 void vf_view_begin(vf_view *v, float r, float g, float b) {
     double t_begin = now_ms();
     int slot = v->fif;
+    /* Сброс — ДО любых ранних выходов (acquire может не дать образ): иначе
+     * «в этом кадре марчинг записан» осталось бы с прошлого кадра. */
+    v->mesh_marched = 0;
     VkFence fen = v->fence_fif[slot];
     for (int i = 0; i < VF_PH_N; i++) v->ph_cur[i] = 0.0f;
     /* Интервал между началами кадров: с ним видно, сколько поток реально
@@ -1310,6 +1355,9 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
     v->cur_img = img;
     vkResetFences(v->dev, 1, &v->fence);
     vkResetCommandBuffer(v->cmd, 0);
+    /* Пул наборов марчинга этого слота: его команды закрыты fence'ом (ждём
+     * выше), значит наборы свободны. */
+    if (v->dpool_mesh[slot]) vkResetDescriptorPool(v->dev, v->dpool_mesh[slot], 0);
     v->ph_rec_start = now_ms();
 
     float *u = (float *)v->ubo_ptr;
@@ -1331,6 +1379,27 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
     vkCmdPipelineBarrier(v->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &body_barrier, 0,
                          NULL, 0, NULL);
+
+    /* МАРЧИНГ МЕШЕЙ: проходы, поставленные хостом (`vf_view_mesh_pass`),
+     * записываются ЗДЕСЬ — до render pass'а, в ТОТ ЖЕ command buffer, что и
+     * draw этого кадра. Поэтому «меш записан» и «меш нарисован» разводит
+     * барьер внутри одного submit'а, а не второй банк мешей (см.
+     * docs/plan-mesh-on-frame-queue.md). */
+    if (v->mesh_steps_n) {
+        vf_status mst = vf_cmd_steps(v->core, v->cmd, v->dpool_mesh[slot], v->mesh_steps,
+                                     v->mesh_steps_n);
+        if (mst.code != 0) {
+            /* Ошибка записи прохода — кадр всё равно идёт: пустые indirect-
+             * команды (их обнулил mesh_cmd, если дошёл) рисуют ноль. Молчать
+             * нельзя: это потеря геометрии. */
+            fprintf(stderr, "[view] марчинг: %s\n", mst.msg);
+        } else {
+            vf_status bs = vf_cmd_steps_to_draw(v->core, v->cmd);
+            if (bs.code != 0) fprintf(stderr, "[view] барьер марчинга: %s\n", bs.msg);
+            v->mesh_marched = 1;
+        }
+        v->mesh_steps_n = 0;
+    }
 
     VkClearValue clear[2];
     memset(clear, 0, sizeof(clear));
@@ -1384,6 +1453,39 @@ void vf_view_tick_ready(vf_view *v, uint64_t value, uint32_t bank) {
     v->tl_ready = value > 0;
     v->bank = bank;
 }
+
+/* --- марчинг мешей: очередь проходов на кадр ------------------------------
+ *
+ * Хост (Rust) решает, КОГДА пересобирать меши (событие состава тел, не каждый
+ * кадр), готовит самодостаточные проходы (`mesh_cmd.comp` + `marching_tets.comp`
+ * по буферам пула) и отдаёт их здесь. Окно записывает их в СВОЙ command buffer
+ * ДО render pass'а (см. vf_view_begin) — то есть меш и его draw в одном
+ * submit'е, и порядок держит барьер, а не второй банк.
+ *
+ * Вызывать МЕЖДУ кадрами (до vf_view_begin следующего кадра). Список
+ * копируется: указатель хоста живёт один вызов. */
+void vf_view_mesh_pass(vf_view *v, const void *steps, uint32_t n) {
+    if (!v) return;
+    v->mesh_steps_n = 0;
+    if (!steps || !n) return;
+    if (n > VF_MESH_STEPS_MAX) {
+        fprintf(stderr,
+                "[view] марчинг: проходов %u > %u — лишние не записаны (часть пула "
+                "останется пустой)\n",
+                n, (unsigned)VF_MESH_STEPS_MAX);
+        n = VF_MESH_STEPS_MAX;
+    }
+    memcpy(v->mesh_steps, steps, (size_t)n * sizeof(vf_step));
+    v->mesh_steps_n = n;
+}
+
+/* Значение кадрового таймлайна, которым сигналит ПОСЛЕДНИЙ отправленный кадр.
+ * По нему такт узнаёт, что кадр, прочитавший поля поколения полей, дочитал их
+ * (см. «сигнал прочитано» в docs/plan-mesh-on-frame-queue.md). 0 — одной
+ * очереди нет таймлайнов: там порядок держит очередь, ждать нечего. */
+uint64_t vf_view_frame_value(const vf_view *v) { return v ? v->tl_value : 0; }
+
+int vf_view_mesh_marched(const vf_view *v) { return v ? v->mesh_marched : 0; }
 
 void vf_view_set_bodies(vf_view *v, void *buffer, uint32_t count) {
     if (!v || !buffer) return;
@@ -1946,8 +2048,10 @@ void vf_view_end(vf_view *v) {
     uint64_t tl_sv[2] = {0, 0};
     VkTimelineSemaphoreSubmitInfo tsi = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     int tl_on = v->tl_tick != NULL && v->tl_frame != NULL;
+    /* Номер кадра растёт ВСЕГДА, даже без таймлайнов: по нему такт понимает,
+     * что кадр, записавший марчинг, уже отправлен (см. vf_view_frame_value). */
+    v->tl_value++;
     if (tl_on) {
-        v->tl_value++;
         /* Сигналим ровно то значение, которым отмечаем прочтение банка
          * (vf_note_bank_read ниже): такт ждёт его, и разойтись они не должны. */
         tl_sv[1] = v->tl_value;

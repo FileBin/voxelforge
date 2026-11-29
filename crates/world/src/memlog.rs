@@ -144,15 +144,15 @@ fn pair_slots(cap: u64) -> u64 {
     cap * (cap.saturating_sub(1)) / 2
 }
 
-/// Что живёт в DEVICE-LOCAL (VRAM) от ёмкости: меши в двух банках, imp,
-/// кандидаты статики, свёртки, габариты, cbody. Источник — списки `mk(...)` в
-/// `GpuSim::create` и `GpuSim::grow_capacity` (sim.rs). Постоянные device-
-/// буферы (сетка ячеек, pb_*) сюда НЕ входят: они не зависят от ёмкости и
-/// занимают единицы МиБ.
+/// Что живёт в DEVICE-LOCAL (VRAM) от ёмкости: меши (ОДИН набор — банков
+/// больше нет, см. `GpuSim::mesh_verts`), imp, кандидаты статики, свёртки,
+/// габариты, cbody. Источник — списки `mk(...)` в `GpuSim::create` и
+/// `GpuSim::grow_capacity` (sim.rs). Постоянные device-буферы (сетка ячеек,
+/// pb_*) сюда НЕ входят: они не зависят от ёмкости и занимают единицы МиБ.
 pub fn vram_for_cap(cap: usize) -> u64 {
     let c = cap as u64;
     let pool = c * 1024;
-    2 * c * (MESH_SLOT_VERTS + MESH_SLOT_IDX)
+    c * (MESH_SLOT_VERTS + MESH_SLOT_IDX)
         + c * CAP as u64 * 32
         + (pool + WG) * STATIC_CH as u64 * 4
         + 2 * static_slots(c) * 4
@@ -161,11 +161,12 @@ pub fn vram_for_cap(cap: usize) -> u64 {
 }
 
 /// Сколько байт при росте С `cap` уходит в `retired` и не освобождается до
-/// `Drop`: `bodies[0]` (читает кадр), оба банка состояния и пул мешей в двух
-/// банках. `bodies[1]` и всё остальное освобождается на месте.
+/// `Drop`: `bodies[0]` (читает кадр), оба банка состояния и пул мешей (ОН
+/// ОДИН: марчинг и draw в одном submit'е, см. `GpuSim::mesh_verts`).
+/// `bodies[1]` и всё остальное освобождается на месте.
 pub fn retired_for_cap(cap: usize) -> u64 {
     let c = cap as u64;
-    3 * c * BODY_BYTES as u64 + 2 * c * MESH_SLOT
+    3 * c * BODY_BYTES as u64 + c * MESH_SLOT
 }
 
 /// Сколько байт рост С `cap` освобождает сразу (всё, кроме `retired`).
@@ -418,33 +419,39 @@ mod tests {
     /// 256 дал 377 → 1072 → 2462 МиБ по нашему учёту. Здесь проверяется то,
     /// что считается БЕЗ сцены; если формулы разойдутся с `mk(...)` в sim.rs,
     /// тест упадёт раньше, чем «расхождение» всплывёт в журнале.
+    ///
+    /// После отказа от второго банка мешей (марчинг в кадровой очереди, см.
+    /// docs/mesh-on-frame-queue-cost.md) мешевая часть ровно вдвое меньше:
+    /// retired 336 → 168 МиБ на шаге 64, VRAM 338 → 170 МиБ.
     #[test]
     fn retired_matches_observed_growth() {
-        /* 64 → 128: ушли в retired bodies[0], два банка и пул мешей 64. */
-        assert_eq!(retired_for_cap(64) >> 20, 336);
-        assert_eq!(retired_for_cap(128) >> 20, 672);
-        /* 64→128→256: накопленный retired = 336 + 672 = 1008 МиБ. */
-        assert_eq!((retired_for_cap(64) + retired_for_cap(128)) >> 20, 1008);
+        /* 64 → 128: ушли в retired bodies[0], два банка ТЕЛ и пул мешей 64
+         * (ОН ОДИН). */
+        assert_eq!(retired_for_cap(64) >> 20, 168);
+        assert_eq!(retired_for_cap(128) >> 20, 336);
+        /* 64→128→256: накопленный retired = 168 + 336 = 504 МиБ (было 1008). */
+        assert_eq!((retired_for_cap(64) + retired_for_cap(128)) >> 20, 504);
     }
 
     #[test]
     fn vram_matches_observed_usage() {
-        /* RADV: прирост heap0 на шагах роста был +674 и +1348 МиБ — это наши
-         * device-local аллокации. Формула обязана давать то же. */
-        assert_eq!(vram_for_cap(64) >> 20, 338);
-        assert_eq!(vram_for_cap(128) >> 20, 676);
-        assert_eq!(vram_for_cap(256) >> 20, 1352);
-        assert_eq!(vram_for_cap(512) >> 20, 2705);
+        /* RADV: прирост heap0 на шагах роста был +674 и +1348 МиБ при ДВУХ
+         * банках мешей; с одним набором — ровно половина мешевой части. */
+        assert_eq!(vram_for_cap(64) >> 20, 170);
+        assert_eq!(vram_for_cap(128) >> 20, 340);
+        assert_eq!(vram_for_cap(256) >> 20, 680);
+        assert_eq!(vram_for_cap(512) >> 20, 1361);
     }
 
-    /// Слот меша — главная статья расхода: 2.625 МиБ на ОДИН слот в ОДНОМ
-    /// банке, а банков два. Тест фиксирует это число: он и есть ответ на
+    /// Слот меша — главная статья расхода: 2.625 МиБ на ОДИН слот, а набор
+    /// теперь ОДИН (банков нет). Тест фиксирует число: он и есть ответ на
     /// «сколько освободит уменьшение MAX_VERTS».
     #[test]
     fn mesh_slot_costs_2_625_mib() {
         assert_eq!(MESH_SLOT, 2752532);
         assert!((MESH_SLOT as f64 / MIB as f64 - 2.625).abs() < 0.001);
-        /* Меши при 256 слотах и двух банках — 1344 МиБ, как в строке [mem]. */
-        assert_eq!((2 * 256 * MESH_SLOT) >> 20, 1344);
+        /* Меши при 256 слотах и ОДНОМ наборе — 672 МиБ (было 1344 при двух
+         * банках, см. строку [mem]). */
+        assert_eq!((256 * MESH_SLOT) >> 20, 672);
     }
 }
