@@ -126,44 +126,65 @@ fn spam_shots_and_despawns_keep_slots_clean() {
     assert!(w.despawned() > 0, "деспавнов не было — сцена не та");
 }
 
-/// Раскол, который не влезает в пул тетов, раньше возвращал в `free_list`
-/// слот ЖИВОГО родителя (первая раскладка идёт в слот родителя, `k == 0`), и
-/// отказ повторялся на каждой следующей попытке: свободных слотов становилось
-/// больше, чем есть.
+/// Бюджет пула тетов: спавн сверх него ОТКАЗЫВАЕТ и возвращает слот, а раскол
+/// при заполненном пуле оставляет учёт слотов целым.
+///
+/// Раньше `spawn_tet` бюджет не проверял, и тест использовал именно это:
+/// заливал пул «мимо» и ждал отказа РАСКОЛА, на котором слот ЖИВОГО родителя
+/// попадал в `free_list` (bug free-slots). После фикса спавна сверх пула не
+/// бывает, поэтому отказ проверяется на спавне, а раскол — на инвариантах:
+/// сумма тетов осколков не больше тетов родителя, значит при пуле в пределах
+/// ёмкости бюджет раскола всегда есть (отказ раскола по бюджету недостижим).
 #[test]
-fn refused_split_does_not_release_live_parent_slot() {
+fn spawn_and_split_respect_tet_pool_budget() {
     let Some(mut w) = world("free_slots/split") else {
         return;
     };
     let big = TetBody::cube([0.0, 0.0, 0.0], 8, 1);
     let small = TetBody::cube([0.0, 0.0, 0.0], 2, 1);
-    let parent = TetBody::cube([0.0, 0.0, 0.0], 4, 1);
-    /* Заполняем мир так, чтобы у первого же осколка не было бюджета: он идёт
-     * в слот родителя, а родитель жив. */
-    fill_tets(&mut w, &big, &small, parent.tets.len() / 4);
-    let slot = w
-        .spawn_tet(&parent, [0.0, 3.0, 0.0], [0.0; 3], Kind::Target)
-        .expect("нет слота под родителя");
-    assert_clean(&w, "до раскола");
+    let cap = w.gpu.tets_capacity();
 
+    /* Родитель ставится ПЕРВЫМ: после фикса `spawn_tet` сверх пула не пускает. */
+    let slot = w
+        .spawn_tet(&small, [0.0, 3.0, 0.0], [0.0; 3], Kind::Target)
+        .expect("под маленького родителя место есть");
+
+    /* 1) Спавн сверх пула: отказ, слот возвращается, тело не рождается. */
+    fill_tets(&mut w, &big, &small, 0);
+    let used = w.tets_in_use();
+    assert!(used <= cap, "пул {used} уже больше ёмкости {cap}");
+    let refused_before = w.refused;
+    let (alive_before, free_before) = (w.alive_count(), w.free_slots());
+    assert!(
+        w.spawn_tet(&big, [0.0, 9.0, 0.0], [0.0; 3], Kind::Shard).is_none(),
+        "спавн сверх пула ({used} + {} > {cap}) обязан отказать",
+        big.tets.len()
+    );
+    assert_eq!(w.tets_in_use(), used, "отказ не должен занимать теты");
+    assert_eq!(w.alive_count(), alive_before);
+    assert_eq!(w.free_slots(), free_before, "слот обязан вернуться в оборот");
+    assert!(w.refused > refused_before, "отказ обязан попасть в счётчик");
+    assert_clean(&w, "после отказа спавна");
+
+    /* 2) Раскол при заполненном пуле: осколки влезают (их сумма не больше
+     * тетов родителя), учёт слотов обязан остаться целым. */
+    assert_clean(&w, "до раскола");
     let p = w.bodies[slot].pos;
-    let alive_before = w.alive_count();
     for k in 0..5 {
         w.split(slot, [p[0] as f32 + 0.1, p[1] as f32, p[2] as f32], 3000.0, 8);
-        assert_eq!(
-            w.alive_count(),
-            alive_before,
-            "[попытка {k}] отказ по бюджету не должен менять число живых"
-        );
         assert!(
             !w.free_list().contains(&slot),
-            "[попытка {k}] слот {slot} ЖИВОГО родителя попал в free-list: {:?}",
+            "[попытка {k}] слот {slot} живого тела попал в free-list: {:?}",
             w.free_list()
         );
         assert_clean(&w, &format!("после раскола {k}"));
+        /* `split` заменяет родителя осколком в его же слоте (k == 0), поэтому
+         * повторные попытки — уже по осколку; главное — учёт слотов цел. */
+        if !w.bodies[slot].alive {
+            break;
+        }
     }
-    assert!(w.bodies[slot].alive, "родитель обязан остаться живым");
-    assert_eq!(w.shards_made, 0, "осколки без бюджета пула создаваться не должны");
+    assert!(w.tets_in_use() <= cap, "пул {} > {cap}", w.tets_in_use());
 }
 
 /// Слот освобождается РОВНО ОДИН РАЗ: повторный деспавн не добавляет запись, а
