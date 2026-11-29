@@ -1488,3 +1488,69 @@ int vf_perf_read(vf_ctx *c, uint32_t back, float *ms, uint32_t *stage, int max,
     if (tick_ms) *tick_ms = (float)total * c->period_ms;
     return (int)out;
 }
+
+/* ---------------------------------------------------------------------------
+ * vf_mem_stats — РЕАЛЬНЫЙ расход памяти устройства, без догадок.
+ *
+ * Зачем: «сколько занял процесс» по своим формулам считает и Rust, но он не
+ * знает, что драйвер реально держит на устройстве и сколько остаётся
+ * композитору. VK_EXT_memory_budget отдаёт по каждому heap бюджет и
+ * использование ВСЕГО устройства (на RADV туда входит и KWin), а
+ * VkMemoryHeap::size — физический размер. Рядом печатается раскладка типов
+ * памяти по heap: по ней видно, куда уходят наши host-visible буферы (на
+ * дискретной карте это GTT, а не VRAM).
+ *
+ * Расширение НЕ включается при создании устройства — структура бюджета идёт
+ * pNext к vkGetPhysicalDeviceMemoryProperties2, и Mesa (RADV и lavapipe)
+ * заполняет её на физическом устройстве независимо от enable. Если драйвер
+ * вернул нули, has_budget = 0: это «бюджета нет», а не «бюджет ноль».
+ * ------------------------------------------------------------------------- */
+static int vf_has_device_ext(VkPhysicalDevice phys, const char *want) {
+    uint32_t n = 0;
+    if (vkEnumerateDeviceExtensionProperties(phys, NULL, &n, NULL) != VK_SUCCESS || !n) return 0;
+    VkExtensionProperties *list = calloc(n, sizeof(*list));
+    if (!list) return 0;
+    vkEnumerateDeviceExtensionProperties(phys, NULL, &n, list);
+    int found = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (strcmp(list[i].extensionName, want) == 0) { found = 1; break; }
+    }
+    free(list);
+    return found;
+}
+
+vf_status vf_mem_stats(vf_ctx *c, vf_mem_sample *out) {
+    if (!c || !out) return ERR(-1, "нет контекста или приёмника");
+    memset(out, 0, sizeof(*out));
+    VkPhysicalDeviceMemoryProperties mp;
+    int have_ext = vf_has_device_ext(c->phys, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (have_ext) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT b = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mp2 = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+        mp2.pNext = &b;
+        vkGetPhysicalDeviceMemoryProperties2(c->phys, &mp2);
+        mp = mp2.memoryProperties;
+        for (uint32_t h = 0; h < mp.memoryHeapCount && h < VF_MEM_MAX_HEAPS; h++) {
+            out->heaps[h].budget = b.heapBudget[h];
+            out->heaps[h].usage = b.heapUsage[h];
+            if (b.heapBudget[h] || b.heapUsage[h]) out->has_budget = 1;
+        }
+    } else {
+        vkGetPhysicalDeviceMemoryProperties(c->phys, &mp);
+    }
+    out->heap_count = mp.memoryHeapCount < VF_MEM_MAX_HEAPS ? mp.memoryHeapCount
+                                                            : VF_MEM_MAX_HEAPS;
+    for (uint32_t h = 0; h < out->heap_count; h++) {
+        out->heaps[h].size = mp.memoryHeaps[h].size;
+        out->heaps[h].flags = (uint32_t)mp.memoryHeaps[h].flags;
+    }
+    out->type_count = mp.memoryTypeCount < VF_MEM_MAX_TYPES ? mp.memoryTypeCount
+                                                            : VF_MEM_MAX_TYPES;
+    for (uint32_t t = 0; t < out->type_count; t++) {
+        out->type_heap[t] = mp.memoryTypes[t].heapIndex;
+        out->type_flags[t] = (uint32_t)mp.memoryTypes[t].propertyFlags;
+    }
+    return OK;
+}

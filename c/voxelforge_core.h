@@ -209,6 +209,33 @@ int vf_perf_on(vf_ctx *c);
 int vf_perf_read(vf_ctx *c, uint32_t back, float *ms, uint32_t *stage, int max,
                  float *tick_ms);
 
+/* --- реальный расход памяти устройства (замер, а не догадка) ---
+ *
+ * Заполняет бюджет и использование каждого heap из VK_EXT_memory_budget (если
+ * драйвер его отдаёт: has_budget = 0 — расширения/значений нет), физический
+ * размер heap и раскладку типов памяти по heap. Только чтение: ни аллокаций,
+ * ни изменений состояния. Звать можно в любой момент, в том числе из кадра. */
+#define VF_MEM_MAX_HEAPS 8
+#define VF_MEM_MAX_TYPES 32
+typedef struct {
+    uint64_t size;   /* VkMemoryHeap::size — физический размер */
+    uint64_t budget; /* heapBudget из VK_EXT_memory_budget, 0 — нет данных */
+    uint64_t usage;  /* heapUsage: занято ВСЕМ устройством, вкл. чужие процессы */
+    uint32_t flags;  /* VK_MEMORY_HEAP_DEVICE_LOCAL_BIT и прочее */
+    uint32_t pad;
+} vf_mem_heap;
+
+typedef struct {
+    uint32_t heap_count;
+    uint32_t type_count;
+    int32_t has_budget;                 /* 1 — budget/usage заполнены драйвером */
+    vf_mem_heap heaps[VF_MEM_MAX_HEAPS];
+    uint32_t type_heap[VF_MEM_MAX_TYPES];  /* тип памяти -> heap */
+    uint32_t type_flags[VF_MEM_MAX_TYPES]; /* VK_MEMORY_PROPERTY_* типа */
+} vf_mem_sample;
+
+vf_status vf_mem_stats(vf_ctx *c, vf_mem_sample *out);
+
 #ifdef __cplusplus
 }
 #endif
