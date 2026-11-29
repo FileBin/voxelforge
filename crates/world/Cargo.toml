@@ -43,3 +43,10 @@ required-features = ["live"]
 name = "vf-mem-probe"
 path = "src/bin/vf_mem.rs"
 required-features = ["live"]
+
+# Аудит банков кадра (две очереди): покрывает ли ожидание кадра последнюю
+# запись в банк, который он читает. Сценарий — спам выстрелами в пустоту.
+[[bin]]
+name = "vf-bank-audit"
+path = "src/bin/vf_bank_audit.rs"
+required-features = ["live"]
