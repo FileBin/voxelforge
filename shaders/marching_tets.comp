@@ -200,19 +200,6 @@ void emit_tri(uint slot, vec3 va, vec3 vb, vec3 vc, vec3 cen_in,
     put_tri(slot, at);
 }
 
-/* Подрешётка чётности по одной оси: наименьшее основание >= `lo` с чётностью
- * `s` (ячейка занимает узлы base..base+2, шаг 2). */
-int sub_base(int lo, int s) {
-    return lo + (((lo & 1) ^ s) != 0 ? 1 : 0);
-}
-
-/* Сколько ячеек даёт подрешётка сдвига `s` на отрезке узлов lo..hi. */
-int sub_bases(int lo, int hi, int s) {
-    int a = sub_base(lo, s);
-    int h = hi - (((hi & 1) ^ s) != 0 ? 1 : 0);
-    return h >= a ? (h - a) / 2 + 1 : 0;
-}
-
 void main() {
     /* ОКНО ДЕСКРИПТОРА: буферы вершин/индексов/команд связаны куском на
      * `chunk` слотов (иначе диапазон > maxStorageBufferRange, см.
@@ -230,86 +217,67 @@ void main() {
     ivec3 fhi = flo + dm - ivec3(1);
 
     uint k = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
-    ivec3 origin;
-    /* АДАПТИВНОЕ ПОКРЫТИЕ. Ячейка берёт углы с шагом 2 от основания, поэтому
-     * ОДНА чётность основания покрывает только два класса узлов из восьми
-     * (углы чёт-чёт-чёт и центр нечёт-нечёт-нечёт), и у тонкого поля (занятость
-     * 1–3 узла) поверхность ложится на неиспользуемый класс — «кружево с
-     * дырками». Тонким телам хост ставит бит 1 в `d.dims2.z` (решение по
-     * толщине поля, `sim::thin_field`) и включает бит 8 в `pc.hi.w`; марчер
-     * обходит ВОСЕМЬ подрешёток (сдвиг основания 0/1 по каждой оси), ячейки
-     * разных сдвигов не пересекаются, вместе они покрывают все классы.
-     * Толстые тела идут прежним путём — тот же код, бит в бит. */
-    bool adaptive = (uint(pc.hi.w) & 8u) != 0u && d.dims2.z != 0;
-    if (!adaptive) {
-        /* Ячейка занимает узлы base..base+2 — основание выравниваем по чётности,
-         * как на CPU, иначе крайние узлы прижаты и поверхность обрывается. */
-        ivec3 lo = flo + (ivec3(flo) & ivec3(1));
-        ivec3 hi = fhi - (ivec3(fhi) & ivec3(1));
-        ivec3 cells = max((hi - lo) / 2 + ivec3(1), ivec3(0));
-        uint total = uint(cells.x) * uint(cells.y) * uint(cells.z);
-        if (k >= total) return;
+    /* ПЛОТНОЕ ПОКРЫТИЕ. Куб из 8 углов с шагом 2 покрывает углы одного класса
+     * чётности и центр — 2 класса узлов из 8; на ТОНКОМ поле (занятость 1–3
+     * узла) поверхность ложится на неиспользуемый класс, и меш выходит
+     * «кружевом с дырками».
+     *
+     * Тонким телам хост ставит бит 1 в `d.dims2.z` и бит 8 в `pc.hi.w`, и
+     * марчер переходит на ШАГ 1: каждая ячейка — пара СОСЕДНИХ узлов по каждой
+     * оси, все классы чётности участвуют, ячейки соседние и НЕ перекрываются.
+     * Раньше здесь было восемь сдвинутых подрешёток шага 2: они покрывали те же
+     * классы, но ячейки РАЗНЫХ сдвигов занимают одно и то же место, и
+     * поверхность выходила двумя-тремя наложенными слоями (замер на осколке
+     * 40×40×8 мм: 194 → 958 треугольников, шероховатость 38° → 73°, объём
+     * ×5 против аналитики, 32% треугольников имели соседа с противоположной
+     * нормалью ближе пол-узла — «ёжики» на экране). Шаг 1 даёт ту же плотность
+     * покрытия БЕЗ дублей и вдвое мельче фасетку.
+     *
+     * Толстые тела идут прежним путём (шаг 2) — тот же код, бит в бит. */
+    bool fine = (uint(pc.hi.w) & 8u) != 0u && d.dims2.z != 0;
+    int cs = fine ? 1 : 2;
+    ivec3 lo = fine ? flo : ivec3(flo) + (ivec3(flo) & ivec3(1));
+    ivec3 hi = fine ? fhi : ivec3(fhi) - (ivec3(fhi) & ivec3(1));
+    /* Шаг 2 — основания выровнены по чётности (как было); шаг 1 — ячейка
+     * накрывает пару соседних узлов, последняя не выходит за `hi`. */
+    ivec3 nc = fine ? max(hi - lo, ivec3(0)) : max((hi - lo) / 2 + ivec3(1), ivec3(0));
+    uint total = uint(nc.x) * uint(nc.y) * uint(nc.z);
+    if (k >= total) return;
 
-        ivec3 cc = ivec3(int(k % uint(cells.x)),
-                         int((k / uint(cells.x)) % uint(cells.y)),
-                         int(k / (uint(cells.x) * uint(cells.y))));
-        origin = lo + cc * 2;
-    } else {
-        /* Раскладка k по сдвигам фиксированная: биты 0,1,2 — сдвиги x,y,z.
-         * Той же формулой хост считает потолок диспатча (`sim::adaptive_cells`).
-         * Числа ячеек держим ШЕСТЬЮ скалярами и выбираем тернарником, а не
-         * массивом: индексация локального массива переменной уводит его в
-         * приватную (scratch) память, и это замедляет ВЕСЬ шейдер, включая
-         * базовый путь толстых тел (замер: 0.81 → 3.21 мс на одном теле). */
-        int cx0 = sub_bases(flo.x, fhi.x, 0);
-        int cx1 = sub_bases(flo.x, fhi.x, 1);
-        int cy0 = sub_bases(flo.y, fhi.y, 0);
-        int cy1 = sub_bases(flo.y, fhi.y, 1);
-        int cz0 = sub_bases(flo.z, fhi.z, 0);
-        int cz1 = sub_bases(flo.z, fhi.z, 1);
-        uint total = 0u;
-        for (int sh = 0; sh < 8; sh++) {
-            uint nx = uint((sh & 1) == 0 ? cx0 : cx1);
-            uint ny = uint(((sh >> 1) & 1) == 0 ? cy0 : cy1);
-            uint nz = uint(((sh >> 2) & 1) == 0 ? cz0 : cz1);
-            total += nx * ny * nz;
-        }
-        if (k >= total) return;
-        uint acc = 0u;
-        origin = ivec3(flo);   /* не достижимо: k < total */
-        for (int sh = 0; sh < 8; sh++) {
-            int sx = sh & 1;
-            int sy = (sh >> 1) & 1;
-            int sz = (sh >> 2) & 1;
-            uint nx = uint(sx == 0 ? cx0 : cx1);
-            uint ny = uint(sy == 0 ? cy0 : cy1);
-            uint nz = uint(sz == 0 ? cz0 : cz1);
-            uint cnt = nx * ny * nz;
-            if (k < acc + cnt) {
-                uint c = k - acc;
-                ivec3 cc = ivec3(int(c % nx), int((c / nx) % ny),
-                                 int(c / (nx * ny)));
-                origin = ivec3(sub_base(flo.x, sx), sub_base(flo.y, sy),
-                               sub_base(flo.z, sz)) + cc * 2;
-                break;
-            }
-            acc += cnt;
-        }
-    }
+    ivec3 cc = ivec3(int(k % uint(nc.x)),
+                     int((k / uint(nc.x)) % uint(nc.y)),
+                     int(k / (uint(nc.x) * uint(nc.y))));
+    ivec3 origin = lo + cc * cs;
 
     /* 9 узлов ячейки: 8 углов + центр (индекс 8) */
     ivec3 nodes[9];
     float val[9];
     vec3 pos[9];
     for (int i = 0; i < 8; i++) {
-        nodes[i] = origin + ivec3(2 * (i & 1), 2 * ((i >> 1) & 1), 2 * ((i >> 2) & 1));
+        nodes[i] = origin + cs * ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+        val[i] = at_node(d, base, nodes[i]);
+        pos[i] = d.shift.xyz + vec3(nodes[i]) * d.step_pad.x;
     }
-    nodes[8] = origin + ivec3(1, 1, 1);
+    if (cs == 2) {
+        /* Центр ячейки шага 2 — сам узел поля. */
+        nodes[8] = origin + ivec3(1, 1, 1);
+        val[8] = at_node(d, base, nodes[8]);
+        pos[8] = d.shift.xyz + vec3(nodes[8]) * d.step_pad.x;
+    } else {
+        /* Центр ячейки шага 1 — НЕ узел поля. Поле марчер читает трилинейно,
+         * поэтому его значение в центре ячейки равно среднему восьми углов —
+         * так продолжается та же функция, а не подставляется чужой узел.
+         * Ключ ребра — УДВОЕННЫЕ координаты (нечётные): он не может совпасть с
+         * ключом узла-угла (чётные), и правило выбора диагонали остаётся
+         * каноническим. */
+        val[8] = 0.125 * (val[0] + val[1] + val[2] + val[3]
+                        + val[4] + val[5] + val[6] + val[7]);
+        nodes[8] = origin * 2 + ivec3(1, 1, 1);
+        pos[8] = d.shift.xyz + (vec3(origin) + vec3(0.5)) * d.step_pad.x;
+    }
     bool any_neg = false;
     bool any_pos = false;
     for (int i = 0; i < 9; i++) {
-        val[i] = at_node(d, base, nodes[i]);
-        pos[i] = d.shift.xyz + vec3(nodes[i]) * d.step_pad.x;
         if (val[i] < 0.0) any_neg = true; else any_pos = true;
     }
     if (!(any_neg && any_pos)) return;
