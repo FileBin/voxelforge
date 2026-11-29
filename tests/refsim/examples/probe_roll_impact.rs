@@ -19,6 +19,11 @@
 //   VF_SPEEDS=5,10,20,26   VF_MODE=roll|fly|both   VF_AIM=low|high|mid
 //   VF_DT=0.00625 VF_SUB=1 VF_IT=16 VF_SETTLE=400
 //   VF_TRACE=0 — только итог
+//   VF_VTRACE=1 — каждый такт: поза/скорость шара, ВСЕ контакты шара и цели,
+//                 кольцо событий раскола целиком, флаг сна цели
+//   VF_FRACTURE=1 — раскол включён (по умолчанию ВЫКЛЮЧЕН: с ним цель исчезает
+//                 посреди замера). Приёмка «раскалывается/нет» — с 1.
+//   VF_KIND=bullet|target — тип снаряда: в игре это Bullet (по умолчанию).
 use voxelforge_world::ccd::{quat_inv_rot, quat_rot};
 use voxelforge_world::live::{Kind, Live, LiveBody};
 use voxelforge_world::sim::{find_shaders, FRACTURE_ENERGY};
@@ -130,7 +135,7 @@ fn solid(b: &LiveBody) -> Option<Solid> {
     }
     /* Колонка (y, z) с максимумом занятых узлов вдоль x — прицел по x. */
     use std::collections::HashMap;
-    let mut col: HashMap<(i32, i32), (usize, f32, f32, f32)> = HashMap::new();
+    let mut col: HashMap<(i32, i32), (usize, f32, f32)> = HashMap::new();
     for z in 0..nz {
         for y in 0..ny {
             for x in 0..nx {
@@ -142,21 +147,20 @@ fn solid(b: &LiveBody) -> Option<Solid> {
                 let lw = quat_rot(q, [lx, 0.0, 0.0]);
                 let e = col
                     .entry(((f.lo[1] + y as i32), (f.lo[2] + z as i32)))
-                    .or_insert((0, f32::MAX, f32::MIN, 0.0));
+                    .or_insert((0, f32::MAX, f32::MIN));
                 e.0 += 1;
                 e.1 = e.1.min(lw[0]);
                 e.2 = e.2.max(lw[0]);
-                e.3 = e.3.min(v);
             }
         }
     }
-    let mut best = ((0, 0), (0usize, 0.0f32, 0.0f32, 0.0f32));
+    let mut best = ((0, 0), (0usize, 0.0f32, 0.0f32));
     for (k, v) in &col {
         if v.0 > best.1 .0 {
             best = (*k, *v);
         }
     }
-    let ((cy, cz), (_, cmin, cmax, cmin_v)) = best;
+    let ((cy, cz), (_, cmin, cmax)) = best;
     /* Нижняя полоса материала: сколько узлов и самое «глубокое» значение поля
      * (проверка гипотезы «поле подрезано полом»). */
     let y_lo_w = clo[1] + pos[1];
@@ -195,9 +199,38 @@ fn solid(b: &LiveBody) -> Option<Solid> {
     })
 }
 
+/// Мировой AABB по ТЕТАМ тела (для проверки «дорога пуста» и для ожидаемого
+/// габарита пары). Поле шире тетов на несколько шагов, поэтому габарит грубый —
+/// для коридора этого достаточно, он берётся с запасом.
+fn tet_aabb(b: &LiveBody) -> Option<([f32; 3], [f32; 3])> {
+    if b.tets.is_empty() {
+        return None;
+    }
+    let q = [b.quat[0] as f32, b.quat[1] as f32, b.quat[2] as f32, b.quat[3] as f32];
+    let pos = [b.pos[0] as f32, b.pos[1] as f32, b.pos[2] as f32];
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for t in &b.tets {
+        for k in 0..4 {
+            let v = [t.v[k].0 as f32, t.v[k].1 as f32, t.v[k].2 as f32];
+            let w = quat_rot(q, v);
+            for a in 0..3 {
+                lo[a] = lo[a].min(w[a] + pos[a]);
+                hi[a] = hi[a].max(w[a] + pos[a]);
+            }
+        }
+    }
+    Some((lo, hi))
+}
+
 fn main() {
     let sh = find_shaders(None).expect("нет SPIR-V (VF_SHADERS)");
     let envf = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let envb = |k: &str, d: bool| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v != "0" && !v.is_empty())
+            .unwrap_or(d)
+    };
     let speeds: Vec<f64> = std::env::var("VF_SPEEDS")
         .unwrap_or_else(|_| "5,10,20,26".into())
         .split(',')
@@ -217,6 +250,12 @@ fn main() {
         _ => vec!["low", "high"],
     };
     let trace = std::env::var("VF_TRACE").map(|v| v != "0").unwrap_or(true);
+    let vtrace = envb("VF_VTRACE", false);
+    let fracture = envb("VF_FRACTURE", false);
+    let kind = match std::env::var("VF_KIND").unwrap_or_else(|_| "bullet".into()).as_str() {
+        "target" | "body" => Kind::Target,
+        _ => Kind::Bullet,
+    };
     let settle: usize = std::env::var("VF_SETTLE").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
     let dt: f32 = envf("VF_DT", 0.00625);
     let sub: u32 = envf("VF_SUB", 1.0) as u32;
@@ -224,87 +263,109 @@ fn main() {
 
     println!(
         "порог раскола {FRACTURE_ENERGY} Дж · шар r {BALL_R} м, m {BALL_M} кг · \
-         dt {dt} · подшагов {sub} · итераций {it} · усадка {settle} тактов"
+         dt {dt} · подшагов {sub} · итераций {it} · усадка {settle} тактов · \
+         раскол {fracture} · снаряд {kind:?}"
     );
 
     for mode in &modes {
         for aim in &aims {
-            let mut w = Live::new(&sh);
-            w.set_fracture(false);
-            let alive0 = build_shards(&mut w);
-            let mut asleep = 0usize;
-            for t in 0..settle {
-                w.step(dt, sub, it);
-                if t % 100 == 99 {
-                    sync_mirror(&mut w);
-                    asleep = alive0
-                        .iter()
-                        .filter(|&&i| w.bodies[i].alive && w.mirror[i].misc[1] > 0.5)
-                        .count();
-                    if trace {
-                        println!(
-                            "  усадка {t:4}: живых {} · спят {asleep}/{}",
-                            alive0.iter().filter(|&&i| w.bodies[i].alive).count(),
-                            alive0.len()
-                        );
+            for &speed in &speeds {
+                /* Сцена заново на каждую скорость: прогон с расколом меняет кучу,
+                 * а нам нужны сравнимые числа. */
+                let mut w = Live::new(&sh);
+                w.set_fracture(fracture);
+                let alive0 = build_shards(&mut w);
+                let mut asleep = 0usize;
+                for t in 0..settle {
+                    w.step(dt, sub, it);
+                    if t % 100 == 99 {
+                        sync_mirror(&mut w);
+                        asleep = alive0
+                            .iter()
+                            .filter(|&&i| w.bodies[i].alive && w.mirror[i].misc[1] > 0.5)
+                            .count();
+                        if trace {
+                            println!(
+                                "  усадка {t:4}: живых {} · спят {asleep}/{}",
+                                alive0.iter().filter(|&&i| w.bodies[i].alive).count(),
+                                alive0.len()
+                            );
+                        }
                     }
                 }
-            }
-            sync_mirror(&mut w);
-            /* Цель — САМЫЙ ПРАВЫЙ осколок с материалом: дорога к нему пуста. */
-            let mut best: Option<(usize, Solid)> = None;
-            for &i in &alive0 {
-                if !w.bodies[i].alive || w.bodies[i].kind != Kind::Shard {
+                sync_mirror(&mut w);
+                /* Цель — САМЫЙ ПРАВЫЙ осколок с материалом: дорога к нему пуста. */
+                let mut best: Option<(usize, Solid)> = None;
+                for &i in &alive0 {
+                    if !w.bodies[i].alive || w.bodies[i].kind != Kind::Shard {
+                        continue;
+                    }
+                    let Some(s) = solid(&w.bodies[i]) else { continue };
+                    if s.nodes < 60 {
+                        continue;
+                    }
+                    if best.as_ref().map(|(_, b)| s.x_hi > b.x_hi).unwrap_or(true) {
+                        best = Some((i, s));
+                    }
+                }
+                let Some((target, s)) = best else {
+                    println!("{mode:5} {aim:4} {speed:5.1} · подходящего осколка нет");
                     continue;
-                }
-                let Some(s) = solid(&w.bodies[i]) else { continue };
-                if s.nodes < 60 {
-                    continue;
-                }
-                if best.as_ref().map(|(_, b)| s.x_hi > b.x_hi).unwrap_or(true) {
-                    best = Some((i, s));
-                }
-            }
-            let Some((target, s)) = best else {
-                println!("{mode:5} {aim:4} · подходящего осколка нет");
-                continue;
-            };
-            let h = s.y_hi - s.y_lo;
-            let frac = match *aim {
-                "low" => 0.15,
-                "high" => 0.85,
-                _ => 0.5,
-            };
-            let aim_y = s.y_lo + frac * h;
-            let slept0 = w.mirror[target].misc[1] > 0.5;
-            println!(
-                "\n{mode} · цель {aim} · осколок {target}: узлов {} (низ {:.0} %), \
-                 x [{:.3},{:.3}]· y [{:.3},{:.3}] · поле в низу ≥ {:.3} м · спит {slept0} · \
-                 масса {:.2} кг",
-                s.nodes,
-                100.0 * s.low_nodes as f32 / s.nodes.max(1) as f32,
-                s.x_lo,
-                s.x_hi,
-                s.y_lo,
-                s.y_hi,
-                s.low_neg_min,
-                w.bodies[target].mass
-            );
-            println!(
-                "  такт | шар x    y     vx     vy  | пол ост | оск n(x,y,z)        pen     | \
-                 vn     эн Дж  | порог | оск vx   сон | трещ"
-            );
-            if trace {}
-            for &speed in &speeds {
-                /* Поза и скорости — по обеим сторонам сцены заново. */
+                };
+                let h = s.y_hi - s.y_lo;
+                let frac = match *aim {
+                    "low" => 0.15,
+                    "high" => 0.85,
+                    _ => 0.5,
+                };
+                let aim_y = s.y_lo + frac * h;
+                let slept0 = w.mirror[target].misc[1] > 0.5;
                 let from_x = s.x_hi + 0.45;
                 let ball_y = if *mode == "roll" { BALL_R + 0.003 } else { aim_y };
+                /* Коридор подлёта: что ещё стоит на пути шара. */
+                let mut blockers: Vec<(usize, Kind, f32, f32)> = Vec::new();
+                for &i in &alive0 {
+                    if i == target || !w.bodies[i].alive {
+                        continue;
+                    }
+                    let Some((blo, bhi)) = tet_aabb(&w.bodies[i]) else { continue };
+                    let hit_x = bhi[0] > s.x_hi - 0.02 && blo[0] < from_x;
+                    let hit_y = bhi[1] > ball_y - BALL_R && blo[1] < ball_y + BALL_R;
+                    let hit_z = bhi[2] > s.aim[2] - BALL_R && blo[2] < s.aim[2] + BALL_R;
+                    if hit_x && hit_y && hit_z {
+                        blockers.push((i, w.bodies[i].kind, blo[0], bhi[0]));
+                    }
+                }
+                println!(
+                    "\n{mode} · цель {aim} · {speed:5.1} м/с · осколок {target}: узлов {} \
+                     (низ {:.0} %), x [{:.3},{:.3}]· y [{:.3},{:.3}] · поле в низу ≥ {:.3} м · \
+                     спит {slept0} · масса {:.2} кг · дорога {}",
+                    s.nodes,
+                    100.0 * s.low_nodes as f32 / s.nodes.max(1) as f32,
+                    s.x_lo,
+                    s.x_hi,
+                    s.y_lo,
+                    s.y_hi,
+                    s.low_neg_min,
+                    w.bodies[target].mass,
+                    if blockers.is_empty() {
+                        "чиста".to_string()
+                    } else {
+                        format!("занята {blockers:?}")
+                    }
+                );
+                if trace || vtrace {
+                    println!(
+                        "  такт | шар x    y     vx     vy  | пол ост | оск n(x,y,z)        pen     | \
+                         vn     эн Дж  | порог | оск vx   сон | трещ"
+                    );
+                }
                 let tb = TetBody::ball([0.0, 0.0, 0.0], BALL_R, 0);
                 let Some(slot) = w.spawn_tet(
                     &tb,
                     [from_x as f64, ball_y as f64, s.aim[2] as f64],
                     [-(speed), 0.0, 0.0],
-                    Kind::Target,
+                    kind,
                 ) else {
                     println!("{speed:5.1} · шар не создан");
                     continue;
@@ -317,7 +378,6 @@ fn main() {
                 sync_mirror(&mut w);
                 let cracks0 = w.cracks;
                 let tvel0 = w.bodies[target].vel;
-                let tmass = w.bodies[target].mass;
                 let slept_at_hit = w.mirror[target].misc[1] > 0.5;
 
                 let nsteps = 200usize.min(((0.60 / (speed as f32 * dt)) as usize) + 40);
@@ -325,6 +385,8 @@ fn main() {
                 let (mut max_vn, mut max_e) = (0.0f32, 0.0f32);
                 let mut hit = false;
                 let mut ring_e = 0.0f32;
+                let mut ring_n = 0usize;
+                let mut ccd_n = 0usize;
                 let mut woke = false;
                 for t in 0..nsteps {
                     let v0 = w.gpu.read_bodies();
@@ -350,7 +412,6 @@ fn main() {
                     } else {
                         1.0 / (1.0 / BALL_M as f32)
                     };
-                    let _ = tmass;
                     let b = &snap[slot];
                     let floor_n = cs[slot].iter().filter(|c| c.other < 0).count();
                     let mut hit_n = 0;
@@ -371,8 +432,10 @@ fn main() {
                         }
                     }
                     /* Цель может смотреть на шар своей половиной контакта. */
+                    let mut tgt_n = 0;
                     for c in &cs[target] {
                         if c.other == slot as i32 {
+                            tgt_n += 1;
                             let rel = [bvx - tvx, bvy - tvy, bvz - tvz];
                             let d =
                                 (rel[0] * c.n[0] + rel[1] * c.n[1] + rel[2] * c.n[2]).abs();
@@ -386,20 +449,24 @@ fn main() {
                     if floor_n > 0 {
                         floor_ticks += 1;
                     }
-                    if hit_n > 0 {
+                    if hit_n > 0 || tgt_n > 0 {
                         hit = true;
                         hit_ticks += 1;
                     }
                     let e = 0.5 * mu * vn * vn;
-                    if hit_n > 0 && e > max_e {
+                    if (hit_n > 0 || tgt_n > 0) && e > max_e {
                         max_e = e;
                         max_vn = vn;
                     }
                     let e_imp = imp.get(slot).map(|r| r[0]).unwrap_or(0.0);
                     for r in &ev {
+                        if r[3] > 0.0 {
+                            ccd_n += 1;
+                        }
                         if (r[1] as usize == slot && r[2] as i32 == target as i32)
                             || (r[1] as usize == target && r[2] as i32 == slot as i32)
                         {
+                            ring_n += 1;
                             ring_e = ring_e.max(r[0]);
                         }
                     }
@@ -407,8 +474,47 @@ fn main() {
                     if slept_at_hit && !asleep {
                         woke = true;
                     }
-                    if trace
-                        && (hit_n > 0 || e_imp > 0.0 || !ev.is_empty())
+                    if vtrace {
+                        let ball_cs: Vec<String> = cs[slot]
+                            .iter()
+                            .map(|c| {
+                                format!(
+                                    "{}:{:.3}({:.2},{:.2},{:.2})",
+                                    c.other, c.pen, c.n[0], c.n[1], c.n[2]
+                                )
+                            })
+                            .collect();
+                        let tgt_cs: Vec<i32> = cs[target].iter().map(|c| c.other).collect();
+                        let who: Vec<usize> = (0..cs.len())
+                            .filter(|&k| cs[k].iter().any(|c| c.other == slot as i32))
+                            .collect();
+                        let evs: Vec<String> = ev
+                            .iter()
+                            .map(|r| {
+                                format!("e{:.0}/{}/{}/{:.3}", r[0], r[1], r[2], r[3])
+                            })
+                            .collect();
+                        println!(
+                            "  {t:4} | b[{:.2},{:.2},{:.2}] v[{bvx:6.2},{bvy:6.2},{bvz:6.2}] im {:.3} \
+                             misc {:.2}/{:.2} | tgt sleep {:>3} v[{tvx:6.2},{tvy:6.2}] im {:.3} \
+                             misc {:.2}/{:.2} pos y {:.3} | к шар {:?} к цели {:?} кто {:?} | \
+                             ev {evs:?}",
+                            b.pos_r[0],
+                            b.pos_r[1],
+                            b.pos_r[2],
+                            b.vel_m[3],
+                            b.misc[0],
+                            b.misc[1],
+                            snap[target].pos_r[0],
+                            snap[target].vel_m[3],
+                            snap[target].misc[0],
+                            snap[target].misc[1],
+                            snap[target].pos_r[1],
+                            ball_cs,
+                            tgt_cs,
+                            who,
+                        );
+                    } else if trace && (hit_n > 0 || tgt_n > 0 || e_imp > 0.0 || !ev.is_empty())
                     {
                         println!(
                             "  {t:4} | {:6.3} {:5.3} {:6.2} {:6.2} | {floor_n:3} {hit_n:3} | \
@@ -438,17 +544,18 @@ fn main() {
                     + (tf.vel[1] - tvel0[1]).powi(2)
                     + (tf.vel[2] - tvel0[2]).powi(2))
                 .sqrt();
-                let field_here = field_at(tf, [tf.pos[0] as f32, tf.pos[1] as f32, tf.pos[2] as f32]);
+                let field_here =
+                    field_at(tf, [tf.pos[0] as f32, tf.pos[1] as f32, tf.pos[2] as f32]);
                 println!(
                     "  ИТОГ {mode} {aim} {speed:5.1} м/с: попадание {hit} · пол {floor_ticks} так · \
                      осколок {hit_ticks} так · vn max {max_vn:6.2} · энергия {max_e:8.1} Дж \
-                     (порог {FRACTURE_ENERGY}) · кольцо {ring_e:7.1} · спит был {slept_at_hit} · \
-                     проснулся {woke} · Δv {dv:5.2} · трещин {cracks} · поле в центре {:?}",
+                     (порог {FRACTURE_ENERGY}) · кольцо {ring_e:7.1} ({ring_n} соб) · ccd {ccd_n} · \
+                     спит был {slept_at_hit} · проснулся {woke} · Δv {dv:5.2} · трещин {cracks} · \
+                     поле в центре {:?}",
                     field_here.map(|v| (v * 1000.0).round() / 1000.0)
                 );
                 /* Шар — «на стоянку» (как неиспользуемые слоты в scene_plate):
-                 * вниз, скорость ноль, спит. Иначе он мешает следующей
-                 * скорости и живёт в куче. */
+                 * вниз, скорость ноль, спит. */
                 if let Some(mut g) = w.mirror.get(slot).copied() {
                     g.pos_r = [0.0, -400.0, 0.0, g.pos_r[3]];
                     g.vel_m = [0.0, 0.0, 0.0, g.vel_m[3]];
