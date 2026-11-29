@@ -62,3 +62,10 @@ path = "src/bin/vf_mesh_cost.rs"
 [[bin]]
 name = "vf-mesh-parity"
 path = "src/bin/vf_mesh_parity.rs"
+
+# Детализация МЕЛКИХ осколков: короткие поля (3–6 см, 6–10 узлов по оси) и
+# тонкие пластины — треугольники, площадь фасетки, отклонение от истинной
+# поверхности. Проба не зависит от правок марчинга: эталон аналитический.
+[[bin]]
+name = "vf-shard-detail"
+path = "src/bin/vf_shard_detail.rs"

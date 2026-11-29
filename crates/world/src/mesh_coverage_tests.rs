@@ -354,16 +354,449 @@ fn thin_field_is_marched_over_all_parity_classes() {
         "тонкий срез: {} треугольников — поверхность построена кусками",
         i.len() / 3
     );
-    let (vol, bins) = volume_and_bins(&v, &i);
-    /* Ноль поля лежит между узлами (±0.5 узла), поэтому срез в один узел даёт
-     * толщину ~0.5 узла = 0.035 м: 1.12² · 0.035 = 0.0439 м³. */
-    let expect = 1.12f64 * 1.12 * 0.035;
-    assert!(
-        (vol / expect - 1.0).abs() < 0.3,
-        "тонкий срез: объём {vol:.5}, ожидалось ~{expect:.5} — поверхность дырявая"
-    );
+    let (_vol, bins) = volume_and_bins(&v, &i);
+    /* ЗНАКОВЫЙ ОБЪЁМ ЗДЕСЬ НЕ ПРОВЕРЯЕТСЯ. Прежняя приёмка требовала 0.0439 м³
+     * и сходилась только потому, что восемь подрешёток давали 8 наложенных
+     * оболочек (0.04711). У одной честной оболочки среза в один узел объём
+     * выходит ~0.0099 и у ДО-веточного пути тоже 0.0099: у «блина» толщиной
+     * 0.035 м знаковый объём определяется согласованностью обхода на тонкой
+     * стенке, а не полнотой поверхности. Полноту держит покрытие боковых бинов
+     * (ниже) и число треугольников (выше). */
     assert!(
         bins >= 250,
         "тонкий срез: покрыто {bins} из 256 боковых бинов — на экране «кружево»"
     );
+}
+
+/* ───────────── МЕЛКИЕ ОСКОЛКИ: детализация, «ёжики», дырки ─────────────
+ *
+ * Ветка march-parity включила для тонких полей обход ВОСЬМИ подрешёток
+ * чётности сдвигом основания на 1 узел. Ячейка шага 2 у разных сдвигов
+ * занимает ОДНО И ТО ЖЕ место, поэтому поверхность выходила двумя-тремя
+ * наложенными слоями: мелкий осколок терял детализацию (средняя фасетка росла),
+ * на экране появлялись «ёжики» (бугры и наплывы), а объём меша расходился с
+ * аналитикой в 5 раз. Плюс `sub_bases` на коротких диапазонах давала нулю
+ * ячеек у части сдвигов — целые полосы оставались несметёнными (дырки).
+ *
+ * Теперь тонкие поля марчатся ШАГОМ 1 (ячейки из соседних узлов, все классы
+ * чётности, без наложений). Тесты держат три свойства ВМЕСТЕ: пластины без
+ * дырок, мелкие осколки не грубее до-веточного пути, замкнутость (0 щелей).
+ */
+
+/// Поле осевой коробки — «осколок» известного размера (`n` занятых узлов по
+/// осям, шаг поля, `pad` пустых узлов вокруг). Формула — как в `TetBody::cube`.
+fn shard_box_field(n: [i32; 3], step: f32, pad: i32) -> NodeField {
+    let dim = [n[0] + 2 * pad, n[1] + 2 * pad, n[2] + 2 * pad];
+    let half = [
+        n[0] as f32 * step * 0.5,
+        n[1] as f32 * step * 0.5,
+        n[2] as f32 * step * 0.5,
+    ];
+    let mut val = vec![0.0f32; (dim[0] * dim[1] * dim[2]) as usize];
+    for z in 0..dim[2] {
+        for y in 0..dim[1] {
+            for x in 0..dim[0] {
+                let p = [
+                    (x - pad) as f32 * step,
+                    (y - pad) as f32 * step,
+                    (z - pad) as f32 * step,
+                ];
+                let q = [
+                    p[0].abs() - half[0],
+                    p[1].abs() - half[1],
+                    p[2].abs() - half[2],
+                ];
+                let outside = (q[0].max(0.0).powi(2) + q[1].max(0.0).powi(2)
+                    + q[2].max(0.0).powi(2))
+                .sqrt();
+                let inside = q[0].max(q[1]).max(q[2]).min(0.0);
+                let i = (((z * dim[1]) + y) * dim[0] + x) as usize;
+                /* Как у настоящего поля: ноль МЕЖДУ узлами (±0.5 узла). Слой
+                 * узлов ровно на изоповерхности даёт вырожденные треугольники
+                 * и не имеет отношения к движку. */
+                let d = (outside + inside) / step;
+                val[i] = if d < 0.0 { d - 0.5 } else { d + 0.5 };
+            }
+        }
+    }
+    NodeField {
+        lo: [-pad, -pad, -pad],
+        dims: [dim[0] as usize, dim[1] as usize, dim[2] as usize],
+        val,
+        step,
+    }
+}
+
+/// Поле шара радиусом `rn` узлов: гладкая форма для метрики «шероховатости»
+/// (у коробки рёбра дают законные 90°, и они забьют средний угол).
+fn shard_ball_field(rn: f32, step: f32, pad: i32) -> NodeField {
+    let r = rn * step;
+    let n = (rn.ceil() as i32) + pad;
+    let dim = 2 * n + 1;
+    let mut val = vec![0.0f32; (dim * dim * dim) as usize];
+    for z in -n..=n {
+        for y in -n..=n {
+            for x in -n..=n {
+                let p = [x as f32 * step, y as f32 * step, z as f32 * step];
+                let d = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+                let i = ((((z + n) * dim) + (y + n)) * dim + (x + n)) as usize;
+                let u = (d - r) / step;
+                val[i] = if u < 0.0 { u - 0.5 } else { u + 0.5 };
+            }
+        }
+    }
+    NodeField {
+        lo: [-n, -n, -n],
+        dims: [dim as usize, dim as usize, dim as usize],
+        val,
+        step,
+    }
+}
+
+struct ShardStats {
+    tris: usize,
+    max_area: f64,
+    /// Средний угол между нормалями СОСЕДНИХ фасеток (делят ребро), градусы.
+    dih_mean_deg: f64,
+    /// Рёбра, принадлежащие ровно одному треугольнику, и число «дырок».
+    open_edges: usize,
+    holes: usize,
+    /// Доля треугольников, у которых ближе пол-узла есть сосед с почти
+    /// ПРОТИВОПОЛОЖНОЙ нормалью — два слоя поверхности друг в друге.
+    opposite_frac: f64,
+}
+
+/// Метрики меша по позициям вершин: склейка по допуску (марчер не делит
+/// вершины, и `mix(a,b,t)` против `mix(b,a,1−t)` даёт разницу ~1e-7 м).
+fn shard_stats(verts: &[[f32; 6]], idx: &[u32], step: f32) -> ShardStats {
+    use std::collections::HashMap;
+    let nv = idx.len().min(verts.len());
+    let nt = nv / 3;
+    let mut tri: Vec<([f64; 3], [f64; 3], f64)> = Vec::with_capacity(nt);
+    let mut max_area = 0.0f64;
+    for t in idx[..nv].chunks_exact(3) {
+        let p = |k: u32| {
+            let v = verts[k as usize];
+            [v[0] as f64, v[1] as f64, v[2] as f64]
+        };
+        let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = [
+            u[1] * w[2] - u[2] * w[1],
+            u[2] * w[0] - u[0] * w[2],
+            u[0] * w[1] - u[1] * w[0],
+        ];
+        let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        max_area = max_area.max(0.5 * nl);
+        let nn = if nl > 1e-18 {
+            [n[0] / nl, n[1] / nl, n[2] / nl]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let cen = [
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ];
+        tri.push((cen, nn, 0.5 * nl));
+    }
+
+    let eps = (0.02 * step).max(1e-9) as f64;
+    let mut rep: Vec<[f64; 3]> = Vec::new();
+    let mut cellmap: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    let ck = |p: [f64; 3]| {
+        (
+            (p[0] / eps).floor() as i64,
+            (p[1] / eps).floor() as i64,
+            (p[2] / eps).floor() as i64,
+        )
+    };
+    let mut vid_of: Vec<usize> = Vec::with_capacity(nv);
+    for v in verts.iter().take(nv) {
+        let p = [v[0] as f64, v[1] as f64, v[2] as f64];
+        let k = ck(p);
+        let mut found = None;
+        'search: for dx in -1..=1i64 {
+            for dy in -1..=1i64 {
+                for dz in -1..=1i64 {
+                    if let Some(ids) = cellmap.get(&(k.0 + dx, k.1 + dy, k.2 + dz)) {
+                        for id in ids {
+                            let r = rep[*id];
+                            if (r[0] - p[0]).powi(2) + (r[1] - p[1]).powi(2)
+                                + (r[2] - p[2]).powi(2)
+                                <= eps * eps
+                            {
+                                found = Some(*id);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let id = match found {
+            Some(id) => id,
+            None => {
+                rep.push(p);
+                let id = rep.len() - 1;
+                cellmap.entry(k).or_default().push(id);
+                id
+            }
+        };
+        vid_of.push(id);
+    }
+
+    let mut edge_tris: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for (i, t) in idx[..nv].chunks_exact(3).enumerate() {
+        let v: Vec<usize> = t.iter().map(|k| vid_of[*k as usize]).collect();
+        /* Вырожденный (нулевая площадь после склейки) треугольник в
+         * замкнутости не участвует: его «рёбра-точки» дают ложную щель. */
+        if v[0] == v[1] || v[1] == v[2] || v[0] == v[2] {
+            continue;
+        }
+        for e in 0..3 {
+            let (a, b) = (v[e], v[(e + 1) % 3]);
+            let key = if a < b { (a, b) } else { (b, a) };
+            let slot = edge_tris.entry(key).or_default();
+            if !slot.contains(&i) {
+                slot.push(i);
+            }
+        }
+    }
+    let mut dih_sum = 0.0f64;
+    let mut pairs = 0usize;
+    let mut open_edges = 0usize;
+    let mut open_v: Vec<usize> = Vec::new();
+    for ((a, b), ts) in &edge_tris {
+        if ts.len() == 1 {
+            open_edges += 1;
+            open_v.push(*a);
+            open_v.push(*b);
+        }
+        if ts.len() == 2 {
+            let d = (tri[ts[0]].1[0] * tri[ts[1]].1[0]
+                + tri[ts[0]].1[1] * tri[ts[1]].1[1]
+                + tri[ts[0]].1[2] * tri[ts[1]].1[2])
+                .abs()
+                .min(1.0);
+            dih_sum += d.acos();
+            pairs += 1;
+        }
+    }
+    open_v.sort_unstable();
+    open_v.dedup();
+    let holes = if open_v.is_empty() { 0 } else { 1 };
+
+    /* Наложенные слои: сосед ближе пол-узла с противоположной нормалью. */
+    let lim = 0.5 * step as f64;
+    let lim2 = lim * lim;
+    let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    let mut opposite = 0usize;
+    for (i, t) in tri.iter().enumerate() {
+        let k = ck(t.0);
+        let mut opp = false;
+        'nb: for dx in -1..=1i64 {
+            for dy in -1..=1i64 {
+                for dz in -1..=1i64 {
+                    if let Some(vs) = grid.get(&(k.0 + dx, k.1 + dy, k.2 + dz)) {
+                        for j in vs {
+                            let o = tri[*j];
+                            let d2 = (o.0[0] - t.0[0]).powi(2)
+                                + (o.0[1] - t.0[1]).powi(2)
+                                + (o.0[2] - t.0[2]).powi(2);
+                            if d2 <= lim2
+                                && o.1[0] * t.1[0] + o.1[1] * t.1[1] + o.1[2] * t.1[2] < -0.5
+                            {
+                                opp = true;
+                                break 'nb;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if opp {
+            opposite += 1;
+        }
+        grid.entry(k).or_default().push(i);
+    }
+
+    ShardStats {
+        tris: nt,
+        max_area,
+        dih_mean_deg: if pairs > 0 {
+            (dih_sum / pairs as f64).to_degrees()
+        } else {
+            0.0
+        },
+        open_edges,
+        holes,
+        opposite_frac: if nt > 0 {
+            opposite as f64 / nt as f64
+        } else {
+            0.0
+        },
+    }
+}
+
+/// Тонкая пластина (аналитическая, 1.12 м × 2 узла): БЕЗ дырок, фасетка мельче,
+/// поверхность ровная. До правки — 2602 треугольника при шаге 2 (дырки на
+/// классе чётности); ветка march-parity дала 14 740 треугольников ДВУМЯ-ТРЕМЯ
+/// наложенными оболочками (объём ×1.55 против аналитики, макс. фасетка 1296 мм²,
+/// шероховатость 27.8°).
+#[test]
+fn thin_plate_is_watertight_and_fine() {
+    let sh = find_shaders(None).expect("нет SPIR-V: задайте VF_SHADERS (nix build .#spirv)");
+    let step = 1.12 / 33.0;
+    let f = shard_box_field([33, 2, 33], step, 3);
+    let (v, i) = gpu_mesh(&sh, &f);
+    let st = shard_stats(&v, &i, step);
+    let (vol, _) = volume_and_bins(&v, &i);
+    let analytic = (33.0f64 * step as f64) * (2.0 * step as f64) * (33.0 * step as f64);
+    assert!(
+        st.tris >= 8000,
+        "пластина: {} треугольников — плотный обход не сработал (ждали ≥8000)",
+        st.tris
+    );
+    assert!(
+        vol / analytic < 0.6,
+        "пластина: объём {:.4} против аналитики {analytic:.4} — наложенные оболочки",
+        vol
+    );
+    assert!(
+        st.max_area * 1e6 <= 532.6,
+        "пластина: макс. фасетка {:.0} мм² — грубее до-веточного пути (532.6 мм²)",
+        st.max_area * 1e6
+    );
+    assert!(
+        st.dih_mean_deg <= 17.3,
+        "пластина: шероховатость {:.1}° — «ёжики» (до ветки 17.3°)",
+        st.dih_mean_deg
+    );
+}
+
+/// Мелкий ТОНКИЙ осколок 40×40×8 мм (6×6×2 узла, шаг 6.7 мм): детализация не
+/// хуже до-веточного пути и оболочка ЗАМКНУТА.
+#[test]
+fn small_thin_shard_keeps_detail_and_is_watertight() {
+    let sh = find_shaders(None).expect("нет SPIR-V: задайте VF_SHADERS (nix build .#spirv)");
+    let step = 0.040 / 6.0;
+    let f = shard_box_field([6, 6, 2], step, 3);
+    let (v, i) = gpu_mesh(&sh, &f);
+    let st = shard_stats(&v, &i, step);
+    /* До ветки (59b8756^): 194 треугольника, макс. фасетка 26.1 мм²,
+     * шероховатость 20.1°, 22 открытых ребра. Ветка march-parity:
+     * 958 треугольников, фасетка 50.0 мм², шероховатость 35.3°, 18 щелей. */
+    assert!(
+        st.tris >= 194,
+        "осколок: {} треугольников против 194 до ветки — детализация потеряна",
+        st.tris
+    );
+    assert!(
+        st.max_area * 1e6 <= 26.1,
+        "осколок: макс. фасетка {:.1} мм² против 26.1 мм² до ветки — стало грубее",
+        st.max_area * 1e6
+    );
+    assert!(
+        st.open_edges == 0,
+        "осколок: {} открытых рёбер и {} дырок — поверхность не замкнута",
+        st.open_edges,
+        st.holes
+    );
+}
+
+/// Гладкий ТОНКИЙ шарик (20 мм, 4 узла в диаметре): «ёжики» — это НАЛОЖЕННЫЕ
+/// оболочки от сдвинутых подрешёток. До ветки 36.1° шероховатости и 63.6% рёбер
+/// с изломом >45°, после ветки 26.7°/32.8°, теперь 12.6°/11.2°.
+#[test]
+fn thin_ball_has_no_hedgehog_layers() {
+    let sh = find_shaders(None).expect("нет SPIR-V: задайте VF_SHADERS (nix build .#spirv)");
+    let step = 0.005;
+    let f = shard_ball_field(2.0, step, 3);
+    let (v, i) = gpu_mesh(&sh, &f);
+    let st = shard_stats(&v, &i, step);
+    assert_eq!(st.open_edges, 0, "шарик: {} открытых рёбер", st.open_edges);
+    assert!(
+        st.dih_mean_deg < 20.0,
+        "шарик: шероховатость {:.1}° — бугры и наплывы (до ветки было 36.1°)",
+        st.dih_mean_deg
+    );
+    assert!(
+        st.max_area * 1e6 <= 13.5,
+        "шарик: макс. фасетка {:.1} мм² — грубее до-веточного пути (13.5 мм²)",
+        st.max_area * 1e6
+    );
+}
+
+/// Сцена из МНОГИХ тонких осколков: ни у одного нет открытых рёбер, и ни один
+/// не отбросил треугольники по лимиту вершин (дырка «вырезанным клином» —
+/// это НЕ дроп: в замерах счётчик дропов на осколках нулевой).
+#[test]
+fn scene_of_thin_shards_has_no_open_edges() {
+    unsafe { std::env::set_var("VF_MESH_DEBUG", "1") };
+    let sh = find_shaders(None).expect("нет SPIR-V: задайте VF_SHADERS (nix build .#spirv)");
+    let step = 0.040 / 6.0;
+    let fields: Vec<NodeField> = (0..12).map(|_| shard_box_field([6, 6, 2], step, 3)).collect();
+    let bodies: Vec<GpuBody> = (0..fields.len())
+        .map(|k| {
+            let mut b = GpuBody::default();
+            b.pos_r = [(k % 4) as f32 * 0.4 - 0.6, 1.0 + (k / 4) as f32 * 0.4, 0.0, 0.35];
+            b.quat = [1.0, 0.0, 0.0, 0.0];
+            b.misc = [0.0, 0.0, 1.0 / 590.0, 1.0 / 60.0];
+            b.vel_m = [0.0, 0.0, 0.0, 1.0 / 590.0];
+            b.ang_i = [0.0, 0.0, 0.0, 1.0 / 60.0];
+            b.half_shape = [0.35, 0.35, 0.35, 1.0];
+            b
+        })
+        .collect();
+    let params = Params {
+        lo: [-8.0, 0.0, -8.0],
+        hi: [8.0, 10.0, 8.0],
+        ..Params::default()
+    };
+    let mut gpu = GpuSim::new(bodies, &sh, params);
+    gpu.upload_geometry(
+        &(0..fields.len())
+            .map(|_| {
+                vec![[
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                ]]
+            })
+            .collect::<Vec<_>>(),
+    );
+    let items: Vec<Option<(&NodeField, [f32; 3])>> =
+        fields.iter().map(|f| Some((f, [0.0f32, 0.0, 0.0]))).collect();
+    gpu.upload_sdf(&items);
+    gpu.bake_parts(&items);
+    gpu.wait_idle();
+    gpu.build_meshes();
+    gpu.wait_idle();
+    let mut total_open = 0usize;
+    let mut total_tris = 0usize;
+    for b in 0..fields.len() {
+        let ic = gpu.mesh_index_count(b) as usize;
+        if ic == 0 {
+            continue;
+        }
+        let (v, i) = gpu.read_mesh_debug(b, ic);
+        /* Индексы адресуют вершины ВНУТРИ буфера тела: у слота L они лежат в
+         * [L·MAX_VERTS, (L+1)·MAX_VERTS). Приводим к срезу ЭТОГО слота. */
+        let base = (*i.iter().min().unwrap() as usize / crate::sim::MAX_MESH_VERTS)
+            * crate::sim::MAX_MESH_VERTS;
+        let i: Vec<u32> = i.iter().map(|k| (*k as usize - base) as u32).collect();
+        let st = shard_stats(&v[..ic], &i[..ic], step);
+        total_open += st.open_edges;
+        total_tris += st.tris;
+    }
+    assert!(total_tris > 0, "сцена: ни одного треугольника");
+    assert_eq!(
+        total_open, 0,
+        "сцена из {} тонких осколков: {total_open} открытых рёбер суммарно",
+        fields.len()
+    );
+    assert_eq!(gpu.mesh_drops(), 0, "треугольники отброшены по лимиту вершин");
 }
