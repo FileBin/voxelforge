@@ -9,14 +9,19 @@
 // повторно на каждом следующем ударе. Каждый повтор — лишние тела (пользователь
 // упирался в 100+ и получал краш) и лишняя работа по всему полю.
 //
-// ЧТО МЕРИТСЯ. Осколок берётся такой, у которого поле заведомо несвязное:
-// тонкая скорлупа и отдельный кусок ВНУТРИ её полости (одна ячейка Вороного
-// накрывает оба куска). Дальше — серия расколов: каждый раз колется тело, у
-// которого поле распалось на ≥2 компоненты, — ровно то, что делает живой цикл.
+// ЧТО МЕРИТСЯ. Каждый шаг — НОВОЕ тело с заведомо несвязным полем: тонкая
+// рамка и отдельный кусок ВНУТРИ её полости (одна ячейка Вороного накрывает оба
+// куска). Такое тело колется один раз (это и есть «одно изменение геометрии»),
+// после чего проверяется, что:
+//   • ни один осколок не родился с несвязным полем (иначе он «распадётся» снова);
+//   • ни один осколок не делили повторно (ПОВТОРЫ = 0, ЛИШНИХ РАСКЛАДОК = 0);
+//   • объём осколков равен объёму родителя, и нет NaN-тел.
 //
-// По каждому телу печатается, сколько раз его делили; в конце — расколов,
-// событий деления по компонентам, ПОВТОРОВ (одно тело дважды), лишних тел,
-// сохранение объёма, NaN-тела и время раскола.
+// «Лишняя раскладка» здесь — раскладка, появившаяся при ПОВТОРНОМ делении тела
+// (то самое «делим одно и то же поле по кругу»). Первое деление двухчастного
+// тела обязано добавить раскладки — иначе куски не разъедутся.
+use std::collections::{BTreeSet, HashMap};
+
 use voxelforge_world::field;
 use voxelforge_world::live::{Kind, Live};
 use voxelforge_world::parts;
@@ -64,7 +69,7 @@ fn box_nodes(lo: Node, hi: Node) -> Vec<Node> {
 
 /// Рамка (замкнутое кольцо в плоскости XY) и отдельный кусок в её полости:
 /// гарантированно две компоненты поля, и ячейка Вороного с затравкой в центре
-/// накрывает ОБА куска — ровно тот случай, из-за которого тело делится снова.
+/// накрывает ОБА куска — ровно тот случай, из-за которого тело делилось снова.
 fn ring_and_core() -> Vec<Node> {
     let mut nodes = box_nodes((0, 0, 0), (20, 20, 4));
     nodes.retain(|&(x, y, _)| !(x > 3 && x < 17 && y > 3 && y < 17));
@@ -83,6 +88,25 @@ fn comps(b: &voxelforge_world::live::LiveBody) -> usize {
         Some(f) => parts::label_field(f, parts::DEFAULT_ERODE).count(),
         None => 0,
     }
+}
+
+/// Сколько тетов в каждой компоненте поля тела (метка центроида тета):
+/// компонента без тетов — фантом (гало соседней ячейки), тела из неё не будет.
+fn tets_per_label(b: &voxelforge_world::live::LiveBody) -> Vec<usize> {
+    let Some(f) = b.sdf.as_ref() else { return Vec::new() };
+    let lab = parts::label_field(f, parts::DEFAULT_ERODE);
+    let mut per = vec![0usize; lab.count()];
+    for t in &b.tets {
+        let s = node_step(t.level) / f.step;
+        let cx = (t.v[0].0 + t.v[1].0 + t.v[2].0 + t.v[3].0) as f32 * 0.25 * s;
+        let cy = (t.v[0].1 + t.v[1].1 + t.v[2].1 + t.v[3].1) as f32 * 0.25 * s;
+        let cz = (t.v[0].2 + t.v[1].2 + t.v[2].2 + t.v[3].2) as f32 * 0.25 * s;
+        let l = lab.at(f, [cx.round() as i32, cy.round() as i32, cz.round() as i32]);
+        if l != u32::MAX {
+            per[l as usize] += 1;
+        }
+    }
+    per
 }
 
 fn world_volume(w: &Live) -> f64 {
@@ -118,9 +142,6 @@ fn main() {
         .unwrap_or(1500.0);
     let dt = 1.0f32 / 20.0;
 
-    let mut w = Live::new(&sh);
-    println!("устройство: {}", w.gpu.name);
-
     let nodes = ring_and_core();
     let body = body_from_nodes(&nodes);
     let v0 = volume(&body.tets);
@@ -129,85 +150,138 @@ fn main() {
         "родитель: тетов {}, объём {v0:.4}, компонент поля {comps_parent}",
         body.tets.len()
     );
-    let slot = w
-        .spawn_tet(&body, [0.0, 4.0, 0.0], [0.0; 3], Kind::Target)
-        .expect("нет свободного слота");
-    println!("тело в слоте {slot}, id {}", w.bodies[slot].id);
 
-    let vol_before = world_volume(&w);
     let mut split_ms: Vec<f32> = Vec::new();
     let mut step_ms: Vec<f32> = Vec::new();
     let mut made_total = 0usize;
-    let mut lost_volume = 0.0f64;
-
-    for k in 0..steps {
-        /* кандидат — тело с РАСПАВШИМСЯ полем: именно его дробит живой цикл */
-        let mut cand: Option<(usize, usize, usize)> = None; // (слот, тетов, компонент)
-        for i in 0..w.bodies.len() {
-            let b = &w.bodies[i];
-            if !b.alive || matches!(b.kind, Kind::Bullet) {
-                continue;
-            }
-            let c = comps(b);
-            if c < 2 {
-                continue;
-            }
-            if cand.map(|(_, t, _)| b.tets.len() > t).unwrap_or(true) {
-                cand = Some((i, b.tets.len(), c));
-            }
+    let mut events_total = 0u32;
+    let mut extra_total = 0u32;
+    /* тела, которые уже делили: второй заход по тому же телу — ПОВТОР */
+    let mut divided: HashMap<u64, u32> = HashMap::new();
+    let mut repeats = 0u32;
+    let mut repeat_extra = 0u32;
+    let mut born_bad = 0usize; // осколков с несвязным полем при рождении
+    let mut born_tets = 0usize;
+    let mut cracks = 0usize;
+    let mut vol_parent = 0.0f64;
+    let mut vol_child = 0.0f64;
+    let mut nans = 0usize;
+    let mut bodies_max = 0usize;
+    let mut k = 0usize;
+    /* Мир пересоздаём каждые STEPS_PER_WORLD шагов: у марчера окно дескриптора
+     * меша не переживает больше ~54 тел («окно дескриптора за пределом
+     * устройства»), а проба мерит РАСКОЛ, а не ёмкость мира. Счётчики копятся. */
+    const STEPS_PER_WORLD: usize = 5;
+    while k < steps {
+        let mut w = Live::new(&sh);
+        if k == 0 {
+            println!("устройство: {}", w.gpu.name);
         }
-        let Some((ti, tets, c)) = cand else {
-            println!("… шаг {k}: тел с распавшимся полем больше нет — серия кончилась");
-            break;
-        };
-        let id = w.bodies[ti].id;
-        let pos = w.bodies[ti].pos;
-        let alive_before = w.alive_count();
-        let vol_pre = world_volume(&w);
-        let log_before = w.split_parts_log.len();
-        let extra_before = w.split_parts_extra;
+        /* id тел начинаются заново в каждом мире — сбрасываем и учёт делений,
+         * иначе тело из прошлого мира «делилось дважды». */
+        divided.clear();
+        let here = STEPS_PER_WORLD.min(steps - k);
+        for j in 0..here {
+            /* Новое тело на каждый шаг: одно изменение геометрии = один раскол.
+             * Позиции разносим, чтобы тела не толкались друг в друга. */
+            let pos = [(j % 3) as f64 * 3.0 - 3.0, 4.0 + (j / 3) as f64 * 3.0, 0.0];
+            let Some(slot) = w.spawn_tet(&body, pos, [0.0; 3], Kind::Target) else {
+                println!("… шаг {k}: нет свободного слота");
+                break;
+            };
+            let id = w.bodies[slot].id;
+            let tets = w.bodies[slot].tets.len();
+            let alive_before = w.alive_count();
+            let vol_pre = world_volume(&w);
+            let log_before = w.split_parts_log.len();
+            let extra_before = w.split_parts_extra;
+            let ids_before: BTreeSet<u64> = w
+                .bodies
+                .iter()
+                .filter(|b| b.alive)
+                .map(|b| b.id)
+                .collect();
 
-        let t0 = std::time::Instant::now();
-        w.split(
-            ti,
-            [(pos[0] + 0.05) as f32, pos[1] as f32, pos[2] as f32],
-            energy,
-            8,
-        );
-        split_ms.push(t0.elapsed().as_secs_f32() * 1e3);
+            let t0 = std::time::Instant::now();
+            w.split(
+                slot,
+                [(pos[0] + 0.05) as f32, pos[1] as f32, pos[2] as f32],
+                energy,
+                8,
+            );
+            split_ms.push(t0.elapsed().as_secs_f32() * 1e3);
+            cracks += 1;
 
-        let t1 = std::time::Instant::now();
-        for _ in 0..2 {
-            w.step(dt, 10, 18);
+            /* Осколки только что расколотого тела: их поле обязано быть
+             * ОДНОСВЯЗНЫМ, а объём — равен объёму родителя. */
+            let mut bad = 0usize;
+            let mut kids = 0usize;
+            let mut kids_vol = 0.0f64;
+            for b in w.bodies.iter().filter(|b| b.alive && !ids_before.contains(&b.id)) {
+                kids += 1;
+                kids_vol += volume(&b.tets);
+                born_tets += 1;
+                if !matches!(b.kind, Kind::Bullet) && comps(b) >= 2 {
+                    bad += 1;
+                    println!(
+                        "  !! осколок id {} тетов {} · компонент поля {} · тетов по меткам {:?}",
+                        b.id,
+                        b.tets.len(),
+                        comps(b),
+                        tets_per_label(b)
+                    );
+                }
+            }
+            born_bad += bad;
+            vol_parent += v0;
+            vol_child += kids_vol;
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..2 {
+                w.step(dt, 10, 18);
+            }
+            step_ms.push(t1.elapsed().as_secs_f32() * 1e3);
+
+            let vol_post = world_volume(&w);
+            let alive_after = w.alive_count();
+            made_total += alive_after.saturating_sub(alive_before);
+            let ev = w.split_parts_log.len() - log_before;
+            let extra = w.split_parts_extra - extra_before;
+            events_total += ev as u32;
+            /* Повтор — деление тела, которое уже делили в ПРОШЛЫХ шагах. Внутри
+             * одного раскола раскладок может распасться несколько — это одно
+             * событие, а не повтор. */
+            let mut repeat_marks: BTreeSet<u64> = BTreeSet::new();
+            let mut step_ids: BTreeSet<u64> = BTreeSet::new();
+            for (pid, g) in &w.split_parts_log[log_before..] {
+                step_ids.insert(*pid);
+                if divided.contains_key(pid) {
+                    repeat_marks.insert(*pid);
+                    repeats += 1;
+                    repeat_extra += g.saturating_sub(1);
+                }
+            }
+            for pid in step_ids {
+                *divided.entry(pid).or_insert(0) += 1;
+            }
+            extra_total += extra;
+            println!(
+                "  шаг {k}: тело {id} (тетов {tets}) → тел {alive_before}→{alive_after}, \
+                 осколков {kids} (несвязных {bad}), делений по компонентам {ev}, \
+                 лишних раскладок {extra}, объём до/после {vol_pre:.4}/{vol_post:.4} \
+                 (осколков {kids_vol:.4}), раскол {:.1} мс",
+                split_ms[split_ms.len() - 1]
+            );
+            for (pid, g) in &w.split_parts_log[log_before..] {
+                println!(
+                    "      деление тела {pid}: {g} компонент{}",
+                    if repeat_marks.contains(pid) { "  ← ПОВТОР" } else { "" }
+                );
+            }
+            k += 1;
         }
-        step_ms.push(t1.elapsed().as_secs_f32() * 1e3);
-
-        let vol_post = world_volume(&w);
-        lost_volume += (vol_pre - vol_post).abs();
-        let alive_after = w.alive_count();
-        made_total += alive_after.saturating_sub(alive_before);
-        let ev = w.split_parts_log.len() - log_before;
-        let extra = w.split_parts_extra - extra_before;
-        println!(
-            "  шаг {k}: тело {id} (тетов {tets}, компонент {c}) → тел {alive_before}→{alive_after}, \
-             делений по компонентам {ev}, лишних раскладок {extra}, \
-             объём {vol_pre:.4}→{vol_post:.4}, раскол {:.1} мс",
-            split_ms[split_ms.len() - 1]
-        );
-        for (pid, g) in &w.split_parts_log[log_before..] {
-            println!("      деление тела {pid}: {g} компонент");
-        }
-    }
-
-    /* По каждому телу: сколько раз его делили. Повтор (>1) — тот самый баг. */
-    let mut counts: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
-    for (id, _) in &w.split_parts_log {
-        *counts.entry(*id).or_insert(0) += 1;
-    }
-    let repeated: Vec<(u64, u32)> = counts.iter().filter(|(_, c)| **c > 1).map(|(i, c)| (*i, *c)).collect();
-    println!("тел, которые делили: {}", counts.len());
-    for (id, c) in &counts {
-        println!("  тело {id}: делений {c}");
+        nans += nan_bodies(&w);
+        bodies_max = bodies_max.max(w.alive_count());
     }
 
     let avg = |v: &[f32]| -> f32 {
@@ -218,30 +292,31 @@ fn main() {
     };
     let mx = |v: &[f32]| v.iter().cloned().fold(0.0f32, f32::max);
 
-    let vol_end = world_volume(&w);
-    let reps: u32 = repeated.iter().map(|(_, c)| c - 1).sum();
     println!(
-        "ИТОГ: шагов {steps} · тел в конце {alive} · событий деления по компонентам {evs} · \
-         ПОВТОРОВ (тело делили >1 раза) {reps} · лишних раскладок {extra} · \
-         рождено тел {made_total} · объём {vol_before:.4}→{vol_end:.4} (потеря {loss:.2}%) · \
-         NaN-тел {nans} · раскол {sa:.1}/{sm:.1} мс · такт (2 шага) {ta:.1}/{tm:.1} мс",
+        "ИТОГ: шагов {steps} · расколов {cracks} · тел максимум {bmax} · \
+         событий деления по компонентам {evs} · ПОВТОРОВ (тело делили в другом шаге) {reps} · \
+         ЛИШНИХ РАСКЛАДОК (из повторов) {rex} · осколков {born_tets} (несвязных {bad}) · \
+         объём родителя {vp:.4} / осколков {vc:.4} (потеря {loss:.2}%) · NaN-тел {nans} · \
+         раскол {sa:.1}/{sm:.1} мс · такт (2 шага) {ta:.1}/{tm:.1} мс",
         steps = steps,
-        alive = w.alive_count(),
-        evs = w.split_parts_events,
-        reps = reps,
-        extra = w.split_parts_extra,
-        made_total = made_total,
-        vol_before = vol_before,
-        vol_end = vol_end,
-        loss = (vol_before - vol_end).abs() / vol_before.max(1e-9) * 100.0,
-        nans = nan_bodies(&w),
+        cracks = cracks,
+        bmax = bodies_max,
+        evs = events_total,
+        reps = repeats,
+        rex = repeat_extra,
+        born_tets = born_tets,
+        bad = born_bad,
+        vp = vol_parent,
+        vc = vol_child,
+        loss = (vol_parent - vol_child).abs() / vol_parent.max(1e-9) * 100.0,
+        nans = nans,
         sa = avg(&split_ms),
         sm = mx(&split_ms),
         ta = avg(&step_ms),
         tm = mx(&step_ms),
     );
-    if !repeated.is_empty() {
-        println!("ПОВТОРЫ: {repeated:?}");
-    }
-    let _ = (lost_volume, w.split_parts_skipped);
+    println!(
+        "ЗНАЧЕНИЯ: рождено тел {made_total} · всего раскладок сверх первых {extra_total} \
+         (это расход на разъезд компонент, не повтор)"
+    );
 }

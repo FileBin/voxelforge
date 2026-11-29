@@ -513,11 +513,11 @@ fn shard_box_for_tets(
 /// а тела из компоненты без тетов не рождается (масса 0) — «деление» шло в
 /// никуда. Поэтому фантомные компоненты гасим сразу после запекания.
 ///
-/// Возвращает true, если поле изменилось (нужна повторная заливка).
-fn drop_massless_parts(f: &mut crate::field::NodeField, tets: &[Tet]) -> bool {
+/// Возвращает `(поле изменилось — нужна повторная заливка, компонент С ТЕТАМИ)`.
+fn drop_massless_parts(f: &mut crate::field::NodeField, tets: &[Tet]) -> (bool, usize) {
     let lab = crate::parts::label_field(f, crate::parts::DEFAULT_ERODE);
     if lab.count() < 2 {
-        return false;
+        return (false, lab.count());
     }
     let mut has = vec![false; lab.count()];
     for t in tets {
@@ -532,8 +532,9 @@ fn drop_massless_parts(f: &mut crate::field::NodeField, tets: &[Tet]) -> bool {
             has[l as usize] = true;
         }
     }
-    if has.iter().all(|h| *h) {
-        return false;
+    let kept = has.iter().filter(|h| **h).count();
+    if kept == has.len() {
+        return (false, kept);
     }
     let empty = (f.step * 4.0).max(0.05);
     for (i, v) in f.val.iter_mut().enumerate() {
@@ -542,7 +543,7 @@ fn drop_massless_parts(f: &mut crate::field::NodeField, tets: &[Tet]) -> bool {
             *v = empty;
         }
     }
-    true
+    (true, kept)
 }
 
 /// Раскладок больше, чем свободных слотов (`max_new`). Теты «хвоста» НЕ
@@ -2085,6 +2086,111 @@ impl Live {
         out
     }
 
+    /// Разложить ОДНО тело по компонентам ЕГО поля: вырезка поля (без
+    /// перезапекания), теты делятся по центроиду — масса точная. Слот `ti`
+    /// достаётся первой части, остальные получают свободные слоты.
+    ///
+    /// Нужно и при инициализации/загрузке, и при рождении осколка: ячейка
+    /// Вороного режет невыпуклое тело (кольцо) на два-три куска, и такой
+    /// осколок обязан стать НЕСКОЛЬКИМИ телами сразу — иначе он «распадётся»
+    /// на следующем ударе, то есть одно и то же поле будет делиться дважды.
+    fn split_body_parts(&mut self, ti: usize) -> usize {
+        let (id, tq, tpos, tvel, kind) = {
+            let b = &self.bodies[ti];
+            (b.id, b.quat, b.pos, b.vel, b.kind)
+        };
+        let tb = {
+            let tb = TetBody {
+                tets: self.bodies[ti].tets.clone(),
+                level_cap: self.bodies[ti].level_cap,
+                origin: self.bodies[ti].origin,
+                sdf: Default::default(),
+            };
+            if let Some(f) = &self.bodies[ti].sdf {
+                let _ = tb.sdf.set(f.clone());
+            }
+            tb
+        };
+        let parts = self.split_fragments_gpu(vec![tb.clone()], Some(id));
+        if parts.len() < 2 {
+            return 0;
+        }
+        let c = tb.world_centroid();
+        let mut touched: Vec<usize> = Vec::new();
+        let mut made = 0usize;
+        for (k, fr) in parts.iter().enumerate() {
+            let slot = if k == 0 {
+                ti
+            } else {
+                match self.free_slot() {
+                    Some(s) => s,
+                    None => {
+                        eprintln!("DIAG split_body_parts: нет свободных слотов");
+                        break;
+                    }
+                }
+            };
+            /* Центр части — в координатах решётки; разница с центроидом
+             * родителя даёт смещение в системе тела. */
+            let lc = fr.world_centroid();
+            let off = rot(
+                tq,
+                [
+                    (lc[0] - c[0]) as f64,
+                    (lc[1] - c[1]) as f64,
+                    (lc[2] - c[2]) as f64,
+                ],
+            );
+            let mut body = LiveBody {
+                id: self.new_id(),
+                born: self.ticks,
+                crack_after: self.frames + 30,
+                pos: [off[0] + tpos[0], off[1] + tpos[1], off[2] + tpos[2]],
+                quat: tq,
+                vel: tvel,
+                mass: DENSITY * fr.volume(),
+                radius: 0.2,
+                tets: fr.tets.clone(),
+                origin: fr.origin,
+                sdf: fr.sdf.get().cloned(),
+                sdf_shift: [0.0; 3],
+                level_cap: fr.level_cap,
+                local: Vec::new(),
+                mesh: -1,
+                lines: -1,
+                kind,
+                alive: true,
+                /* Часть получена делением по компонентам поля — повторно
+                 * это тело не делим. */
+                parts_done: true,
+            };
+            body.rebuild();
+            body.radius = body.radius_of();
+            if !self.gpu_collide {
+                self.mirror[slot] = gpu_body(&body);
+            }
+            if slot < self.bodies.len() {
+                self.bodies[slot] = body;
+            } else {
+                self.bodies.push(body);
+            }
+            touched.push(slot);
+            made += 1;
+        }
+        if made > 0 {
+            /* Слоты уезжают на устройство сразу: иначе снимок вернёт в слот
+             * старое тело (см. `split`). */
+            let items: Vec<(usize, GpuBody)> = touched
+                .iter()
+                .map(|&sl| (sl, gpu_body(&self.bodies[sl])))
+                .collect();
+            self.gpu.write_slots(&items);
+            self.refresh_vmax();
+            self.geom_dirty = true;
+        }
+        made
+    }
+
     /// Разложить ВСЕ живые тела на связные части: инициализация, загрузка и
     /// ручной вызов. Возвращает число созданных новых тел.
     ///
@@ -2108,99 +2214,8 @@ impl Live {
             })
             .collect();
         let mut made = 0usize;
-        let mut touched: Vec<usize> = Vec::new();
         for ti in slots {
-            let (id, tq, tpos, tvel, kind) = {
-                let b = &self.bodies[ti];
-                (b.id, b.quat, b.pos, b.vel, b.kind)
-            };
-            let tb = {
-                let tb = TetBody {
-                    tets: self.bodies[ti].tets.clone(),
-                    level_cap: self.bodies[ti].level_cap,
-                    origin: self.bodies[ti].origin,
-                    sdf: Default::default(),
-                };
-                if let Some(f) = &self.bodies[ti].sdf {
-                    let _ = tb.sdf.set(f.clone());
-                }
-                tb
-            };
-            let parts = self.split_fragments_gpu(vec![tb.clone()], Some(id));
-            if parts.len() < 2 {
-                continue;
-            }
-            let c = tb.world_centroid();
-            for (k, fr) in parts.iter().enumerate() {
-                let slot = if k == 0 {
-                    ti
-                } else {
-                    match self.free_slot() {
-                        Some(s) => s,
-                        None => {
-                            eprintln!("DIAG split_disconnected: нет свободных слотов");
-                            break;
-                        }
-                    }
-                };
-                /* Центр части — в координатах решётки; разница с центроидом
-                 * родителя даёт смещение в системе тела. */
-                let lc = fr.world_centroid();
-                let off = rot(
-                    tq,
-                    [
-                        (lc[0] - c[0]) as f64,
-                        (lc[1] - c[1]) as f64,
-                        (lc[2] - c[2]) as f64,
-                    ],
-                );
-                let mut body = LiveBody {
-                    id: self.new_id(),
-                    born: self.ticks,
-                    crack_after: self.frames + 30,
-                    pos: [off[0] + tpos[0], off[1] + tpos[1], off[2] + tpos[2]],
-                    quat: tq,
-                    vel: tvel,
-                    mass: DENSITY * fr.volume(),
-                    radius: 0.2,
-                    tets: fr.tets.clone(),
-                    origin: fr.origin,
-                    sdf: fr.sdf.get().cloned(),
-                    sdf_shift: [0.0; 3],
-                    level_cap: fr.level_cap,
-                    local: Vec::new(),
-                    mesh: -1,
-                    lines: -1,
-                    kind,
-                    alive: true,
-                    /* Часть получена делением по компонентам поля — повторно
-                     * это тело не делим. */
-                    parts_done: true,
-                };
-                body.rebuild();
-                body.radius = body.radius_of();
-                if !self.gpu_collide {
-                    self.mirror[slot] = gpu_body(&body);
-                }
-                if slot < self.bodies.len() {
-                    self.bodies[slot] = body;
-                } else {
-                    self.bodies.push(body);
-                }
-                touched.push(slot);
-                made += 1;
-            }
-        }
-        if made > 0 {
-            /* Слоты уезжают на устройство сразу: иначе снимок вернёт в слот
-             * старое тело (см. `split`). */
-            let items: Vec<(usize, GpuBody)> = touched
-                .iter()
-                .map(|&sl| (sl, gpu_body(&self.bodies[sl])))
-                .collect();
-            self.gpu.write_slots(&items);
-            self.refresh_vmax();
-            self.geom_dirty = true;
+            made += self.split_body_parts(ti);
         }
         made
     }
@@ -2448,6 +2463,9 @@ impl Live {
         let f_parent = tb.sdf();
         let mut with_field = 0usize;
         let mut lost: Vec<(usize, &'static str)> = Vec::new();
+        /* Осколки, чьё поле всё-таки вышло из двух кусков: их раскладываем
+         * сразу после заливки слотов (см. `split_body_parts`). */
+        let mut to_parts: Vec<usize> = Vec::new();
         let mut got: Vec<(usize, Result<crate::sim::BakedShard, crate::sim::BakeFail>)> =
             Vec::with_capacity(born.len());
         if !born.is_empty() {
@@ -2530,8 +2548,12 @@ impl Live {
                  * иначе поле осколка «распадается» навсегда и тело делится
                  * снова на каждом ударе, а тела из фантома не рождается. */
                 let shift = self.bodies[slot].sdf_shift;
-                if drop_massless_parts(&mut f, &self.bodies[slot].tets) {
+                let (changed, kept) = drop_massless_parts(&mut f, &self.bodies[slot].tets);
+                if changed {
                     self.gpu.upload_sdf_one(slot, &f, shift);
+                }
+                if kept >= 2 {
+                    to_parts.push(slot);
                 }
                 self.bodies[slot].sdf = Some(f);
                 /* Дескриптор слота уже на устройстве, но `shift` в нём нулевой
@@ -2575,6 +2597,19 @@ impl Live {
             self.gpu.write_slots(&items);
             self.bodies[ti].crack_after = self.frames + 30;
         self.geom_dirty = true;
+        }
+        /* Осколок, чьё поле всё-таки вышло из двух кусков (ячейка Вороного
+         * режет невыпуклое тело), раскладываем СРАЗУ: иначе то же поле делилось
+         * бы второй раз на следующем ударе. Глубина — 1: у частей поле уже
+         * односвязное (вырезка по компоненте), они помечены `parts_done`. */
+        for slot in to_parts {
+            if slot < self.bodies.len() && self.bodies[slot].alive {
+                let extra = self.split_body_parts(slot);
+                if extra > 0 {
+                    self.split_parts_events += 1;
+                    self.shards_made += extra;
+                }
+            }
         }
         if created >= 2 {
             self.cracks += 1;
