@@ -3769,21 +3769,38 @@ impl GpuSim {
         let mut scan_groups = 1u32;
         for (w, (parent, _out, b)) in jobs.iter().enumerate() {
             let pstep = step_of(*parent);
-            jbuf.push([*parent as f32, 0.0, b.lo[0] as f32, b.lo[1] as f32]);
+            /* Скан идёт ПАРЕНТСКИМ шагом (`ostep = pstep` ниже), а `b.lo`/
+             * `b.dims` лежат в узлах СВОЕЙ сетки осколка. Раньше они отдавались
+             * как есть — сканировался участок, растянутый от нуля узлов в
+             * `pstep/fstep` раз: у осколка далеко от центра тела он съезжал
+             * мимо, скан не находил твёрдого (EmptySolid) или обрезал кусок, и
+             * запекание шло в урезанный бокс (на границе — ровная «крышка»,
+             * которую марчер достраивает за пределы поля: тонкий выступ).
+             * Переводим бокс в узлы РОДИТЕЛЯ — тогда скан видит ровно ту
+             * область, что и запекание, только грубее. */
+            let ratio = if pstep > 0.0 { b.step / pstep } else { 1.0 };
+            let mut slo = [0i32; 3];
+            let mut sdim = [1usize; 3];
+            for a in 0..3 {
+                let lo = (b.lo[a] as f32 * ratio).floor() as i32;
+                let hi = ((b.lo[a] + b.dims[a] as i32) as f32 * ratio).ceil() as i32;
+                slo[a] = lo;
+                sdim[a] = (hi - lo).max(1) as usize;
+            }
+            jbuf.push([*parent as f32, 0.0, slo[0] as f32, slo[1] as f32]);
             jbuf.push([
-                b.lo[2] as f32,
-                b.dims[0] as f32,
-                b.dims[1] as f32,
-                b.dims[2] as f32,
+                slo[2] as f32,
+                sdim[0] as f32,
+                sdim[1] as f32,
+                sdim[2] as f32,
             ]);
             /* в скане узел — родительский, поэтому шаг «осколка» = шаг родителя */
             jbuf.push([pstep, pstep, b.planes.len() as f32, 0.0]);
             for (k, (n, d)) in b.planes.iter().take(SHARD_MAX_PLANES).enumerate() {
                 pbuf[w * SHARD_MAX_PLANES + k] = [n[0], n[1], n[2], *d];
             }
-            scan_groups = scan_groups.max(
-                ((b.dims[0] * b.dims[1] * b.dims[2]) as u32).div_ceil(64),
-            );
+            scan_groups =
+                scan_groups.max(((sdim[0] * sdim[1] * sdim[2]) as u32).div_ceil(64));
         }
         let mut binit = vec![0u8; nj * 32];
         for w in 0..nj {
