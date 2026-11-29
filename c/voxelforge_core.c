@@ -1065,6 +1065,34 @@ static void vf_cmd_tick_barrier(vf_ctx *c, VkCommandBuffer cb, uint32_t family) 
     vf_barrier_note(c->sync2, family);
 }
 
+/* Барьер ПЕРЕД ИНДИРЕКТНЫМ диспатчем: команду записал шейдер предыдущей
+ * стадии, а читает её не шейдер, а сама команда — стадия DRAW_INDIRECT.
+ * Обычный тактный барьер (выше) закрывает только compute→compute, поэтому
+ * чтение команды остаётся без видимости и без пары access/stage — это и есть
+ * «SYNC-HAZARD: READ_AFTER_WRITE» на команде, а также VUID по
+ * VK_ACCESS_INDIRECT_COMMAND_READ_BIT. Поэтому — отдельный барьер с парой
+ * (DRAW_INDIRECT, INDIRECT_COMMAND_READ). */
+static void vf_cmd_indirect_barrier(vf_ctx *c, VkCommandBuffer cb) {
+    if (c->sync2) {
+        VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &mb;
+        c->barrier2(cb, &di);
+    } else {
+        VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb, 0, NULL, 0,
+                             NULL);
+    }
+}
+
 /* Записать пачку dispatch'ей в слот кольца потока и отправить в его очередь.
  * waits — значения таймлайнов, которых этот submit дожидается ДО начала работы
  * (например «кадр дочитал банк состояния»). Сам submit всегда сигналит
@@ -1164,7 +1192,16 @@ static vf_status submit(vf_ctx *c, vf_dispatch *list, uint32_t count, uint32_t s
         if (dp->push_bytes)
             vkCmdPushConstants(cb, dp->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                0, dp->push_bytes, dp->push);
-        vkCmdDispatch(cb, dp->groups[0], dp->groups[1], dp->groups[2]);
+        if (dp->indirect) {
+            /* Число групп — из памяти устройства: его записал предыдущий
+             * проход (см. vf_cmd_indirect_barrier). Смещение обязано быть
+             * кратно 4 (VUID-vkCmdDispatchIndirect-offset-02710). */
+            if (dp->indirect_off % 4) return ERR(-15, "смещение indirect не выровнено");
+            vf_cmd_indirect_barrier(c, cb);
+            vkCmdDispatchIndirect(cb, dp->indirect->buf, dp->indirect_off);
+        } else {
+            vkCmdDispatch(cb, dp->groups[0], dp->groups[1], dp->groups[2]);
+        }
 
         /* Шейдерная запись → шейдерное чтение следующего прохода. */
         vf_cmd_tick_barrier(c, cb, stream == VF_TICK ? c->tick_family : c->family);
