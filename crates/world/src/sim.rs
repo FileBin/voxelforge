@@ -5523,10 +5523,27 @@ impl GpuSim {
     /// Записать только изменённые тела (спавн/деспавн) — вместо заливки
     /// всего буфера: CPU кладёт в очередь номер слота и само тело, а
     /// раскладку делает проход body_init на устройстве.
+    ///
+    /// Пачка режется на submits по `MAX_CHANGES`, а НЕ обрезается: буферы
+    /// слоёв (`bslots`/`bstage`) держат ровно столько записей, но событие
+    /// состава может принести больше. Обрезание было молчаливым: раскол на 72
+    /// части оставлял хвост (слоты 64+) живым на CPU — с полем, частями и
+    /// мешем — но БЕЗ позы и массы на устройстве (там оставалась поза мёртвого
+    /// слота, y=−400). Для кадра и физики такого тела нет: «осколок пропал и с
+    /// экрана, и из контактов» — тем чаще, чем крупнее раскол. Числа и регресс:
+    /// `mesh_pool_scale_tests::fracture_bigger_than_max_changes_reaches_device_whole`.
     pub fn write_slots(&mut self, items: &[(usize, GpuBody)]) {
         if items.is_empty() || self.n == 0 {
             return;
         }
+        for chunk in items.chunks(MAX_CHANGES) {
+            self.write_slots_chunk(chunk);
+        }
+    }
+
+    /// Одна пачка изменений: не больше `MAX_CHANGES` записей (ёмкость буферов
+    /// `bslots`/`bstage`).
+    fn write_slots_chunk(&mut self, items: &[(usize, GpuBody)]) {
         let n = items.len().min(MAX_CHANGES);
         let mut slots: Vec<u32> = Vec::with_capacity(n);
         let mut stage: Vec<u8> = Vec::with_capacity(n * BODY_BYTES);
