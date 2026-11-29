@@ -1,23 +1,19 @@
 // Точка контакта: куб не должен катиться по полу как шар. Раньше солвер
 // брал плечо как n * half_shape, и любое тело вело себя как сфера в ориджине.
+mod common;
+
 use voxelforge_world::collide;
-use voxelforge_world::sim::{find_shaders, GpuBody, GpuSim, Params};
+use voxelforge_world::sim::{GpuBody, GpuSim, Params};
 use voxelforge_world::tet::TetBody;
 use voxelforge_world::types::Body;
 
-fn gpu_ready() -> bool {
-    std::env::var("VK_ICD_FILENAMES").map(|v| !v.is_empty()).unwrap_or(false)
-        || std::path::Path::new("/dev/dri").exists()
-}
-
 #[test]
 fn sliding_box_does_not_roll_like_a_ball() {
-    if !gpu_ready() {
-        eprintln!("нет Vulkan — проверка пропущена");
+    const NAME: &str = "sliding_box_does_not_roll_like_a_ball";
+    if !common::require_vulkan(NAME) {
         return;
     }
-    let Some(shaders) = find_shaders(None) else {
-        eprintln!("нет SPIR-V — проверка пропущена");
+    let Some(shaders) = common::shaders_or_skip(NAME) else {
         return;
     };
 

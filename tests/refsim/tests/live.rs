@@ -1,29 +1,25 @@
 // Живой мир без окна: проверяем, что объект раскалывается по удару и
 // ломается ПОВТОРНО, когда снаряд попадает в осколок.
-use voxelforge_world::live::{Kind, Live};
-use voxelforge_world::sim::find_shaders;
+mod common;
 
-fn world() -> Option<Live> {
-    // без Vulkan-драйвера (например, в голом CI) проверять нечего
-    if std::env::var("VK_ICD_FILENAMES").map(|v| v.is_empty()).unwrap_or(true)
-        && !std::path::Path::new("/dev/dri").exists()
-    {
-        eprintln!("нет Vulkan-драйвера — проверка живого мира пропущена");
+use voxelforge_world::live::{Kind, Live};
+
+/// Мир для теста: Vulkan и SPIR-V ищутся общим хелпером `common`.
+/// Отсутствие того или другого печатает `SKIP: …` — тест виден в выводе,
+/// а не «проходит» вхолостую.
+fn world(what: &str) -> Option<Live> {
+    if !common::require_vulkan(what) {
         return None;
     }
-    let sh = match find_shaders(None) {
-        Some(p) => p,
-        None => {
-            eprintln!("нет SPIR-V (VF_SHADERS) — проверка раскола пропущена");
-            return None;
-        }
-    };
+    let sh = common::shaders_or_skip(what)?;
     Some(Live::new(&sh))
 }
 
 #[test]
 fn first_shot_breaks_the_whole_plate() {
-    let Some(mut w) = world() else { return };
+    let Some(mut w) = world("first_shot_breaks_the_whole_plate") else {
+        return;
+    };
     assert_eq!(w.alive_count(), 1, "в начале должен быть один цельный объект");
     let plate = w.bodies[0].tets.len();
     assert!(plate > 500, "плита — один кусок, а не набор осколков");
@@ -62,7 +58,9 @@ fn first_shot_breaks_the_whole_plate() {
 
 #[test]
 fn second_shot_breaks_a_shard_again() {
-    let Some(mut w) = world() else { return };
+    let Some(mut w) = world("second_shot_breaks_a_shard_again") else {
+        return;
+    };
     let p0 = w.bodies[0].pos;
     assert!(w.shoot([p0[0] - 4.0, p0[1], p0[2]], [1.0, 0.0, 0.0], 26.0));
     for _ in 0..80 {
@@ -100,7 +98,9 @@ fn second_shot_breaks_a_shard_again() {
 
 #[test]
 fn fast_bullet_does_not_pass_through() {
-    let Some(mut w) = world() else { return };
+    let Some(mut w) = world("fast_bullet_does_not_pass_through") else {
+        return;
+    };
     let p = w.bodies[0].pos;
     // 40 м/с: за кадр снаряд пролетает 0.67 м — больше ячейки, но кадр
     // дробится, поэтому контакт обязан найтись
@@ -113,7 +113,9 @@ fn fast_bullet_does_not_pass_through() {
 
 #[test]
 fn fragments_settle_without_jitter() {
-    let Some(mut w) = world() else { return };
+    let Some(mut w) = world("fragments_settle_without_jitter") else {
+        return;
+    };
     let p = w.bodies[0].pos;
     assert!(w.shoot([p[0] - 4.0, p[1], p[2]], [1.0, 0.0, 0.0], 26.0));
     for _ in 0..60 {

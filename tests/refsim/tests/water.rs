@@ -5,9 +5,10 @@
 //! пол, и вода растекается за пределы начального пятна — то есть домена у неё
 //! действительно нет.
 
+mod common;
+
 use std::path::PathBuf;
 
-use voxelforge_refsim::gpu::find_shaders;
 use voxelforge_refsim::water::{WaterParams, WaterSim};
 
 /// Кубик частиц, поставленный над полом.
@@ -28,13 +29,24 @@ fn blob(side: usize, spacing: f32, center: [f32; 3]) -> Vec<[f32; 3]> {
     v
 }
 
-fn setup() -> Option<PathBuf> {
-    let shaders = find_shaders(None)?;
+fn setup(what: &str) -> Option<PathBuf> {
+    if !common::require_vulkan(what) {
+        return None;
+    }
+    let shaders = common::shaders_or_skip(what)?;
     let probe = std::panic::catch_unwind(|| {
         let s = WaterSim::new(blob(4, 0.06, [0.0, 1.0, 0.0]), &shaders, WaterParams::default());
         s.n
     });
-    probe.ok().map(|_| shaders)
+    match probe {
+        Ok(_) => Some(shaders),
+        Err(_) => {
+            common::loud(&format!(
+                "SKIP: Vulkan-устройство не создалось — тест `{what}` НЕ ВЫПОЛНЕН"
+            ));
+            None
+        }
+    }
 }
 
 fn spread(points: &[[f32; 4]]) -> f32 {
@@ -49,8 +61,7 @@ fn spread(points: &[[f32; 4]]) -> f32 {
 
 #[test]
 fn water_spreads_without_a_domain() {
-    let Some(shaders) = setup() else {
-        eprintln!("пропуск: нет SPIR-V или Vulkan-устройства");
+    let Some(shaders) = setup("water_spreads_without_a_domain") else {
         return;
     };
     let start = blob(16, 0.06, [0.0, 1.4, 0.0]);
