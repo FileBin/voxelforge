@@ -131,6 +131,12 @@ struct Stats {
 /// Полный обход пар живых тел с полем.
 fn measure(w: &mut Live) -> Stats {
     w.gpu.wait_idle();
+    /* Позы в GPU-пути живут на устройстве и в такте НЕ читаются обратно
+     * (`Live::sync_all` — только по событию). Без этого вызова проба меряет
+     * УСТАРЕВШИЕ позы: тела, созданные расколом в разные такты, оказываются
+     * в одной старой конфигурации, и «перекрытие» кучи 100 выходило 99 мм при
+     * реальных 0.9 мм. Подробности — probe_pile_deep. */
+    w.refresh_poses();
     let alive: Vec<usize> = (0..w.bodies.len())
         .filter(|&i| w.bodies[i].alive && w.bodies[i].sdf.is_some())
         .collect();
@@ -217,6 +223,16 @@ fn scene_plate(sh: &std::path::Path, ticks: usize) {
     let ball = voxelforge_world::tet::TetBody::ball([0.0, 0.0, 0.0], 0.14, 0);
     let top = w.bodies[0].pos[1] as f64 + 0.6;
     let slot = w.spawn_tet(&ball, [0.0, top, 0.0], [0.0, -4.0, 0.0], Kind::Target);
+    let pb = &w.bodies[0];
+    let pf = pb.sdf.as_ref().unwrap();
+    println!(
+        "  [плита] поле плиты: y {:.3}..{:.3} (pos {:.3} + shift {:.3}) шаг {:.4}",
+        pb.pos[1] + pb.sdf_shift[1] as f64 + pf.lo[1] as f64 * pf.step as f64,
+        pb.pos[1] + pb.sdf_shift[1] as f64 + (pf.lo[1] + pf.dims[1] as i32 - 1) as f64 * pf.step as f64,
+        pb.pos[1],
+        pb.sdf_shift[1],
+        pf.step
+    );
     println!("  [плита] тел {} · слот {slot:?} · старт y {top:.3} · v −4 м/с", w.bodies.len());
     let dt = 1.0f32 / 20.0;
     let mut run = Stats::default();

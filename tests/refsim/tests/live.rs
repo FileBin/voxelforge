@@ -139,7 +139,13 @@ fn penetration(w: &Live, a: usize, b: usize) -> f32 {
 }
 
 /// Наибольшее перекрытие по полям среди живых пар тел: (метры, тело A, тело B).
-fn field_pen(w: &Live) -> (f32, usize, usize) {
+///
+/// Позы в GPU-пути живут на устройстве и в такте обратно не читаются, поэтому
+/// перед мерой они подтягиваются с устройства: иначе меряются позы на момент
+/// рождения тела (сразу после раскола они не пересекаются), и гейт слеп.
+fn field_pen(w: &mut Live) -> (f32, usize, usize) {
+    w.gpu.wait_idle();
+    w.refresh_poses();
     let alive: Vec<usize> = (0..w.bodies.len())
         .filter(|&i| w.bodies[i].alive && w.bodies[i].sdf.is_some())
         .collect();
@@ -273,7 +279,7 @@ fn fragments_settle_without_jitter() {
         "осколки дрожат: скорость {:.3} м/с",
         w.max_speed()
     );
-    let (pen, pa, pb) = field_pen(&w);
+    let (pen, pa, pb) = field_pen(&mut w);
     if pa != usize::MAX {
         let (ba, bb) = (&w.bodies[pa], &w.bodies[pb]);
         let d = [
