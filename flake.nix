@@ -279,6 +279,42 @@
           '';
         });
 
+        # Живые тесты refsim — С SPIR-V и без права «пропустить».
+        #
+        # `find_shaders` знает только `shaders/spv`, а `nix build .#spirv`
+        # кладёт результат в `shaders/spv-out`. Из-за этого все GPU-тесты
+        # уходили в `return`, `cargo test` печатал `ok`, и прогон был зелёным,
+        # ничего не проверив. Здесь VF_SHADERS задаётся явно, гоняются ровно
+        # четыре набора с SPIR-V (`live`, `gpu`, `water`, `contact_point`),
+        # а любая строка `SKIP:` валит проверку — пропуск больше не прячется.
+        tests-spirv = self.packages.${system}.default.overrideAttrs (prev: {
+          pname = "voxelforge-tests-spirv";
+          doCheck = true;
+          preCheck = ''
+            export VF_SHADERS=${self.packages.${system}.spirv}
+            export VK_ICD_FILENAMES="$(ls ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.*.json | head -n1)"
+            # nix-фолбэк внутри теста не нужен: SPIR-V уже дан путём.
+            export VF_NO_NIX=1
+          '';
+          checkPhase = ''
+            runHook preCheck
+            cargo test -p voxelforge-refsim \
+              --test live --test gpu --test water --test contact_point \
+              -- --nocapture 2>&1 | tee "$TMPDIR/refsim-tests.log"
+
+            if grep -q '^SKIP:' "$TMPDIR/refsim-tests.log"; then
+              echo " ПРОПУЩЕННЫЕ ТЕСТЫ (должны были выполниться):" >&2
+              grep '^SKIP:' "$TMPDIR/refsim-tests.log" >&2
+              exit 1
+            fi
+            if ! grep -q 'test result: ok' "$TMPDIR/refsim-tests.log"; then
+              echo "ни один набор тестов не отработал — проверить прогон" >&2
+              exit 1
+            fi
+            runHook postCheck
+          '';
+        });
+
         # Мир целиком на lavapipe: движок обязан отработать headless и выдать
         # запись, в которой осколки действительно раздробились (форм > тел).
         demo-world = pkgs.runCommand "demo-world" { } ''

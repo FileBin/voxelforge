@@ -6,15 +6,13 @@
 //! и порядок контактов в списке задаётся целочисленными атомиками. Совпадать
 //! должна физика, а не биты.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
-use voxelforge_refsim::gpu::{find_shaders, GpuBody, GpuSim, Scene};
+use voxelforge_refsim::gpu::{GpuBody, GpuSim, Scene};
 use voxelforge_refsim::{scene_drop, scene_pile, scene_stack};
 use voxelforge_refsim::{pile_demo, ContactSim};
-
-fn shader_dir() -> Option<PathBuf> {
-    find_shaders(None)
-}
 
 fn pair_pen(a: &GpuBody, b: &GpuBody) -> f64 {
     let (ha, hb) = (a.half_shape, b.half_shape);
@@ -156,10 +154,16 @@ fn run(sc: Scene, frames: u32, iters: u32, shaders: &Path) -> Outcome {
     }
 }
 
-/// Есть ли вообще Vulkan-устройство. На голом CI-раннере его нет — тогда
-/// GPU-тесты честно пропускаются, а не падают.
-fn setup() -> Option<(PathBuf, String)> {
-    let shaders = shader_dir()?;
+/// Есть ли вообще Vulkan-устройство и SPIR-V. На голом CI-раннере ни того,
+/// ни другого нет — тогда GPU-тест честно пропускается, но ГРОМКО: строка
+/// `SKIP:` попадает в обычный вывод `cargo test`, а не теряется под
+/// `--nocapture`. Раньше здесь стоял тихий `return`, и зелёный прогон ничего
+/// не проверял.
+fn setup(what: &str) -> Option<(PathBuf, String)> {
+    if !common::require_vulkan(what) {
+        return None;
+    }
+    let shaders = common::shaders_or_skip(what)?;
     let probe = std::panic::catch_unwind(|| {
         let sc = scene_drop();
         let g = GpuSim::new(sc.bodies, &shaders, sc.params);
@@ -170,14 +174,18 @@ fn setup() -> Option<(PathBuf, String)> {
             eprintln!("устройство: {name}");
             Some((shaders, name))
         }
-        Err(_) => None,
+        Err(_) => {
+            common::loud(&format!(
+                "SKIP: Vulkan-устройство не создалось — тест `{what}` НЕ ВЫПОЛНЕН"
+            ));
+            None
+        }
     }
 }
 
 #[test]
 fn gpu_drop_matches_cpu_reference() {
-    let Some((shaders, _)) = setup() else {
-        eprintln!("пропуск: нет SPIR-V или Vulkan-устройства");
+    let Some((shaders, _)) = setup("gpu_drop_matches_cpu_reference") else {
         return;
     };
     // D1: блок падает на пол и остаётся стоять.
@@ -216,8 +224,7 @@ fn gpu_drop_matches_cpu_reference() {
 
 #[test]
 fn gpu_stack_of_ten_stands() {
-    let Some((shaders, _)) = setup() else {
-        eprintln!("пропуск: нет SPIR-V или Vulkan-устройства");
+    let Some((shaders, _)) = setup("gpu_stack_of_ten_stands") else {
         return;
     };
     // D2: стопка из 10 блоков стоит и не складывается.
@@ -263,8 +270,7 @@ fn gpu_stack_of_ten_stands() {
 
 #[test]
 fn gpu_pile_matches_cpu_reference() {
-    let Some((shaders, _)) = setup() else {
-        eprintln!("пропуск: нет SPIR-V или Vulkan-устройства");
+    let Some((shaders, _)) = setup("gpu_pile_matches_cpu_reference") else {
         return;
     };
     let n = 1000;
@@ -325,8 +331,7 @@ fn gpu_pile_matches_cpu_reference() {
 /// Тот же D3, но на масштабе, где GPU раньше не сходился: 5000 тел.
 #[test]
 fn gpu_pile_of_5000_settles() {
-    let Some((shaders, _)) = setup() else {
-        eprintln!("пропуск: нет SPIR-V или Vulkan-устройства");
+    let Some((shaders, _)) = setup("gpu_pile_of_5000_settles") else {
         return;
     };
     let n = 5000;
@@ -540,8 +545,7 @@ fn static_contacts_sequential(
 /// к двум стенкам и полёт в середине ящика без контактов вообще.
 #[test]
 fn gpu_static_contacts_match_sequential_oracle() {
-    let Some((shaders, _)) = setup() else {
-        eprintln!("пропуск: нет SPIR-V или Vulkan-устройства");
+    let Some((shaders, _)) = setup("gpu_static_contacts_match_sequential_oracle") else {
         return;
     };
     let sc = scene_drop();
