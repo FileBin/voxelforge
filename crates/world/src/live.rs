@@ -1,7 +1,8 @@
 // Живой мир: цельный объект, выстрелы, раскол по удару. Всё считается
 // на ходу — ни одного заранее заготовленного осколка.
 use crate::collide;
-use crate::sim::{GpuSim, GpuBody, Params};
+use crate::sim::{GpuSim, GpuBody, Params, MAX_MESH_VERTS};
+use crate::splitlog::{Born, SlotFact, SplitLog};
 use crate::tet::{node_pos, Tet, TetBody};
 use crate::types::Body;
 use crate::vfw::Shape;
@@ -812,6 +813,9 @@ pub struct Live {
     pub split_parts_skipped: u32,
     /// `(id родителя, число компонент)` по порядку событий.
     pub split_parts_log: Vec<(u64, u32)>,
+    /// Живой журнал раскола (`VF_SPLIT_LOG=1`): строка на родившуюся часть и
+    /// вердикт кадра по indirect-команде. Выключен — только проверка флага.
+    split_log: SplitLog,
     pub last_log: String,
     pub lines_on: bool,
     pub near: f32,
@@ -1028,6 +1032,7 @@ impl Live {
             split_parts_extra: 0,
             split_parts_skipped: 0,
             split_parts_log: Vec::new(),
+            split_log: SplitLog::from_env(),
             last_log: String::new(),
             lines_on: false,
             near: 0.0,
@@ -1731,6 +1736,62 @@ impl Live {
             return;
         }
         self.gpu.refresh_mesh_ready(value);
+        self.split_log_verdicts(generation);
+    }
+
+    /// Журнал раскола (`VF_SPLIT_LOG=1`): допечатать по частям, чьё поколение
+    /// геометрии СТАРШЕ `generation`. Кадр только что исполнил их проход
+    /// марчинга (`refresh_mesh_ready` дождался его таймлайна), значит
+    /// indirect-команды уже посчитаны — их и читаем, ровно по слотам
+    /// ожидающих частей. Вердикт по более старому поколению отбрасывается в
+    /// `SplitLog::frame`: иначе гонка с кадром дала бы ложное «индексов 0».
+    fn split_log_verdicts(&mut self, generation: u64) {
+        if !self.split_log.active() {
+            return;
+        }
+        let slots = self.split_log.pending_slots();
+        if slots.is_empty() {
+            return;
+        }
+        /* Всё чтение ниже — только под флагом: без него вышли выше. */
+        let counts = self.gpu.mesh_index_counts_dbg(0);
+        let parts = self.gpu.read_parts(self.bodies.len());
+        let spb = self.gpu.mesh_slots_per_buf().max(1) as u32;
+        let mut facts: Vec<(usize, SlotFact)> = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let (id, alive) = match self.bodies.get(slot) {
+                Some(b) => (b.id, b.alive),
+                None => (0, false),
+            };
+            let indices = counts.get(slot).copied().unwrap_or(0);
+            let first_index = if slot < counts.len() {
+                self.gpu.mesh_first_index(slot)
+            } else {
+                0
+            };
+            /* Значение индекса лежит в device-local буфере и читается только
+             * при VF_MESH_DEBUG=1; иначе честный None. */
+            let first_value = if indices > 0 {
+                self.gpu.mesh_index_at_dbg(slot, 0)
+            } else {
+                None
+            };
+            let win_lo = (slot as u32 % spb) * MAX_MESH_VERTS as u32;
+            facts.push((
+                slot,
+                SlotFact {
+                    id,
+                    alive,
+                    parts: parts.get(slot).map(|p| p.0).unwrap_or(0),
+                    indices,
+                    first_index,
+                    first_value,
+                    win_lo,
+                    win_hi: win_lo + MAX_MESH_VERTS as u32,
+                },
+            ));
+        }
+        self.split_log.frame(generation, &facts);
     }
 
     /// Забрать проходы марчинга очередного поколения (их запишет КАДР в свой
@@ -2331,6 +2392,8 @@ impl Live {
             let sizes: Vec<usize> = parts.iter().map(|p| p.tets.len()).collect();
             println!("  [parts] тело {id}: {} частей, тетов {sizes:?}", parts.len());
         }
+        /* Журнал раскола: событие заводится здесь — части уже точно будут. */
+        let ev = self.split_log.begin();
         let c = tb.world_centroid();
         let mut touched: Vec<usize> = Vec::new();
         let mut made = 0usize;
@@ -2395,8 +2458,38 @@ impl Live {
             } else {
                 self.bodies.push(body);
             }
+            /* Строка рождения — сразу, пока известны поле и число частей. */
+            if self.split_log.active() {
+                let b = &self.bodies[slot];
+                let (field, dims, lo, step) = match &b.sdf {
+                    Some(f) => (true, f.dims, f.lo, f.step),
+                    None => (false, [0usize; 3], [0i32; 3], 0.0f32),
+                };
+                let (bid, tets, parts_done) = (b.id, b.tets.len(), b.parts_done);
+                self.split_log.born(Born {
+                    event: ev,
+                    k: k + 1,
+                    total: parts.len(),
+                    id: bid,
+                    slot,
+                    tets,
+                    field,
+                    dims,
+                    lo,
+                    step,
+                    parts_done,
+                    parent: id,
+                    born_gen: self.gpu.geom_generation(),
+                    why: None,
+                });
+            }
             touched.push(slot);
             made += 1;
+        }
+        if self.split_log.active() {
+            let born_tets: usize = touched.iter().map(|&s| self.bodies[s].tets.len()).sum();
+            self.split_log
+                .split_end(ev, id, tb.tets.len(), parts.len(), made, born_tets);
         }
         if made > 0 {
             /* Слоты уезжают на устройство сразу: иначе снимок вернёт в слот
@@ -2449,6 +2542,10 @@ impl Live {
             let t = &self.bodies[ti];
             (t.quat, t.pos, t.vel)
         };
+        /* id родителя снимаем ДО записи первого осколка в слот `ti`: после
+         * `self.bodies[ti] = body` его уже не восстановить, а журналу раскола
+         * нужен тот же id, что печатает «трещина #N». */
+        let parent_id = self.bodies[ti].id;
         /* Сдвиг поля родителя (`lo` относительно центроида) снимаем ДО того,
          * как слот `ti` займёт осколок: `rebuild()` нового тела перезапишет
          * `sdf_shift` его собственным. */
@@ -2557,6 +2654,9 @@ impl Live {
             );
             return;
         }
+        /* Журнал раскола: событие заводится ПОСЛЕ отказов по ёмкости — иначе
+         * отменённый раскол считался бы событием. */
+        let ev = self.split_log.begin();
         let mass_total: f64 = bakes.iter().map(|b| DENSITY * b.volume as f64).sum();
         let v_rms = (2.0 * 0.20 * energy as f64 / mass_total.max(1e-6))
             .sqrt()
@@ -2832,6 +2932,38 @@ impl Live {
                     self.bodies[*slot].id
                 );
             }
+        }
+        /* Журнал раскола: строка на часть — когда поле уже запечено (или
+         * честно потеряно, с причиной). Это и есть «что родилось». */
+        if self.split_log.active() {
+            for (n, (slot, _)) in born.iter().enumerate() {
+                let b = &self.bodies[*slot];
+                let (field, dims, lo, step) = match &b.sdf {
+                    Some(f) => (true, f.dims, f.lo, f.step),
+                    None => (false, [0usize; 3], [0i32; 3], 0.0f32),
+                };
+                let (bid, tets, parts_done) = (b.id, b.tets.len(), b.parts_done);
+                let why = lost.iter().find(|(s, _)| s == slot).map(|(_, w)| *w);
+                self.split_log.born(Born {
+                    event: ev,
+                    k: n + 1,
+                    total: created,
+                    id: bid,
+                    slot: *slot,
+                    tets,
+                    field,
+                    dims,
+                    lo,
+                    step,
+                    parts_done,
+                    parent: parent_id,
+                    born_gen: self.gpu.geom_generation(),
+                    why,
+                });
+            }
+            let born_tets: usize = born.iter().map(|(s, _)| self.bodies[*s].tets.len()).sum();
+            self.split_log
+                .split_end(ev, parent_id, parent_tets, bakes.len(), born.len(), born_tets);
         }
 
         // Слоты осколков ОБЯЗАНЫ уехать на GPU в этом же кадре: иначе снимок

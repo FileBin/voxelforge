@@ -23,6 +23,7 @@ pub mod live;
 pub mod loadlog;
 pub mod memlog;
 pub mod sim;
+pub mod splitlog;
 pub mod t1;
 pub mod t1root;
 pub mod tet;
