@@ -5367,6 +5367,85 @@ impl GpuSim {
         (ready, tris, max_tris, drops)
     }
 
+    /// `indexCount` КАЖДОГО слота банка — то же, что читает кадр в
+    /// `vkCmdDrawIndexedIndirect`, но по номеру слота.
+    ///
+    /// Зачем отдельно от `mesh_stats_dbg`: сводка «сколько слотов с мешем»
+    /// отвечает на «стало меньше», но не на «ПОЧЕМУ именно у этих трёх тел
+    /// меша нет». Проба (`probe_mesh_van`) и тест сверяют эти числа с
+    /// `bodies[slot].alive`: `0` у живого тела — пропавший с экрана меш, `>0` у
+    /// мёртвого слота — призрак прежнего жильца.
+    pub fn mesh_index_counts_dbg(&mut self, bank: usize) -> Vec<u32> {
+        let b = bank & 1;
+        let spb = self.mesh_slots_per_buf.max(1) as usize;
+        let mut out = Vec::with_capacity(self.cap);
+        for m in 0..self.mesh_cmd[b].len() {
+            let slots = self.cap.saturating_sub(m * spb).min(spb);
+            let mut c = vec![0u32; slots * 5];
+            unsafe {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.mesh_cmd[b][m],
+                        0,
+                        c.as_mut_ptr() as *mut c_void,
+                        c.len() * 4,
+                    ),
+                    "mesh cmd read (index counts)",
+                );
+            }
+            out.extend(c.chunks(5).map(|e| e[0]));
+        }
+        out
+    }
+
+    /// Погасить indirect-команду ОДНОГО слота во ВСЕХ банках.
+    ///
+    /// Нужен деспавну: слот переиспользуется, а `indexCount` прежнего жильца
+    /// остаётся в командном буфере (69804 индекса в пробе) — кадр рисует меш
+    /// тела, которого уже нет, пока какое-нибудь изменение состава не
+    /// пересоберёт меши. Пишем ту же команду, что и `mesh_cmd.comp`, но с
+    /// `indexCount = 0` (рисуется ничего), поэтому слот не «оживёт» ни в каком
+    /// банке. Барьер — как у `build_meshes_into`: кадр мог ещё читать банк.
+    pub fn clear_mesh_slot(&mut self, slot: usize) {
+        if slot >= self.cap {
+            return;
+        }
+        let (m, local) = mesh_slot_layout(slot, self.mesh_slots_per_buf);
+        if m >= self.mesh_cmd[0].len() {
+            return;
+        }
+        let cmd = [
+            0u32,
+            1u32,
+            (local * MAX_MESH_VERTS as usize) as u32,
+            0u32,
+            0u32,
+        ];
+        for bank in 0..2 {
+            if self.split {
+                let read_by = unsafe { vf_bank_read_value(self.ctx, bank as u32) };
+                if read_by > 0 {
+                    unsafe {
+                        let _ = vf_wait_timeline(self.ctx, VF_STREAM_FRAME, read_by, 2_000_000_000);
+                    }
+                }
+            }
+            unsafe {
+                check_status(
+                    vf_buffer_write(
+                        self.ctx,
+                        self.mesh_cmd[bank][m],
+                        local * 20,
+                        cmd.as_ptr() as *const c_void,
+                        20,
+                    ),
+                    "clear_mesh_slot",
+                );
+            }
+        }
+    }
+
     /// Одно тело обратно — только по событию (раскол, включение каркаса),
     /// а не в такте.
     pub fn read_body(&mut self, i: usize) -> Option<GpuBody> {
