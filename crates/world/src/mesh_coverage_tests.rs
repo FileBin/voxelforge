@@ -25,7 +25,7 @@
 
 use crate::field::NodeField;
 use crate::live::{Kind, Live};
-use crate::sim::find_shaders;
+use crate::sim::{find_shaders, GpuBody, GpuSim, Params};
 use crate::tet::TetBody;
 
 fn world_with_bodies(n: usize) -> Live {
@@ -213,4 +213,157 @@ fn every_part_of_a_split_body_is_drawn() {
         }
     }
     assert!(w.cracks >= 2, "серия ударов не расколола плиту: трещин {}", w.cracks);
+}
+
+/* --- ПОКРЫТИЕ КЛАССОВ ЧЁТНОСТИ ------------------------------------------- */
+
+/// Марш ОДНОГО поля прямым путём марчера (без мира): `GpuSim::build_meshes`.
+fn gpu_mesh(sh: &std::path::Path, f: &NodeField) -> (Vec<[f32; 6]>, Vec<u32>) {
+    unsafe { std::env::set_var("VF_MESH_DEBUG", "1") };
+    let mut body = GpuBody::default();
+    body.pos_r = [0.0, 0.6, 0.0, 0.35];
+    body.quat = [1.0, 0.0, 0.0, 0.0];
+    body.misc = [0.0, 0.0, 1.0 / 590.0, 1.0 / 60.0];
+    body.vel_m = [0.0, 0.0, 0.0, 1.0 / 590.0];
+    body.ang_i = [0.0, 0.0, 0.0, 1.0 / 60.0];
+    body.half_shape = [0.35, 0.35, 0.35, 1.0];
+    let params = Params {
+        lo: [-8.0, 0.0, -8.0],
+        hi: [8.0, 10.0, 8.0],
+        ..Params::default()
+    };
+    let mut gpu = GpuSim::new(vec![body], sh, params);
+    gpu.upload_geometry(&[vec![[
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]]]);
+    let items = [Some((f, [0.0f32, 0.0, 0.0]))];
+    gpu.upload_sdf(&items);
+    gpu.bake_parts(&items);
+    gpu.wait_idle();
+    gpu.build_meshes();
+    gpu.wait_idle();
+    let ic = gpu.mesh_index_count(0) as usize;
+    let (v, i) = gpu.read_mesh_debug(0, ic.max(1));
+    (v[..ic].to_vec(), i[..ic].to_vec())
+}
+
+/// Знаковый объём и покрытие боковой сетки (16×16, полшага узла) по мешу.
+fn volume_and_bins(verts: &[[f32; 6]], idx: &[u32]) -> (f64, usize) {
+    let mut vol = 0.0f64;
+    let mut lo = [f32::MAX; 2];
+    let mut hi = [f32::MIN; 2];
+    for v in verts {
+        lo[0] = lo[0].min(v[0]);
+        lo[1] = lo[1].min(v[2]);
+        hi[0] = hi[0].max(v[0]);
+        hi[1] = hi[1].max(v[2]);
+    }
+    let mut bins = std::collections::BTreeSet::new();
+    for t in idx.chunks_exact(3) {
+        let p = |k: u32| {
+            let v = verts[k as usize];
+            [v[0] as f64, v[1] as f64, v[2] as f64]
+        };
+        let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+        vol += (a[0] * (b[1] * c[2] - b[2] * c[1])
+            - a[1] * (b[0] * c[2] - b[2] * c[0])
+            + a[2] * (b[0] * c[1] - b[1] * c[0]))
+            / 6.0;
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = [
+            u[1] * w[2] - u[2] * w[1],
+            u[2] * w[0] - u[0] * w[2],
+            u[0] * w[1] - u[1] * w[0],
+        ];
+        let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+        if n[1].abs() / nl > 0.5 && hi[0] > lo[0] && hi[1] > lo[1] {
+            let bx = (((a[0] as f32 - lo[0]) / (hi[0] - lo[0])) * 15.999) as i32;
+            let bz = (((a[2] as f32 - lo[1]) / (hi[1] - lo[1])) * 15.999) as i32;
+            bins.insert((bx, bz));
+        }
+    }
+    (vol, bins.len())
+}
+
+/// ТОЛСТЫЕ тела обязаны совпасть с прежним покрытием БИТ-В-БИТ: адаптивный
+/// обход включается только по признаку `sim::thin_field`, и плита с шаром под
+/// него не попадают. Числа — эталон из сверки CPU↔GPU (`marching_tets.comp`).
+#[test]
+fn thick_fields_are_meshed_exactly_as_before() {
+    let sh = find_shaders(None).expect("нет SPIR-V: задайте VF_SHADERS (nix build .#spirv)");
+    let plate = TetBody::cube([0.0, 0.0, 0.0], 8, 1);
+    let (v, i) = gpu_mesh(&sh, plate.sdf());
+    assert_eq!(i.len() / 3, 23268, "плита: треугольников должно быть 23268");
+    let (vol, _) = volume_and_bins(&v, &i);
+    assert!(
+        (vol - 1.40568).abs() < 1e-4,
+        "плита: объём {vol:.5}, эталон 1.40568"
+    );
+    let ball = TetBody::ball([0.0, 0.0, 0.0], 1.0, 0);
+    let (v, i) = gpu_mesh(&sh, ball.sdf());
+    assert_eq!(i.len() / 3, 9276, "шар r=1: треугольников должно быть 9276");
+    let (vol, _) = volume_and_bins(&v, &i);
+    assert!(
+        (vol - 4.16371).abs() < 1e-4,
+        "шар r=1: объём {vol:.5}, эталон 4.16371"
+    );
+}
+
+/// ТОНКОЕ поле обязано марчиться по ВСЕМ восьми подрешёткам чётности:
+/// до правки такой меш собирался дырками или не собирался вовсе (0
+/// треугольников на поле 7³ с единственным узлом<0 смешанной чётности).
+#[test]
+fn thin_field_is_marched_over_all_parity_classes() {
+    let sh = find_shaders(None).expect("нет SPIR-V: задайте VF_SHADERS (nix build .#spirv)");
+
+    /* Крайний случай из `mixed_parity_field_yields_no_surface_but_tet_field_does`:
+     * единственный узел<0 — смешанной чётности, базовое покрытие его не видит. */
+    let mut tiny = NodeField {
+        lo: [-12, -9, -15],
+        dims: [7, 7, 7],
+        val: vec![5.0; 343],
+        step: 0.035,
+    };
+    let i = (((-12 + 15) * 7) + (-6 + 9)) * 7 + (-9 + 12);
+    tiny.val[i as usize] = -0.026;
+    let (_v, idx) = gpu_mesh(&sh, &tiny);
+    assert!(
+        idx.len() >= 3,
+        "поле 7³ с узлом<0 смешанной чётности: {} треугольников — адаптивное покрытие не сработало",
+        idx.len() / 3
+    );
+
+    /* Тонкий осколок: срез плиты 4 в ОДИН узел, лежащий на НЕЧЁТНОМ слое —
+     * ровно тот класс, которого нет среди углов базовой ячейки. До правки:
+     * 768 треугольников и 64 из 256 боковых бинов, объём в 16 раз меньше
+     * настоящего. */
+    let small = TetBody::cube([0.0, 0.0, 0.0], 4, 1);
+    let sf = small.sdf().clone();
+    let slab = crate::field::intersect_plane(
+        &crate::field::intersect_plane(&sf, [0.0, 1.0, 0.0], 1.5),
+        [0.0, -1.0, 0.0],
+        -0.5,
+    );
+    let (v, i) = gpu_mesh(&sh, &slab);
+    assert!(
+        i.len() / 3 > 5000,
+        "тонкий срез: {} треугольников — поверхность построена кусками",
+        i.len() / 3
+    );
+    let (vol, bins) = volume_and_bins(&v, &i);
+    /* Ноль поля лежит между узлами (±0.5 узла), поэтому срез в один узел даёт
+     * толщину ~0.5 узла = 0.035 м: 1.12² · 0.035 = 0.0439 м³. */
+    let expect = 1.12f64 * 1.12 * 0.035;
+    assert!(
+        (vol / expect - 1.0).abs() < 0.3,
+        "тонкий срез: объём {vol:.5}, ожидалось ~{expect:.5} — поверхность дырявая"
+    );
+    assert!(
+        bins >= 250,
+        "тонкий срез: покрыто {bins} из 256 боковых бинов — на экране «кружево»"
+    );
 }

@@ -56,3 +56,9 @@ required-features = ["live"]
 [[bin]]
 name = "vf-mesh-cost"
 path = "src/bin/vf_mesh_cost.rs"
+
+# Проверка покрытия классов чётности: толстые поля (плита/шары) обязаны
+# марчиться бит-в-бит, тонкие (толщина 1–3 узла) — без дыр; здесь же цена.
+[[bin]]
+name = "vf-mesh-parity"
+path = "src/bin/vf_mesh_parity.rs"
