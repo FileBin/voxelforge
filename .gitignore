@@ -5,3 +5,9 @@ demos/out/
 shaders/spv/
 shaders/spv-out
 spv/
+
+# Логи отладки и вывод прогонов — не в репозиторий
+*.log
+output.*
+dmesg.*
+out/
