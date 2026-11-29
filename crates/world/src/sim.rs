@@ -2933,6 +2933,11 @@ impl GpuSim {
         let mut pushes: Vec<Push> = Vec::with_capacity(n_chunks);
         let mut offs_all: Vec<[u64; 5]> = Vec::with_capacity(n_chunks);
         let mut lens_all: Vec<[u64; 5]> = Vec::with_capacity(n_chunks);
+        if std::env::var("VF_DEBUG").is_ok() {
+            eprintln!(
+                "[mesh] n={nbody} chunk={chunk} per_slot_v={per_slot_v} per_slot_i={per_slot_i} limit={limit} align={align} verts_chunk={verts_chunk} n_chunks={n_chunks}"
+            );
+        }
         let mut base = 0u32;
         while base < nbody {
             let cnt = chunk.min(nbody - base);
@@ -2950,6 +2955,9 @@ impl GpuSim {
             len[3] = idx_chunk;
             ofs[4] = (base as u64) * 5 * 4;
             len[4] = (cnt as u64) * 5 * 4;
+            if std::env::var("VF_DEBUG").is_ok() {
+                eprintln!("[mesh] chunk base={base} cnt={cnt} ofs={ofs:?} len={len:?}");
+            }
             pushes.push(push_k);
             offs_all.push(ofs);
             lens_all.push(len);
