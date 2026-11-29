@@ -222,9 +222,14 @@ fn copies_candidates(
     snap: &[voxelforge_world::sim::GpuBody],
     ball: usize,
     dt: f32,
-) -> (usize, usize) {
+) -> (usize, usize, usize, f32) {
     let b = &snap[ball];
-    let Some((hi_i, th_i, _)) = box_of(&w.bodies[ball]) else { return (0, 0) };
+    /* ЦЕНА ПРЕФИЛЬТРА ПО КОПИЯМ: насколько минимум по копиям отличается от
+     * ТОЧНОГО минимума по всему отрезку relative-пути, и сколько тел точный
+     * минимум пускает в кандидаты, а копии — нет. Это и есть ответ на вопрос
+     * «может ли тонкая цель проскочить между копиями». */
+    let (mut misses, mut max_err) = (0usize, 0.0f32);
+    let Some((hi_i, th_i, _)) = box_of(&w.bodies[ball]) else { return (0, 0, 0, 0.0) };
     let step = (0.5 * th_i).max(1e-4);
     let mut vmax = 0.0f32;
     for j in 0..w.bodies.len() {
@@ -237,7 +242,9 @@ fn copies_candidates(
     }
     let path = vmax * dt;
     let copies = ((path / step).ceil() as usize).clamp(1, 64);
+    let nbits = copies;
     let mut hit = vec![false; w.bodies.len()];
+    let mut dmin = vec![f32::MAX; w.bodies.len()];
     for k in 0..=copies {
         let s = k as f32 / copies as f32;
         let cp = [
@@ -246,7 +253,7 @@ fn copies_candidates(
             b.pos_r[2] + b.vel_m[2] * dt * s,
         ];
         for j in 0..w.bodies.len() {
-            if j == ball || !w.bodies[j].alive || hit[j] {
+            if j == ball || !w.bodies[j].alive {
                 continue;
             }
             let Some((hi_j, _, _)) = box_of(&w.bodies[j]) else { continue };
@@ -258,12 +265,52 @@ fn copies_candidates(
             ];
             let d = [cp[0] - op[0], cp[1] - op[1], cp[2] - op[2]];
             let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            dmin[j] = dmin[j].min(dl);
             if dl <= hi_i + hi_j + 0.05 {
                 hit[j] = true;
             }
         }
     }
-    (hit.iter().filter(|v| **v).count(), copies)
+    /* точный минимум по отрезку relative-пути — эталон для копий */
+    for j in 0..w.bodies.len() {
+        if j == ball || !w.bodies[j].alive || dmin[j] > 1e29 {
+            continue;
+        }
+        let Some((hi_j, _, _)) = box_of(&w.bodies[j]) else { continue };
+        let o = &snap[j];
+        let vd = [
+            (b.vel_m[0] - o.vel_m[0]) * dt,
+            (b.vel_m[1] - o.vel_m[1]) * dt,
+            (b.vel_m[2] - o.vel_m[2]) * dt,
+        ];
+        let wp = [
+            o.pos_r[0] - b.pos_r[0],
+            o.pos_r[1] - b.pos_r[1],
+            o.pos_r[2] - b.pos_r[2],
+        ];
+        let dd = vd[0] * vd[0] + vd[1] * vd[1] + vd[2] * vd[2];
+        let tt = if dd > 1e-12 {
+            ((wp[0] * vd[0] + wp[1] * vd[1] + wp[2] * vd[2]) / dd).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let d = [wp[0] - vd[0] * tt, wp[1] - vd[1] * tt, wp[2] - vd[2] * tt];
+        let exact = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        /* ошибку сетки меряем только у тел В ПОЛОСЕ кандидатов: у далёких тел
+         * абсолютная разница большая и ничего не значит. */
+        if exact <= hi_i + hi_j + 0.10 {
+            if dmin[j] - exact > max_err {
+                max_err = dmin[j] - exact;
+                if std::env::var("VF_PREFDBG").is_ok() {
+                    println!("      преф: тело {j} копий {copies} n {nbits} exact {exact:.4} копии {:.4} a {hi_i:.3} b {hi_j:.3}", dmin[j]);
+                }
+            }
+        }
+        if exact <= hi_i + hi_j + 0.05 && !hit[j] {
+            misses += 1;
+        }
+    }
+    (hit.iter().filter(|v| **v).count(), copies, misses, max_err)
 }
 
 fn main() {
@@ -404,6 +451,7 @@ fn main() {
     );
     let mut prev: Vec<[f32; 4]> = w.gpu.read_bodies().iter().map(|g| g.vel_m).collect();
     let (mut tot_cand, mut tot_copies, mut tot_res, mut tot_hit) = (0usize, 0usize, 0usize, 0usize);
+    let (mut tot_miss, mut tot_err) = (0usize, 0.0f32);
     let mut ball_dv = 0.0f32;
     let mut vx0 = speed as f32;
     let mut first: Option<(usize, f32, f32)> = None;
@@ -415,9 +463,11 @@ fn main() {
         let x = g[ball].pos_r[0];
         let vx = g[ball].vel_m[0];
         let cand = gate_pairs(&w, &g, ball, dt);
-        let (cop, ncop) = copies_candidates(&w, &g, ball, dt);
+        let (cop, ncop, miss, merr) = copies_candidates(&w, &g, ball, dt);
         tot_cand = tot_cand.max(cand);
         tot_copies = tot_copies.max(cop);
+        tot_miss = tot_miss.max(miss);
+        tot_err = tot_err.max(merr);
         w.step(dt, substeps, 12);
         w.gpu.wait_idle();
         let g2 = w.gpu.read_bodies();
@@ -460,7 +510,7 @@ fn main() {
         }
         if trace || !ev_ball.is_empty() || hit > 0 {
             println!(
-                "{t:4} · x {x:7.3} · vx {vx:7.2} · кан {cand:3} · коп {cop:3} (копий {ncop:2}) · реш {res:2} · зад {hit:3} (max Δv {dv_max:6.2}) · событий {nev}",
+                "{t:4} · x {x:7.3} · vx {vx:7.2} · кан {cand:3} · коп {cop:3} (копий {ncop:2}, промах {miss}) · реш {res:2} · зад {hit:3} (max Δv {dv_max:6.2}) · событий {nev}",
                 res = ev_ball.len(),
                 nev = ev.len()
             );
@@ -472,6 +522,9 @@ fn main() {
     let g = w.gpu.read_bodies();
     let vx_end = g[ball].vel_m[0];
     let passed = last_x > pile_hi;
+    println!(
+        "\nПРЕФИЛЬТР: промахов копий (точный минимум пускает, копии нет) {tot_miss} · макс ошибка сетки копий {tot_err:.4} м",
+    );
     println!(
         "\nИТОГ: кан макс {tot_cand} · коп макс {tot_copies} · решённых пар с шаром ВСЕГО {tot_res} · задето осколков макс за такт {tot_hit} · vx {:.2} -> {:.2} · Δv шара {:.2} · x конца {last_x:.3} (куча до {pile_hi:.2}) · {}",
         speed,
