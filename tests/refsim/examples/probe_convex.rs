@@ -74,7 +74,9 @@ fn main() {
     let ms_gpu_labels = gl.ms;
 
     let t1 = std::time::Instant::now();
-    let cpu = convex::decompose(&f);
+    /* Оракул — БЕЗ шага связности: `run_convex` получает поле одного тела и
+     * стартует с одной части (`INIT` в convex.comp). */
+    let cpu = convex::decompose_whole(&f);
     let ms_cpu = t1.elapsed().as_secs_f64() * 1e3;
 
     let gpu_solid: usize = g.parts.iter().map(|p| p.count).sum();

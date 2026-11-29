@@ -73,10 +73,17 @@ const uint M_HI = 11u;   /* 11..13 */
 const uint M_PLANE = 14u;
 const uint M_AXIS = 15u;
 
-/* Пороги — те же, что у CPU-оракула (`convex::TOL_FRAC`, `DEFECT_FRAC`). */
+/* Пороги — те же, что у CPU-оракула: `convex::TOL_FRAC`, `TOL_ABS_STEPS`,
+ * `DEFECT_FRAC`, `SURFACE_BAND`, `MIN_SURF`. Пары чисел проверяет тест
+ * `convex_tols_match_shader` (crates/world/src/convex.rs), поэтому здесь —
+ * ТОЛЬКО литералы, без выражений: тест парсит эту строку. */
 const float TOL_FRAC = 0.04;
+const float TOL_ABS_STEPS = 2.0;
 const float DEFECT_FRAC = 0.05;
 const float SURFACE_BAND = 1.5;
+/* Сколько поверхностных узлов обязано попасть в выборку части: меньше —
+ * статистики нет, часть дробится по одной ступеньке сетки (см. `convex::MIN_SURF`). */
+const uint MIN_SURF = 8u;
 
 uint nx() { return pc.grid.x; }
 uint ny() { return pc.grid.y; }
@@ -226,7 +233,12 @@ void main() {
         vec3 hi = vec3(float(meta[midx(p, M_HI + 0u)]), float(meta[midx(p, M_HI + 1u)]),
                        float(meta[midx(p, M_HI + 2u)]));
         float diag = max(max(hi.x - lo.x, hi.y - lo.y), hi.z - lo.z);
-        float tol = TOL_FRAC * max(diag, 1.0);
+        /* Допуск — ОДНА формула с CPU-оракулом (`convex::tol_steps`):
+         * `max(4 % габарита части, 2 шага поля)`. Прежний вариант
+         * `TOL_FRAC * max(diag, 1.0)` был чисто относительным: на мелкой части
+         * (10 узлов) он давал 0.4 узла — ступеньку сетки, и GPU резал там, где
+         * CPU-оракул уже нет; наборы частей на контактах расходились. */
+        float tol = max(TOL_FRAC * diag, TOL_ABS_STEPS);
         float best = 0.0;
         /* Кандидаты — ТОЛЬКО узлы выборки поверхности своей части: максимум
          * линейной функции по телу достигается на границе, поэтому внутренние
@@ -260,7 +272,9 @@ void main() {
         }
         uint cnt = meta[midx(gid, M_COUNT)];
         uint surf = meta[midx(gid, M_SURF)];
-        if (cnt == 0u || surf < 8u) {
+        /* Выборка меньше MIN_SURF узлов — статистики нет (одна ступенька сетки
+         * даёт 100 % «нарушителей»); то же условие у `convex::MIN_SURF`. */
+        if (cnt == 0u || surf < MIN_SURF) {
             return;
         }
         float frac = float(meta[midx(gid, M_BAD)]) / float(surf);
