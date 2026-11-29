@@ -31,6 +31,13 @@
  *      наклонную нормаль, моменты не сокращаются, и шар раскручивается от
  *      вертикального удара (измерено: спин −11.8 рад/с). SAT по той же причине
  *      берёт ОДНУ ось на пару.
+ *   5a. ТОЧКИ МАНИФЕСТА — ИЗ РЕАЛЬНЫХ УЗЛОВ, а не из средних по куску сетки.
+ *      Средние (по одной точке на поток) менялись от того, как строки
+ *      разложены по потокам: на одной геометрии число контактов плясало
+ *      −5.3 %/−0.5 %/−2.2 %, а «ровная» раскладка по 16 строк давала +21 %.
+ *      Физика не имеет права зависеть от раскладки работы. Теперь поток
+ *      кладёт в общую таблицу САМ УЗЕЛ-кандидат (ключ от геометрии узла, не
+ *      от потока), и выбор 4 точек читает таблицу — см. cand_push.
  *   6. ЧАСТИ. Пара ссылается на ЧАСТЬ тела (`part_pack`): перебор идёт по
  *      пересечению габаритов ДВУХ ЧАСТЕЙ, а не двух полей. Габарит части — по
  *      занятым узлам (его публикует `convex.comp`), поэтому у осколка, чьё поле
@@ -70,6 +77,28 @@ layout(std430, set = 0, binding = 8) readonly buffer PartCnt { uint pcnts[]; };
 shared vec4 s_cp[SEEDS];   /* xyz — среднее куска сетки, w — зазор (1e30 — пусто) */
 shared vec4 s_cw[SEEDS];   /* x — узлов перекрытия, y — спекулятивных пар */
 
+/* ---------- ТАБЛИЦА КАНДИДАТОВ ПАРЫ (общая память) ----------
+ *
+ * Зачем не «append по atomicAdd»: порядок atomicAdd между потоками не
+ * определён, и при переполнении ёмкости в список попали бы случайные узлы,
+ * то есть раскладка снова решала бы, какие точки выбрать. Поэтому слот
+ * выбирается ХЕШЕМ УЗЛА, а в слоте остаётся кандидат с максимальным ключом
+ * (atomicMax): множество зависит только от геометрии, переполнения нет по
+ * построению, ёмкость ограничена числом слотов.
+ *
+ * Ключ — (метка «внутри» << 31) | (ранг << 16) | линейный индекс узла в поле
+ * затравки. Индекс влезает в 16 бит: SDF_STRIDE = 65024 < 65536 (совпадает с
+ * Rust, см. sim::SDF_STRIDE). Ранг — старшие биты хеша: в слоте остаётся
+ * случайный узел пятна, поэтому выборка равномерна и «самая далёкая» точка
+ * садится на КРАЙ пятна, а не на первую строку перебора. При равном ранге
+ * atomicMax оставляет больший индекс — полный порядок, от порядка операций
+ * результат не зависит.
+ */
+const uint CAND_CAP = 128u;            /* степень двойки */
+const uint CAND_IN = 0x80000000u;      /* узел перекрытия, не спекулятивный */
+
+shared uint s_cand[CAND_CAP];
+
 vec3 qrot(vec4 q, vec3 v) {
     vec3 u = q.yzw;
     float w = q.x;
@@ -87,6 +116,28 @@ float ds_step(SdfDesc da, SdfDesc db) { return min(da.step_pad.x, db.step_pad.x)
 /* узел (в координатах узлов) → мир */
 vec3 node_to_world(Body bd, SdfDesc d, vec3 n) {
     return qrot(bd.quat, d.shift.xyz + n * d.step_pad.x) + bd.pos_r.xyz;
+}
+
+/* ---------- таблица кандидатов: запись и чтение (см. s_cand выше) ---------- */
+
+void cand_push(SdfDesc d, ivec3 local, bool inside) {
+    ivec3 dm = dims_of(d);
+    uint idx = (uint(local.z) * uint(dm.y) + uint(local.y)) * uint(dm.x) + uint(local.x);
+    uint h = (uint(local.x) * 73856093u) ^ (uint(local.y) * 19349663u)
+           ^ (uint(local.z) * 83492791u);
+    uint key = (inside ? CAND_IN : 0u) | (((h >> 16) & 0x7FFFu) << 16) | (idx & 0xFFFFu);
+    atomicMax(s_cand[h & (CAND_CAP - 1u)], key);
+}
+
+/* ключ таблицы → узел поля затравки (координаты узла, не мира) */
+ivec3 cand_local(uint key, SdfDesc d) {
+    ivec3 dm = dims_of(d);
+    uint idx = key & 0xFFFFu;
+    ivec3 local;
+    local.x = int(idx % uint(dm.x));
+    local.y = int((idx / uint(dm.x)) % uint(dm.y));
+    local.z = int(idx / (uint(dm.x) * uint(dm.y)));
+    return local;
 }
 
 /* мир → узел (дробный, для трилинейной выборки) */
@@ -358,14 +409,26 @@ Best scan(
     int z0 = lo_i.z;
     uint sy = uint(span.y);
     uint rows = uint(span.y) * uint(span.z);
+    /* РАСКЛАДКА СТРОК ПО ПОТОКАМ. Результат обязан быть ОДИН: точки контакта
+     * теперь берутся из таблицы реальных узлов (cand_push), а не из средних
+     * по кускам. Вариант BLK16 (блоки по 16 строк вразбивку, ровнее по
+     * нагрузке) существует ТОЛЬКО чтобы проверять это равенство замером:
+     * probe_manifest гоняет одну сцену обоими вариантами. */
+#ifdef SEED_LAYOUT_BLK16
+    const uint SEG = 16u;
+    uint rbeg = min(rows, lane * SEG);
+    uint rend = min(rows, rbeg + SEG);
+#else
     uint rper = max(1u, (rows + SEEDS - 1u) / SEEDS);
     uint rbeg = lane * rper;
     uint rend = min(rows, rbeg + rper);
+#endif
     /* границы сетки партнёра в координатах узлов (с тем же допуском 1e-3,
      * что у `in_grid`, плюс запас: лишний узел безвреден, потеря — нет) */
     vec3 glim_lo = vec3(dt.lo_dims.xyz) - vec3(2e-3);
     vec3 glim_hi = vec3(dt.lo_dims.xyz + dims_of(dt) - ivec3(1)) + vec3(2e-3);
 
+    for (;;) {
     for (uint r = rbeg; r < rend; r++) {
         int y = y0 + int(r % sy);
         int z = z0 + int(r / sy);
@@ -447,6 +510,10 @@ Best scan(
                     psum += w;
                     pcnt += 1.0;
                     if (gap0 < pgap) pgap = gap0;
+                    /* в таблицу — и глубокие узлы: при большом перекрытии
+                     * поверхностных кандидатов нет вовсе, и пятно держится на
+                     * узлах внутри пересечения (их же усреднял старый код) */
+                    cand_push(ds, node - ds.lo_dims.xyz, true);
                 }
                 continue;
             }
@@ -483,6 +550,8 @@ Best scan(
                 psum += cp;
                 pcnt += 1.0;
                 if (cgap < pgap) pgap = cgap;
+                /* в таблицу кандидатов — сам узел (см. cand_push) */
+                cand_push(ds, node - ds.lo_dims.xyz, true);
             } else {
                 /* Спекулятивный (зазор): пересечения нет, берём пару ближайших
                  * точек — она между поверхностями. НО только тех, кто в ШАГЕ от
@@ -500,9 +569,18 @@ Best scan(
                     ssum += cp;
                     scnt += 1.0;
                     if (cgap < sgap) sgap = cgap;
+                    cand_push(ds, node - ds.lo_dims.xyz, false);
                 }
             }
             }
+        }
+#ifdef SEED_LAYOUT_BLK16
+        rbeg += SEEDS * SEG;
+        if (rbeg >= rows) break;
+        rend = min(rows, rbeg + SEG);
+#else
+        break;
+#endif
     }
     best.cnt_in = pcnt;
     best.cnt_sp = scnt;
@@ -581,6 +659,11 @@ void main() {
      * на месте: контакт есть через такт, скорость гуляет 0.1–0.5 м/с). */
     if (live) marg = 3.0 * ds_step(da, db) + length(A.vel_m.xyz - B.vel_m.xyz) * pc.prm0.x;
     if (live) a_seed = da.step_pad.x <= db.step_pad.x;   /* затравки — по мелкому полю */
+
+    /* Таблицу кандидатов пары чистит ВСЯ группа (barrier обязателен: поток
+     * пишет в неё atomicMax-ом уже во время перебора). */
+    for (uint k = lane; k < CAND_CAP; k += SEEDS) s_cand[k] = 0u;
+    barrier();
 
     Best best;
     best.gap = 1e30; best.p = vec3(0.0); best.n = vec3(0.0);
@@ -702,7 +785,6 @@ void main() {
         p0 = mid2;
         if (mv < 5e-4) break;
     }
-    float step = ds_step(da, db);
     if (!fin) {
         /* градиенты в центре сонаправлены (точка в толще одного тела) — нормаль
          * по ЦЕНТРАМ ЧАСТЕЙ: у пары частей это честнее центра тела (у Г-образной
@@ -725,52 +807,84 @@ void main() {
     /* Плоскость приложения — середина перекрытия: импульс работает от центра
      * пятна, а не от чьей-то поверхности. */
     float plane = dot(mid, n_ab);
-    /* Пятно — только точки В ПЛИТКЕ перекрытия (допуск — шаг узла): остальные
-     * лежат в толще тела и дали бы момент не туда. */
-    float sa = dot(pa, n_ab);
-    float sb = dot(pb, n_ab);
-    float slo = min(sa, sb) - step;
-    float shi = max(sa, sb) + step;
-
     /* МАНИФЕСТ: 1-я точка — центр пятна, дальше «самая далёкая от уже
      * выбранных»: на плоском пятне так выходят его углы, и куб стоит, а не
-     * качается. Все точки — при ОДНОЙ нормали и ОДНОЙ глубине. */
+     * качается. Все точки — при ОДНОЙ нормали и ОДНОЙ глубине.
+     *
+     * Точки берутся из ТАБЛИЦЫ РЕАЛЬНЫХ УЗЛОВ (s_cand), а не из средних по
+     * куску сетки: средние зависели от раскладки строк по потокам, и число
+     * контактов менялось от раскладки. Ветка «перекрытие/спекулятивные»
+     * выбирается по тому, что вообще есть в таблице (use_in — тот же признак,
+     * что и для центра пятна).
+     *
+     * Сравнения — в ЦЕЛЫХ узловых координатах (см. ниже): только они не
+     * зависят ни от порядка обхода, ни от последних разрядов позы. */
     vec3 pick_p[4];
-    uint npick = 0u;
-    float r2 = (1.5 * step) * (1.5 * step);
+    vec3 pick_ln[4];
+    uint npick = 1u;
     pick_p[0] = mid;
-    npick = 1u;
-    bool used[SEEDS];
-    for (uint k = 0u; k < SEEDS; k++) {
-        used[k] = false;
-        vec4 cp = s_cp[k];
-        if (cp.w >= 1e29) continue;
-        /* точки — только из ПЕРЕКРЫТИЯ (или, если его нет, из пар ближайших
-         * точек): иначе в пятно попадут узлы плиты в стороне от тела */
-        if (use_in ? s_cw[k].x < 0.5 : s_cw[k].y < 0.5) continue;
-        float s = dot(cp.xyz, n_ab);
-        if (s < slo || s > shi) continue;
-        float d = distance(cp.xyz, mid);
-        if (d * d <= r2) continue;
-        used[k] = true;
+
+    uint setbit = use_in ? CAND_IN : 0u;
+    /* Таблица писалась из поля ЗАТРАВКИ (более мелкого), и выбор идёт в ЕГО
+     * УЗЛАХ: координаты узлов — целые, расстояния между ними точны, поэтому
+     * результат не зависит ни от порядка обхода, ни от последних разрядов
+     * позы. В мире это было бы сравнение расстояний, собранных из повёрнутых
+     * поз: разница в 1e-6 м переворачивала выбор «самой далёкой» точки между
+     * двумя почти равными кандидатами (замер: 4-я точка уезжала на 20-70 мм
+     * между раскладками при той же глубине). Шаг узла одинаков по осям, так
+     * что сравнение в узлах эквивалентно метрам с точностью до множителя. */
+    SdfDesc dmf = a_seed ? da : db;
+    Body Bmf = a_seed ? A : B;
+    vec3 vsum = vec3(0.0);
+    uint nval = 0u;
+    for (uint k = 0u; k < CAND_CAP; k++) {
+        uint key = s_cand[k];
+        if (key == 0u || (key & CAND_IN) != setbit) continue;
+        vsum += vec3(cand_local(key, dmf));
+        nval++;
     }
-    while (npick < 4u) {
-        uint bestk = 0u;
-        float bd = r2;
-        for (uint k = 0u; k < SEEDS; k++) {
-            if (!used[k]) continue;
-            float m = 1e30;
-            for (uint j = 0u; j < npick; j++) m = min(m, distance(s_cp[k].xyz, pick_p[j]));
-            if (m * m > bd) { bd = m * m; bestk = k; }
+    /* Центр отсчёта — СРЕДНЕЕ узлов выборки. Сумма целых узловых координат
+     * точна в float (128 · 65024 < 2^24), поэтому порядок обхода на неё не
+     * влияет, в отличие от mid: тот собран из средних по кускам сетки и шумит
+     * в последнем разряде. */
+    vec3 ref = nval > 0u ? vsum / float(nval) : vec3(0.0);
+    const float R2N = 1.5 * 1.5;   /* 1.5 шага узла в узловых единицах */
+    for (uint j = 1u; j < 4u && nval > 0u; j++) {
+        float bd = R2N;
+        uint bidx = 0xFFFFFFFFu;
+        vec3 bl = vec3(0.0);
+        bool found = false;
+        for (uint k = 0u; k < CAND_CAP; k++) {
+            uint key = s_cand[k];
+            if (key == 0u || (key & CAND_IN) != setbit) continue;
+            uint idx = key & 0xFFFFu;
+            vec3 ln = vec3(cand_local(key, dmf));
+            /* точку ближе 1.5 шага к центру пятна не берём — она дублирует
+             * центральную опору (тот же порог, что раньше) */
+            vec3 rw = ln - ref;
+            if (dot(rw, rw) <= R2N) continue;
+            float d2;
+            if (j == 1u) {
+                d2 = dot(rw, rw);
+            } else {
+                d2 = 1e30;
+                for (uint l = 1u; l < j; l++) {
+                    vec3 dw = ln - pick_ln[l];
+                    d2 = min(d2, dot(dw, dw));
+                }
+            }
+            /* равенство разрешается индексом узла — полный порядок, поэтому
+             * итог не зависит от порядка обхода таблицы */
+            if (d2 > bd || (d2 == bd && idx < bidx)) { bd = d2; bidx = idx; bl = ln; found = true; }
         }
-        if (bd <= r2) break;
-        /* на плоскость контакта — вдоль нормали */
-        vec3 q = s_cp[bestk].xyz;
-        q += n_ab * (plane - dot(q, n_ab));
-        pick_p[npick] = q;
+        if (!found) break;
+        pick_ln[j] = bl;
+        /* в мир — только на выдачу (позиции на плоскости контакта) */
+        vec3 bw = node_to_world(Bmf, dmf, bl + vec3(dmf.lo_dims.xyz));
+        pick_p[j] = bw + n_ab * (plane - dot(bw, n_ab));
         npick++;
-        used[bestk] = false;
     }
+
 
     for (uint j = 0u; j < npick; j++) {
         push_contact(ia, ib, pick_p[j], n_ab, depth);
