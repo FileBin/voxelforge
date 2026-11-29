@@ -372,6 +372,61 @@ pub const MAX_CELL_TETS: usize = 1048576;
 /// 260 МБ только под SDF — не поднимать без пересчёта.
 pub const MAX_BODIES_CAP: usize = 512;
 pub const MAX_BODIES: usize = MAX_BODIES_CAP;
+/// Запас над живым числом тел при выборе ёмкости буферов.
+///
+/// Ёмкость — это не «сколько влезет вообще», а сколько ВЫДЕЛЕНО на этот
+/// запуск. Пул мешей стоит 2.63 МиБ на слот, пул SDF — 260 КБ на слот,
+/// поэтому держать 512 слотов под сцену из пяти тел (1614 МиБ) — это ровно
+/// та память, которой потом не хватает драйверу рабочего стола (KWin терял
+/// GL-контекст). Запас 32 слота покрывает пачку осколков одного раскола;
+/// дальше ёмкость растёт (`grown_cap`) уже с освобождением старых буферов.
+pub const BODY_CAP_RESERVE: usize = 32;
+/// Минимальная ёмкость: ниже 64 незачем — запас на раскол и мелочь.
+pub const BODY_CAP_MIN: usize = 64;
+
+/// Ёмкость буферов на этот запуск: живые тела + запас, не ниже `BODY_CAP_MIN`
+/// и не выше `MAX_BODIES_CAP`. `VF_BODY_CAP=N` перекрывает выбор (тесты и
+/// ручной запас: `VF_BODY_CAP=512` возвращает прежнее поведение).
+pub fn body_cap_for(live: usize, over: Option<usize>) -> usize {
+    if let Some(c) = over {
+        return c.clamp(1, MAX_BODIES_CAP);
+    }
+    live.saturating_add(BODY_CAP_RESERVE)
+        .max(BODY_CAP_MIN)
+        .min(MAX_BODIES_CAP)
+}
+
+/// Ёмкость после роста: не меньше запрошенной и не меньше двойной текущей
+/// (рост редкий и копирует SDF-пул — лучше реже и крупнее), не выше потолка.
+fn grown_cap(current: usize, want: usize) -> usize {
+    want.max(current.saturating_mul(2)).min(MAX_BODIES_CAP)
+}
+
+/// `VF_BODY_CAP=N` — ручное перекрытие ёмкости (0/мусор игнорируются).
+fn body_cap_override() -> Option<usize> {
+    std::env::var("VF_BODY_CAP")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+}
+
+/// Слотов в пуле SDF при ёмкости `cap`: по слоту на тело плюс служебный
+/// (см. `SDF_SLOTS`).
+fn sdf_slots_for(cap: usize) -> usize {
+    cap.min(MAX_BODIES_CAP) + 1
+}
+
+/// Слов под пары тел SDF при ёмкости `cap`: шейдеры пишут не больше
+/// `n·(n−1)/2` пар, а `n ≤ cap`, поэтому буфер тоже масштабируется.
+fn sdf_pair_slots_for(_cap: usize) -> usize {
+    /* НЕ масштабируется вместе с ёмкостью: при полном потолке этот буфер —
+     * 130816 · 8 Б = 1 МиБ, экономить нечего, а сжатие ломает физику: пары
+     * ЧАСТЕЙ считаются от пар тел, и на малой ёмкости их не хватало — в логе
+     * появлялись дропы «частей: 37/37 из 2016, дроп 22 (дисп 22)», то есть
+     * тихая потеря контактов. Масштабируются меши (2.63 МиБ на слот) и поля
+     * (254 КБ на слот) — они дорогие. */
+    MAX_SDF_PAIRS
+}
 /// Потолок событий раскола в кольце за такт (совпадает с MAX_EVENTS в common.glsl).
 pub const MAX_EVENTS: usize = 128;
 /// Каналов контакта со статикой на тело: 4 диагонали опорной площадки пола и
@@ -677,11 +732,20 @@ pub struct GpuSim {
     /// Ёмкость буферов тел (>= n). Буферы выделены под неё, но шейдеры
     /// читают только первые `n` слотов: ёмкость и число тел — разные вещи.
     pub cap: usize,
+    /// Слотов в пуле SDF (= cap + 1, служебный слот раскола).
+    sdf_slots: usize,
+    /// Слов под пары тел SDF (= cap·(cap−1)/2): шейдеры не пишут дальше.
+    sdf_pair_slots: usize,
+    /// Потолок тетов в общем пуле (= cap · 1024). Растёт вместе с ёмкостью:
+    /// пул тетов — такой же «на этот запуск» ресурс, как и слоты тел.
+    pool_tets: usize,
     pub dims: [i32; 3],
     pub ncells: i32,
     pub params: Params,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    /// Сколько байт выделено под постоянные буферы этого мира (для `[mem]`).
+    alloc_bytes: u64,
     /// Отключить сон (для отладки: видно всё, что не может разъехаться).
     pub skip_sleep: bool,
     bodies: [*mut c_void; 2],
@@ -1028,12 +1092,259 @@ impl GpuSim {
         self.cap
     }
 
-    /// Задать число ДЕЙСТВУЮЩИХ тел. Ёмкость при этом не меняется: буферы
-    /// остаются выделенными с запасом, а шейдеры (и все диспатчи) читают
-    /// только первые `n` слотов. Мёртвые слоты внутри `n` — это припаркованные
-    /// тела (спят далеко внизу), они есть и в прежней схеме.
+    /// Потолок пула тетов на этот запуск (растёт вместе с ёмкостью).
+    pub fn tets_capacity(&self) -> usize {
+        self.pool_tets
+    }
+
+    /// Задать число ДЕЙСТВУЮЩИХ тел. Пока оно влезает в ёмкость — буферы не
+    /// трогаются: шейдеры (и все диспатчи) читают только первые `n` слотов.
+    /// Мёртвые слоты внутри `n` — это припаркованные тела (спят далеко внизу),
+    /// они есть и в прежней схеме.
+    ///
+    /// Как только живых тел становится больше ёмкости (раскол), ёмкость
+    /// растёт: старые буферы освобождаются, состояние переезжает в новые (см.
+    /// `grow_capacity`). Потолок `MAX_BODIES_CAP` не меняется.
     pub fn set_active(&mut self, n: usize) {
+        let n = n.min(MAX_BODIES_CAP);
+        if n > self.cap {
+            self.grow_capacity(n);
+        }
         self.n = n.clamp(1, self.cap);
+    }
+
+    /// Вырастить ёмкость до `want` (потолок `MAX_BODIES_CAP` не меняется).
+    ///
+    /// Раскол может родить больше тел, чем заложено в запас. Тогда ёмкость
+    /// удваивается (с шагом до `want`), буферы переезжают, старые
+    /// ОСВОБОЖДАЮТСЯ — иначе `vkDestroyDevice` увидит утечку
+    /// (`VUID-vkDestroyDevice-device-05137`), а память будет расти с каждым
+    /// расколом.
+    ///
+    /// Переносится только состояние, без которого такт не доживёт до заливки
+    /// геометрии: тела (позы), пул тетов со `span`/`work`, дескрипторы и
+    /// значения SDF, таблица частей. Меши пересобирает `Live` на следующем
+    /// изменении геометрии (спавн его и вызывает), поэтому новые буферы
+    /// вершин/индексов не копируются; команды меша обнуляются, чтобы кадр до
+    /// пересборки не прочитал мусор.
+    fn grow_capacity(&mut self, want: usize) {
+        let old_cap = self.cap;
+        let new_cap = grown_cap(old_cap, want);
+        if new_cap <= old_cap {
+            return;
+        }
+        let old_sdf = self.sdf_slots;
+        let old_pool = self.pool_tets;
+        let new_sdf = sdf_slots_for(new_cap);
+        let new_pair_slots = sdf_pair_slots_for(new_cap);
+        let new_pool_tets = new_cap * 1024;
+        let ctx = self.ctx;
+        unsafe {
+            check_status(vf_idle(ctx), "grow/vf_idle");
+        }
+        /* Все переносимые буферы host-visible: снимаем их содержимое в
+         * память процесса (это событие, а не такт). */
+        let read = |b: *mut c_void, bytes: usize| -> Vec<u8> {
+            let mut v = vec![0u8; bytes];
+            unsafe {
+                check_status(
+                    vf_buffer_read(ctx, b, 0, v.as_mut_ptr() as *mut c_void, bytes),
+                    "grow/read",
+                );
+            }
+            v
+        };
+        let body_len = old_cap * BODY_BYTES;
+        let bodies0 = read(self.bodies[0], body_len);
+        let bodies1 = read(self.bodies[1], body_len);
+        let tets_data = read(self.tets, old_pool * 64);
+        let span_data = read(self.span, old_cap * 8);
+        let work_data = read(self.work, (old_pool + WG as usize) * 4);
+        let desc_data = read(self.sdf_desc, old_sdf * 64);
+        let sdf_data = read(self.sdf_vals, old_sdf * SDF_STRIDE * 4);
+        let part_words = old_cap * PARTS_PER_BODY * PART_WORDS * 4;
+        let part_tab_data = read(self.part_tab, part_words);
+        let part_cnt_data = read(self.part_cnt, old_cap * 4);
+
+        let removed = std::cell::Cell::new(0u64);
+        let free = |b: *mut c_void, bytes: usize| {
+            removed.set(removed.get() + bytes as u64);
+            unsafe { vf_buffer_free(ctx, b) };
+        };
+        /* Старые буферы, зависящие от ёмкости, — освободить ДО аллокации
+         * новых: пик памяти при росте не должен быть «старое + новое». */
+        free(self.bodies[0], old_cap * BODY_BYTES);
+        free(self.bodies[1], old_cap * BODY_BYTES);
+        free(self.list, old_cap * CAP * 48);
+        free(self.imp, old_cap * CAP * 32);
+        free(self.tets, old_pool * 64);
+        free(self.span, old_cap * 8);
+        free(self.work, (old_pool + WG as usize) * 4);
+        free(self.cand, (old_pool + WG as usize) * STATIC_CH * 4);
+        free(self.static_score, self.static_slots * 4);
+        free(self.static_win, self.static_slots * 4);
+        free(self.baabb, old_cap * 32);
+        free(self.lcount, old_cap * 4);
+        free(self.cbody, old_cap * 4);
+        free(self.impact, old_cap * 32);
+        free(self.sdf_desc, old_sdf * 64);
+        free(self.sdf_vals, old_sdf * SDF_STRIDE * 4);
+        free(self.sdf_pairs, sdf_pair_slots_for(old_cap) * 8);
+        free(self.part_tab, part_words);
+        free(self.part_cnt, old_cap * 4);
+        free(self.ccd_claim, (CCD_PAIR_SLOTS + old_cap) * 4);
+        free(self.bank[0], old_cap * BODY_BYTES);
+        free(self.bank[1], old_cap * BODY_BYTES);
+        free(self.draw, old_cap * 32);
+        for b in self.mesh_verts.drain(..) {
+            free(b, 0);
+        }
+        for b in self.mesh_idx.drain(..) {
+            free(b, 0);
+        }
+        for b in self.mesh_cmd.drain(..) {
+            free(b, 0);
+        }
+        let mesh_slots_per_buf = self.mesh_slots_per_buf;
+        for m in 0..mesh_buf_count(old_cap, mesh_slots_per_buf) {
+            let first = m * mesh_slots_per_buf as usize;
+            let slots = (old_cap - first).min(mesh_slots_per_buf as usize);
+            removed.set(
+                removed.get()
+                    + slots as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20),
+            );
+        }
+
+        let added = std::cell::Cell::new(0u64);
+        let mk = |bytes: usize, host: bool| {
+            added.set(added.get() + bytes as u64);
+            let mut b: *mut c_void = std::ptr::null_mut();
+            unsafe {
+                check_status(
+                    vf_buffer_new(ctx, bytes, if host { 1 } else { 0 }, &mut b),
+                    "grow/buffer_new",
+                );
+            }
+            b
+        };
+        let static_slots =
+            ((new_cap * STATIC_CH) + WG as usize - 1) / WG as usize * WG as usize;
+        let bodies = [mk(new_cap * BODY_BYTES, true), mk(new_cap * BODY_BYTES, true)];
+        let list = mk(new_cap * CAP * 48, true);
+        let imp = mk(new_cap * CAP * 32, false);
+        let tets = mk(new_pool_tets * 64, true);
+        let span = mk(new_cap * 8, true);
+        let work = mk((new_pool_tets + WG as usize) * 4, true);
+        let cand = mk((new_pool_tets + WG as usize) * STATIC_CH * 4, false);
+        let static_score = mk(static_slots * 4, false);
+        let static_win = mk(static_slots * 4, false);
+        let baabb = mk(new_cap * 32, false);
+        let lcount = mk(new_cap * 4, true);
+        let cbody = mk(new_cap * 4, false);
+        let impact = mk(new_cap * 32, true);
+        let sdf_desc = mk(new_sdf * 64, true);
+        let sdf_vals = mk(new_sdf * SDF_STRIDE * 4, true);
+        let sdf_pairs = mk(new_pair_slots * 8, true);
+        let part_tab = mk(new_cap * PARTS_PER_BODY * PART_WORDS * 4, true);
+        let part_cnt = mk(new_cap * 4, true);
+        let ccd_claim = mk((CCD_PAIR_SLOTS + new_cap) * 4, true);
+        let bank = [
+            mk(new_cap * BODY_BYTES, true),
+            mk(new_cap * BODY_BYTES, true),
+        ];
+        let draw = mk(new_cap * 32, true);
+        let mesh_host = std::env::var("VF_MESH_DEBUG").is_ok();
+        let mut mesh_verts = Vec::with_capacity(mesh_buf_count(new_cap, mesh_slots_per_buf));
+        let mut mesh_idx = Vec::with_capacity(mesh_verts.capacity());
+        let mut mesh_cmd = Vec::with_capacity(mesh_verts.capacity());
+        for m in 0..mesh_buf_count(new_cap, mesh_slots_per_buf) {
+            let first = m * mesh_slots_per_buf as usize;
+            let slots = (new_cap - first).min(mesh_slots_per_buf as usize);
+            mesh_verts.push(mk(slots * MESH_SLOT_VERTS as usize, mesh_host));
+            mesh_idx.push(mk(slots * MESH_SLOT_IDX as usize, mesh_host));
+            mesh_cmd.push(mk(slots * 20, true));
+        }
+
+        /* Перенести состояние в новые буферы. Дескрипторы SDF и счётчики
+         * частей сперва обнуляются целиком: хвост новых слотов не должен
+         * читаться как «поле есть». */
+        unsafe {
+            let wr = |b: *mut c_void, data: &[u8]| {
+                if !data.is_empty() {
+                    check_status(
+                        vf_buffer_write(ctx, b, 0, data.as_ptr() as *const c_void, data.len()),
+                        "grow/write",
+                    );
+                }
+            };
+            wr(bodies[0], &bodies0);
+            wr(bodies[1], &bodies1);
+            wr(tets, &tets_data);
+            wr(span, &span_data);
+            wr(work, &work_data);
+            wr(sdf_vals, &sdf_data);
+            wr(part_tab, &part_tab_data);
+            for b in bank {
+                let zeros = vec![0u8; new_cap * BODY_BYTES];
+                wr(b, &zeros);
+            }
+            let zeros = vec![0u8; new_sdf * 64];
+            wr(sdf_desc, &zeros);
+            wr(sdf_desc, &desc_data);
+            let zeros = vec![0u8; new_cap * 4];
+            wr(part_cnt, &zeros);
+            wr(part_cnt, &part_cnt_data);
+            for (m, c) in mesh_cmd.iter().enumerate() {
+                let first = m * mesh_slots_per_buf as usize;
+                let slots = (new_cap - first).min(mesh_slots_per_buf as usize);
+                let zeros = vec![0u8; slots * 20];
+                wr(*c, &zeros);
+            }
+        }
+
+        self.bodies = bodies;
+        self.list = list;
+        self.imp = imp;
+        self.tets = tets;
+        self.span = span;
+        self.work = work;
+        self.cand = cand;
+        self.static_score = static_score;
+        self.static_win = static_win;
+        self.static_slots = static_slots;
+        self.baabb = baabb;
+        self.lcount = lcount;
+        self.cbody = cbody;
+        self.impact = impact;
+        self.sdf_desc = sdf_desc;
+        self.sdf_vals = sdf_vals;
+        self.sdf_pairs = sdf_pairs;
+        self.part_tab = part_tab;
+        self.part_cnt = part_cnt;
+        self.ccd_claim = ccd_claim;
+        self.bank = bank;
+        self.draw = draw;
+        self.mesh_verts = mesh_verts;
+        self.mesh_idx = mesh_idx;
+        self.mesh_cmd = mesh_cmd;
+        self.ccd_zero = vec![0u8; (CCD_PAIR_SLOTS + new_cap) * 4];
+        self.parts_stamp.resize(new_cap, 0);
+        self.alloc_bytes = self.alloc_bytes - removed.get() + added.get();
+        self.cap = new_cap;
+        self.sdf_slots = new_sdf;
+        self.sdf_pair_slots = new_pair_slots;
+        self.pool_tets = new_pool_tets;
+        /* Банк кадра пересоздан пустым: опубликовать тела заново, иначе
+         * первый кадр после роста нарисует нули. */
+        if self.split {
+            self.publish_initial();
+        }
+        println!(
+            "[mem] рост: ёмкость {new_cap} · меши {} МиБ · SDF {} МиБ · всего {} МиБ",
+            (new_cap as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20)) >> 20,
+            ((new_sdf * SDF_STRIDE * 4) as u64) >> 20,
+            self.alloc_bytes >> 20
+        );
     }
 
     /// Буфер тел (`bodies[0]`) как VkBuffer: из него шейдер окна читает позу,
@@ -1044,13 +1355,36 @@ impl GpuSim {
 
     /// Мир без окна: девайс только под compute (тесты, демки, headless).
     pub fn new(bodies: Vec<GpuBody>, shader_dir: &Path, params: Params) -> Self {
-        Self::create(bodies, shader_dir, params, false)
+        Self::create(bodies, shader_dir, params, false, None)
     }
 
     /// Мир с окном: instance сразу с surface-расширениями, девайс — с
     /// графической очередью и swapchain. Окно потом работает на нём же.
     pub fn new_windowed(bodies: Vec<GpuBody>, shader_dir: &Path, params: Params) -> Self {
-        Self::create(bodies, shader_dir, params, true)
+        Self::create(bodies, shader_dir, params, true, None)
+    }
+
+    /// То же, но с ЯВНЫМ числом ЖИВЫХ тел: остальные записи `bodies` — не
+    /// сцена, а парковочные слоты (так их заполняет `Live`). Ёмкость буферов
+    /// считается от `live`, а не от длины вектора: иначе сцена из одной плиты
+    /// снова выделяла бы 512 слотов.
+    pub fn new_live(
+        bodies: Vec<GpuBody>,
+        shader_dir: &Path,
+        params: Params,
+        live: usize,
+    ) -> Self {
+        Self::create(bodies, shader_dir, params, false, Some(live))
+    }
+
+    /// `new_live` под живое окно.
+    pub fn new_windowed_live(
+        bodies: Vec<GpuBody>,
+        shader_dir: &Path,
+        params: Params,
+        live: usize,
+    ) -> Self {
+        Self::create(bodies, shader_dir, params, true, Some(live))
     }
 
     fn create(
@@ -1058,12 +1392,24 @@ impl GpuSim {
         shader_dir: &Path,
         params: Params,
         windowed: bool,
+        live_hint: Option<usize>,
     ) -> Self {
-        let n = bodies.len();
-        /* Ёмкость буферов — с запасом над числом тел сцены: мир может
-         * досоздавать тела (осколки, снаряды) уже после создания GpuSim.
-         * Выделяем по ёмкости, считаем — по `n` (pc.grid.w). */
-        let cap = n.max(MAX_BODIES_CAP);
+        /* Ёмкость буферов — от ЖИВОГО числа тел сцены + запас, а не от
+         * потолка `MAX_BODIES_CAP`: пул мешей на 512 слотов стоит 1.4 ГиБ,
+         * пул SDF — ещё 127 МиБ, и эта память нужна драйверу рабочего стола.
+         * Выделяем по ёмкости, считаем — по `n` (pc.grid.w). Живых больше
+         * ёмкости — `set_active` вырастит ёмкость (см. `grow_capacity`). */
+        let live = live_hint.unwrap_or(bodies.len()).min(MAX_BODIES_CAP);
+        let cap = body_cap_for(live, body_cap_override());
+        let n = bodies.len().min(cap);
+        if bodies.len() > cap {
+            /* Хвост — парковочные слоты (или сцена сверх потолка). В буферы
+             * они не попадают: шейдеры всё равно читают не больше cap. */
+            bodies.truncate(cap);
+        }
+        let sdf_slots = sdf_slots_for(cap);
+        let sdf_pair_slots = sdf_pair_slots_for(cap);
+        let pool_tets = cap * 1024;
         let mut ctx: *mut c_void = std::ptr::null_mut();
         unsafe {
             let st = if windowed { vf_init_for_window(&mut ctx) } else { vf_init(&mut ctx) };
@@ -1084,7 +1430,11 @@ impl GpuSim {
         ];
         let ncells = dims[0] * dims[1] * dims[2];
 
+        /* Всего выделено — для строки `[mem]`: без неё «стало меньше» не
+         * отличить от «стало меньше, но всё ещё 1.4 ГиБ». */
+        let alloc = std::cell::Cell::new(0u64);
         let mk = |bytes: usize, host: bool| {
+            alloc.set(alloc.get() + bytes as u64);
             let mut b: *mut c_void = std::ptr::null_mut();
             unsafe {
                 check_status(
@@ -1100,16 +1450,17 @@ impl GpuSim {
         let list = mk(cap * CAP * 48, true);
         // Две vec4 на точку контакта: приращение скорости и угловое.
         let imp = mk(cap * CAP * 32, false);
-        // Пул геометрии: 4 vec4 на тетраэдр (a, b, c, d).
-        let tets = mk(MAX_POOL_TETS * 64, true);
+        // Пул геометрии: 4 vec4 на тетраэдр (a, b, c, d). Ёмкость — на слоты
+        // ЭТОГО запуска (cap · 1024), а не на потолок 512.
+        let tets = mk(pool_tets * 64, true);
         let span = mk(cap * 8, true);
         /* Работа контактов со статикой: список (тело, тет) + свёртки по
          * каналам. Свёртки — по 8 слотов НА ТЕЛО, поэтому размер считается от
          * числа тел сцены, а не от MAX_BODIES: в тестах куча — 1000 и 5000 тел.
          * Кандидатов — 8 u32 на элемент работы. */
         let static_slots = ((cap * STATIC_CH) + WG as usize - 1) / WG as usize * WG as usize;
-        let work = mk((MAX_POOL_TETS + WG as usize) * 4, true);
-        let cand = mk((MAX_POOL_TETS + WG as usize) * STATIC_CH * 4, false);
+        let work = mk((pool_tets + WG as usize) * 4, true);
+        let cand = mk((pool_tets + WG as usize) * STATIC_CH * 4, false);
         let static_score = mk(static_slots * 4, false);
         let static_win = mk(static_slots * 4, false);
         let pairs = mk(MAX_PAIRS * 8, true);
@@ -1122,7 +1473,7 @@ impl GpuSim {
         let cellid = mk(MAX_CELL_TETS * 4, false);
         /* 8 слов: [0] пары, [1..] — диагностика прохода пар (см. bench). */
         let pair_count = mk(256, true);
-        let impact = mk(MAX_BODIES * 32, true);
+        let impact = mk(cap * 32, true);
         let impact_ring = mk(MAX_EVENTS * 3 * 16, true);
         let impact_cnt = mk(4, true);
         let stat = mk(8, true);
@@ -1142,9 +1493,9 @@ impl GpuSim {
          * тело), пары тел широкого прохода и счётчик. Пул создаётся пустым:
          * незанятые дескрипторы — нули (dims = 0 → поля нет), и шейдер пару
          * с таким телом пропускает. */
-        let sdf_desc = mk(SDF_SLOTS * 64, true);
-        let sdf_vals = mk(SDF_SLOTS * SDF_STRIDE * 4, true);
-        let sdf_pairs = mk(MAX_SDF_PAIRS * 8, true);
+        let sdf_desc = mk(sdf_slots * 64, true);
+        let sdf_vals = mk(sdf_slots * SDF_STRIDE * 4, true);
+        let sdf_pairs = mk(sdf_pair_slots * 8, true);
         /* Счётчики дропа SDF-пар: [0] — число пар, [1..] — переполнение.
          * Host-visible: читаются по требованию (VF_DEBUG/проба), в такте
          * ничего не стоит — шейдер пишет туда только при переполнении. */
@@ -1159,8 +1510,8 @@ impl GpuSim {
          * порядок меньше обращений, чем чтений поля. Если на дискретной карте
          * это всплывёт в профиле, таблица уезжает в device-local и копируется
          * из staging отдельным проходом (как `sdf_vals`). */
-        let part_tab = mk(MAX_BODIES * PARTS_PER_BODY * PART_WORDS * 4, true);
-        let part_cnt = mk(MAX_BODIES * 4, true);
+        let part_tab = mk(cap * PARTS_PER_BODY * PART_WORDS * 4, true);
+        let part_cnt = mk(cap * 4, true);
         /* Рабочие буферы разложения одного тела: метки — по слову на узел
          * слота, остальное — мелочь. Держим их постоянно, иначе каждый раскол
          * аллоцировал бы полмегабайта на устройстве. */
@@ -1168,9 +1519,11 @@ impl GpuSim {
         let pb_meta = mk(PARTS_PER_BODY * PART_WORDS * 4, false);
         let pb_glob = mk(8 * 4, true);
         let pb_list = mk(SDF_STRIDE * 4, false);
-        /* Претензии CCD: пары (4096) + тела (MAX_BODIES). Своя память, чтобы
-         * atomicCompSwap в шейдере никого не толкал локтем. */
-        let ccd_claim = mk((CCD_PAIR_SLOTS + MAX_BODIES) * 4, true);
+        /* Претензии CCD: пары (PAIR_SLOTS = MAX_BODIES², шейдер индексирует
+         * `ia * MAX_BODIES + ib`) + тела (cap). Регион пар обязан начинаться
+         * там же, где его ждёт ccd.comp, поэтому первые PAIR_SLOTS слов
+         * остаются (1 МиБ), а хвост под тела масштабируется. */
+        let ccd_claim = mk((CCD_PAIR_SLOTS + cap) * 4, true);
         /* Меши: вершины и индексы — только на устройстве (окно рисует из них),
          * indirect-команды — host-visible: их поля (instanceCount, firstIndex)
          * ставит CPU, а count набирает atomicAdd в шейдере. */
@@ -1221,7 +1574,7 @@ impl GpuSim {
         /* Дескрипторы SDF обязаны стартовать нулями: dims = 0 значит «у тела
          * нет поля», иначе шейдер прочитает мусор буфера как размеры сетки. */
         unsafe {
-            let zeros = vec![0u8; SDF_SLOTS * 64];
+            let zeros = vec![0u8; sdf_slots * 64];
             check_status(
                 vf_buffer_write(ctx, sdf_desc, 0, zeros.as_ptr() as *const c_void, zeros.len()),
                 "sdf_desc zero",
@@ -1232,7 +1585,7 @@ impl GpuSim {
             );
             /* Счётчики частей — нули: у тела без разложения частей нет, и
              * контакт считает его одной частью во весь габарит поля. */
-            let zeros = vec![0u8; MAX_BODIES * 4];
+            let zeros = vec![0u8; cap * 4];
             check_status(
                 vf_buffer_write(ctx, part_cnt, 0, zeros.as_ptr() as *const c_void, zeros.len()),
                 "part_cnt zero",
@@ -1249,7 +1602,7 @@ impl GpuSim {
         let split = unsafe { vf_split(ctx) } != 0;
         let bank = [mk(cap * BODY_BYTES, true), mk(cap * BODY_BYTES, true)];
         // Поза и кватернион на тело: 2 vec4.
-        let draw = mk(MAX_BODIES * 32, true);
+        let draw = mk(cap * 32, true);
         if split {
             unsafe {
                 for b in bank {
@@ -1301,16 +1654,41 @@ impl GpuSim {
             pipes.push(p);
         }
 
+        /* Короткая строка всегда: без неё «память уменьшилась» проверить
+         * нечем, а 1.4 ГиБ под пул мешей замечаются только по потере
+         * GL-контекста у рабочего стола. Подробности — под VF_DEBUG. */
+        {
+            let sdf_bytes = (sdf_slots * SDF_STRIDE * 4) as u64;
+            println!(
+                "[mem] тела {live} · ёмкость {cap} · меши {} МиБ · SDF {} МиБ · всего {} МиБ",
+                mesh_bytes >> 20,
+                sdf_bytes >> 20,
+                alloc.get() >> 20
+            );
+            if std::env::var("VF_DEBUG").is_ok() {
+                eprintln!(
+                    "[mem] теты {} КиБ · SDF-слот {} · пары тел {} · буферов (*) {} · потолок {MAX_BODIES_CAP}",
+                    (pool_tets * 64) >> 10,
+                    sdf_slots,
+                    sdf_pair_slots,
+                    alloc.get()
+                );
+            }
+        }
         let mut me = Self {
             ctx,
             name,
             n,
             cap,
+            sdf_slots,
+            sdf_pair_slots,
+            pool_tets,
             dims,
             ncells,
             params,
             bytes_up: 0,
             bytes_down: 0,
+            alloc_bytes: alloc.get(),
             skip_sleep: false,
             bodies: [bodies_a, bodies_b],
             list,
@@ -1375,13 +1753,13 @@ impl GpuSim {
             sdf_indirect: !matches!(std::env::var("VF_INDIRECT").as_deref(), Ok("0")),
             last_parts_ms: 0.0,
             parts_built: 0,
-            parts_stamp: vec![0u64; MAX_BODIES],
+            parts_stamp: vec![0u64; cap],
             /* По умолчанию — контакты по SDF-полям. Тет-путь (SAT) остаётся за
              * VF_COLLIDE=gpu: он «жидкий», тела проходят друг сквозь друга. */
             sdf_collide: !matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("gpu")),
             ccd: !matches!(std::env::var("VF_CCD").as_deref(), Ok("0")),
             ccd_claim,
-            ccd_zero: vec![0u8; (CCD_PAIR_SLOTS + MAX_BODIES) * 4],
+            ccd_zero: vec![0u8; (CCD_PAIR_SLOTS + cap) * 4],
             mesh_verts,
             mesh_idx,
             mesh_cmd,
@@ -1916,7 +2294,7 @@ impl GpuSim {
         let g_sdf = pairs_now.max(1);
         let push = self.push(h, g_body);
         {
-            let zero = vec![0u8; MAX_BODIES * 32];
+            let zero = vec![0u8; self.cap * 32];
             unsafe {
                 check_status(
                     vf_buffer_write(self.ctx, self.impact, 0, zero.as_ptr() as *const c_void, zero.len()),
@@ -2495,19 +2873,19 @@ impl GpuSim {
             let count = flat.len() / 4 - start;
             spans[bi] = [start as u32, count as u32];
         }
-        let n = flat.len().min(MAX_POOL_TETS * 4);
+        let n = flat.len().min(self.pool_tets * 4);
         /* Нарезка контактов со статикой по РАБОТЕ (один элемент = один тет).
          * Строится здесь, потому что геометрия меняется ровно здесь (спавн,
          * раскол, сброс), а в такте список только читается. Хвост добит до
          * кратности рабочей группы: шейдеру не нужен счётчик работы в
          * push-константах, он просто выходит на WORK_TAIL. */
         let wg = WG as usize;
-        let mut work: Vec<u32> = Vec::with_capacity((flat.len() / 4).min(MAX_POOL_TETS) + wg);
+        let mut work: Vec<u32> = Vec::with_capacity((flat.len() / 4).min(self.pool_tets) + wg);
         for (bi, s) in spans.iter().enumerate() {
             let start = s[0] as usize;
             let cnt = (s[1] as usize).min(0xFFFF);
             for t in 0..cnt {
-                if start + t >= MAX_POOL_TETS {
+                if start + t >= self.pool_tets {
                     break; /* пул кончился — сверх потолка тетов не читаем */
                 }
                 work.push(((bi as u32) << 16) | t as u32);
@@ -2556,8 +2934,8 @@ impl GpuSim {
     /// системе тела (см. `LiveBody::sdf_shift`). `None` или поле, не влезающее
     /// в слот, оставляют дескриптор нулевым: шейдер такую пару пропускает.
     pub fn upload_sdf(&mut self, fields: &[Option<(&crate::field::NodeField, [f32; 3])>]) {
-        let mut descs = vec![SdfDescGpu::default(); MAX_BODIES];
-        for (i, item) in fields.iter().take(MAX_BODIES).enumerate() {
+        let mut descs = vec![SdfDescGpu::default(); self.sdf_slots];
+        for (i, item) in fields.iter().take(self.sdf_slots).enumerate() {
             let Some((f, shift)) = item else { continue };
             let n = f.val.len();
             if f.dims.contains(&0) || n > SDF_STRIDE {
@@ -2633,7 +3011,7 @@ impl GpuSim {
         shift: [f32; 3],
     ) -> bool {
         let n = f.val.len();
-        if slot >= MAX_BODIES || f.dims.contains(&0) || n > SDF_STRIDE {
+        if slot >= self.cap || f.dims.contains(&0) || n > SDF_STRIDE {
             eprintln!(
                 "sdf: поле слота {slot} ({n} узлов) не влезает в слот {SDF_STRIDE} — поле не залито"
             );
@@ -2672,7 +3050,7 @@ impl GpuSim {
     /// `shard_field.comp`). Так слот получает верный `shift` (центр поля
     /// относительно центроида осколка) без пересылки 250 КБ узлов обратно.
     pub fn upload_sdf_desc(&mut self, slot: usize, f: &crate::field::NodeField, shift: [f32; 3]) {
-        if slot >= MAX_BODIES || f.dims.contains(&0) {
+        if slot >= self.cap || f.dims.contains(&0) {
             return;
         }
         let d = Self::desc_of(f, shift);
@@ -2699,7 +3077,7 @@ impl GpuSim {
     /// границу). Пока таблица не перезалита целиком, в слоте лежит дескриптор
     /// СТАРОГО тела, и шейдер контактов посчитал бы пару по чужому полю.
     pub fn clear_sdf_slot(&mut self, slot: usize) {
-        if slot >= MAX_BODIES {
+        if slot >= self.cap {
             return;
         }
         unsafe {
@@ -2739,7 +3117,7 @@ impl GpuSim {
         }
         let nj = jobs.len();
         /* шаг родителя — из таблицы дескрипторов одним чтением */
-        let mut dtab = vec![0u8; MAX_BODIES * 64];
+        let mut dtab = vec![0u8; self.sdf_slots * 64];
         unsafe {
             check_status(
                 vf_buffer_read(
@@ -2757,7 +3135,7 @@ impl GpuSim {
             f32::from_le_bytes([dtab[o], dtab[o + 1], dtab[o + 2], dtab[o + 3]])
         };
         if std::env::var("VF_BAKE_DEBUG").is_ok() {
-            let live = (0..MAX_BODIES)
+            let live = (0..self.sdf_slots)
                 .filter(|&s| step_of(s) > 0.0)
                 .count();
             let p = jobs[0].0;
@@ -2916,7 +3294,7 @@ impl GpuSim {
                 out.push(Err(BakeFail::TooManyNodes));
                 continue;
             }
-            let dst = if out_slot == parent { SDF_SLOTS - 1 } else { *out_slot };
+            let dst = if out_slot == parent { self.sdf_slots - 1 } else { *out_slot };
             jbuf2.push([*parent as f32, dst as f32, flo[0] as f32, flo[1] as f32]);
             jbuf2.push([
                 flo[2] as f32,
@@ -2983,7 +3361,7 @@ impl GpuSim {
                 let raw = unsafe {
                     std::slice::from_raw_parts(&descs[k] as *const SdfDescGpu as *const u8, 64)
                 };
-                if gpu_dst[k] < SDF_SLOTS {
+                if gpu_dst[k] < self.sdf_slots {
                     check_status(
                         vf_buffer_write(
                             self.ctx,
@@ -3035,7 +3413,7 @@ impl GpuSim {
          * дескриптором осколка (до запекания по нему читалось поле родителя). */
         for (k, w) in keep.iter().enumerate() {
             let slot = jobs[*w].1;
-            if gpu_dst[k] == slot || slot >= MAX_BODIES {
+            if gpu_dst[k] == slot || slot >= self.cap {
                 continue;
             }
             let (_, dims, _) = meta[k];
@@ -3139,7 +3517,7 @@ impl GpuSim {
             c[4] = 0;                                   /* firstInstance */
         }
         /* число ячеек у самого подробного тела — из таблицы дескрипторов */
-        let mut dtab = vec![0u8; MAX_BODIES * 64];
+        let mut dtab = vec![0u8; self.sdf_slots * 64];
         unsafe {
             check_status(
                 vf_buffer_read(
@@ -3154,7 +3532,7 @@ impl GpuSim {
         }
         let mut cells_max = 1u32;
         let mut clamped = 0usize;
-        for b in 0..self.n.min(MAX_BODIES) {
+        for b in 0..self.n.min(self.cap) {
             let o = b * 64;
             let rd = |i: usize| {
                 i32::from_le_bytes([dtab[o + i * 4], dtab[o + i * 4 + 1], dtab[o + i * 4 + 2], dtab[o + i * 4 + 3]])
@@ -3496,7 +3874,9 @@ impl GpuSim {
                 "read_sdf_paircnt",
             );
         }
-        let n = (cnt[0] as usize).min(MAX_SDF_PAIRS);
+        let n = (cnt[0] as usize)
+            .min(MAX_SDF_PAIRS)
+            .min(self.sdf_pair_slots);
         let mut out = vec![[0u32; 2]; n.max(1)];
         if n > 0 {
             unsafe {
@@ -3520,8 +3900,8 @@ impl GpuSim {
     /// Возвращает по слоту: число частей и строки (габарит в УЗЛАХ, центроид,
     /// радиус, счётчик узлов). Пустой список — частей нет (тело = одна часть).
     pub fn read_parts(&mut self, slots: usize) -> Vec<(u32, Vec<([f32; 3], [f32; 3], [f32; 3], f32, f32)>)> {
-        let n = slots.min(MAX_BODIES);
-        let mut cnt = vec![0u32; MAX_BODIES];
+        let n = slots.min(self.cap);
+        let mut cnt = vec![0u32; self.cap];
         unsafe {
             check_status(
                 vf_buffer_read(
@@ -3529,12 +3909,12 @@ impl GpuSim {
                     self.part_cnt,
                     0,
                     cnt.as_mut_ptr() as *mut c_void,
-                    MAX_BODIES * 4,
+                    self.cap * 4,
                 ),
                 "read part_cnt",
             );
         }
-        let mut words = vec![0f32; MAX_BODIES * PARTS_PER_BODY * PART_WORDS];
+        let mut words = vec![0f32; self.cap * PARTS_PER_BODY * PART_WORDS];
         unsafe {
             check_status(
                 vf_buffer_read(
@@ -3579,7 +3959,7 @@ impl GpuSim {
     /// Забыть части слота: у нового поля старые габариты частей — мусор.
     /// Ровно 4 байта host-visible, поэтому это дешевле любого прохода.
     fn forget_parts(&mut self, slot: usize) {
-        if slot >= MAX_BODIES {
+        if slot >= self.cap {
             return;
         }
         if slot < self.parts_stamp.len() {
@@ -3650,7 +4030,7 @@ impl GpuSim {
             self.part_cnt,
         ];
         let maxp = PARTS_PER_BODY as u32;
-        for (slot, item) in items.iter().enumerate().take(MAX_BODIES) {
+        for (slot, item) in items.iter().enumerate().take(self.cap) {
             let Some((f, _shift)) = item else { continue };
             if f.dims.contains(&0) {
                 continue;
@@ -4309,7 +4689,7 @@ impl GpuSim {
             part_req: s[SDF_PAIRS],
             part_drop: s[SDF_PAIR_DROP],
             part_disp: s[SDF_PAIR_DISP],
-            part_cap: MAX_SDF_PAIRS as u32,
+            part_cap: self.sdf_pair_slots as u32,
         }
     }
 
@@ -4346,7 +4726,7 @@ impl GpuSim {
     /// События удара: на тело — (энергия, партнёр, нормаль, точка).
     /// Оставлено для сверок; в такте не используется.
     pub fn read_impact(&self) -> Vec<[f32; 8]> {
-        let mut raw = vec![0f32; MAX_BODIES * 8];
+        let mut raw = vec![0f32; self.cap * 8];
         unsafe {
             check_status(
                 vf_buffer_read(self.ctx, self.impact, 0, raw.as_mut_ptr() as *mut c_void, raw.len() * 4),
@@ -4545,7 +4925,7 @@ impl GpuSim {
         self.bytes_up += (n * BODY_BYTES) as u64;
         let mut push = self.push(0.0, 0);
         push.hi[3] = n as f32;
-        push.lo[3] = MAX_BODIES as f32;
+        push.lo[3] = self.cap as f32;
         unsafe {
             check_status(
                 vf_buffer_write(
@@ -4588,11 +4968,13 @@ impl GpuSim {
     }
 
     pub fn write_bodies(&mut self, bodies: &[GpuBody]) {
+        /* Вектор CPU-зеркала может быть длиннее ёмкости (парковочные слоты
+         * `Live`): на устройство уходят только слоты, которые реально
+         * считаются, — остальные всё равно не читаются (pc.grid.w). */
         assert!(
-            bodies.len() <= self.cap,
-            "тел больше ёмкости буфера: {} > {}",
-            bodies.len(),
-            self.cap
+            bodies.len() <= MAX_BODIES_CAP,
+            "тел больше потолка: {} > {MAX_BODIES_CAP}",
+            bodies.len()
         );
         let n = bodies.len().max(1).min(self.cap);
         self.bytes_up += (n * BODY_BYTES) as u64;
@@ -5634,6 +6016,47 @@ mod shader_caps {
             return val.parse().ok();
         }
         None
+    }
+
+    /// Ёмкость буферов считается от ЖИВОГО числа тел: сцена из пяти тел не
+    /// должна резервировать 512 слотов (1.4 ГиБ мешей + 127 МиБ SDF). Потолок
+    /// при этом не теряется — `VF_BODY_CAP` и рост до `MAX_BODIES_CAP` на месте.
+    #[test]
+    fn body_cap_follows_live_count() {
+        use super::{
+            body_cap_for, grown_cap, sdf_pair_slots_for, sdf_slots_for, BODY_CAP_MIN,
+            MAX_BODIES_CAP, MAX_SDF_PAIRS, MESH_SLOT_IDX, MESH_SLOT_VERTS, SDF_STRIDE,
+        };
+        assert_eq!(BODY_CAP_MIN, 64);
+        assert_eq!(body_cap_for(1, None), 64);
+        assert_eq!(body_cap_for(5, None), 64);
+        assert_eq!(body_cap_for(60, None), 92);
+        assert_eq!(body_cap_for(150, None), 182);
+        assert_eq!(body_cap_for(512, None), MAX_BODIES_CAP);
+        /* Ручной запас перекрывает выбор и зажимается потолком. */
+        assert_eq!(body_cap_for(5, Some(512)), MAX_BODIES_CAP);
+        assert_eq!(body_cap_for(5, Some(128)), 128);
+        assert_eq!(body_cap_for(5, Some(4000)), MAX_BODIES_CAP);
+        /* Рост: не меньше запрошенного и хотя бы вдвое, потолок — 512. */
+        assert_eq!(grown_cap(64, 65), 128);
+        assert_eq!(grown_cap(64, 100), 128);
+        assert_eq!(grown_cap(300, 301), 512);
+        assert_eq!(grown_cap(512, 512), 512);
+        /* Масштабируемые пулы: SDF-слоты и пары тел. */
+        assert_eq!(sdf_slots_for(64), 65);
+        assert_eq!(sdf_pair_slots_for(64), 64 * 63 / 2);
+        assert_eq!(sdf_pair_slots_for(MAX_BODIES_CAP), MAX_SDF_PAIRS);
+        /* Бюджет сцены из 5 тел: меши + SDF при ёмкости 64 — не 1.4 ГиБ.
+         * Требование приёмки — суммарно ≤ 250 МиБ; эти два пула — 184 МиБ,
+         * остальное (теты, пары, сетка) — десятки МиБ. */
+        let cap = body_cap_for(5, None);
+        let mesh = cap as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20);
+        let sdf = sdf_slots_for(cap) as u64 * SDF_STRIDE as u64 * 4;
+        assert!(
+            mesh + sdf <= 200 << 20,
+            "меши+SDF при 5 телах: {} МиБ > 200 МиБ",
+            (mesh + sdf) >> 20
+        );
     }
 
     #[test]

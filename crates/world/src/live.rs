@@ -935,9 +935,9 @@ impl Live {
             || std::env::var("VF_CCD_PROF").is_ok();
 
         let gpu = if windowed {
-            GpuSim::new_windowed(gpu_bodies.clone(), shader_dir, params)
+            GpuSim::new_windowed_live(gpu_bodies.clone(), shader_dir, params, 1)
         } else {
-            GpuSim::new(gpu_bodies.clone(), shader_dir, params)
+            GpuSim::new_live(gpu_bodies.clone(), shader_dir, params, 1)
         };
         let mut gpu = gpu;
         /* Считаем только занятые слоты: буферы выделены на всю ёмкость
@@ -2354,7 +2354,9 @@ impl Live {
         let mut new_slots: Vec<usize> = Vec::new();
         /* Бюджет общего пула тетов: родитель уже учтён, его теты уйдут
          * осколкам. Если пул кончился — осколок не создаётся с честным логом. */
-        let mut pool_left = crate::sim::MAX_POOL_TETS
+        let mut pool_left = self
+            .gpu
+            .tets_capacity()
             .saturating_sub(self.tets_in_use().saturating_sub(self.bodies[ti].tets.len()));
         /* (слот, номер раскладки) — поле поедет на устройство следующим шагом */
         let mut born: Vec<(usize, usize)> = Vec::new();
@@ -2709,14 +2711,14 @@ impl Live {
         /* Пул тетов: если он исчерпан, тело не создаётся — но об этом честно
          * сообщается, а не «мир молча перестал стрелять». */
         let ball_tets = TetBody::ball([0.0, 0.0, 0.0], 0.14, 0).tets.len();
-        if self.tets_in_use() + ball_tets > crate::sim::MAX_POOL_TETS {
+        if self.tets_in_use() + ball_tets > self.gpu.tets_capacity() {
             self.free_list.push(slot);
             self.refused += 1;
             eprintln!(
                 "[capacity] пул тетов исчерпан: {} + {} > {} — снаряд не создан",
                 self.tets_in_use(),
                 ball_tets,
-                crate::sim::MAX_POOL_TETS
+                self.gpu.tets_capacity()
             );
             return false;
         }
