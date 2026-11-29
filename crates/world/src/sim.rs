@@ -53,6 +53,11 @@ unsafe extern "C" {
     pub fn vf_max_storage_range(c: *mut c_void) -> u64;
     pub fn vf_storage_offset_align(c: *mut c_void) -> u64;
     pub fn vf_idle(c: *mut c_void) -> VfStatus;
+    /// Сброс всех записанных команд: после уничтожения буферов записанные
+    /// команды держат ссылки на освобождённые VkBuffer, и их отправка — это
+    /// запись в освобождённую память (GPUVM fault → сброс устройства, KWin
+    /// теряет ring). Звать после vf_idle и ДО освобождения буферов.
+    pub fn vf_reset_cmds(c: *mut c_void) -> VfStatus;
     pub fn vf_shutdown(c: *mut c_void);
     pub fn vf_device_info(c: *mut c_void, name: *mut c_char, len: usize, api: *mut u32) -> VfStatus;
     pub fn vf_buffer_new(c: *mut c_void, bytes: usize, host: i32, out: *mut *mut c_void) -> VfStatus;
@@ -1179,6 +1184,12 @@ impl GpuSim {
         let ctx = self.ctx;
         unsafe {
             check_status(vf_idle(ctx), "grow/vf_idle");
+            /* Команды записаны со СТАРЫМИ дескрипторами. Освободить буфер, на
+             * который ссылается записанная команда, и потом её отправить —
+             * запись в освобождённую память: RADV ловит GPUVM fault, amdgpu
+             * сбрасывает устройство, KWin теряет ring (квадраты на экране).
+             * Сбрасываем команды, пока буферы ещё живы. */
+            check_status(vf_reset_cmds(ctx), "grow/vf_reset_cmds");
         }
         /* Все переносимые буферы host-visible: снимаем их содержимое в
          * память процесса (это событие, а не такт). */
