@@ -772,6 +772,16 @@ pub struct Live {
     pub pairs_old: bool,
     /// Геометрия изменилась (спавн/раскол/сброс) — нужно перезалить пул.
     geom_dirty: bool,
+    /// Поколение геометрии: +1 на каждом событии состава (спавн, раскол,
+    /// деспавн-в-слот, сброс, рост ёмкости). Поля `sdf_desc/sdf_vals` и теты на
+    /// устройстве принадлежат этому поколению; кадр его марчит и сообщает
+    /// «поколение прочитано» (см. `MeshSync`).
+    geom_gen: u64,
+    /// Рукопожатие с кадром вокруг полей геометрии (поколение + «прочитано»).
+    mesh_sync: std::sync::Arc<crate::sim::MeshSync>,
+    /// Проходы марчинга очередного поколения — их забирает кадр
+    /// (`take_mesh_pass`) и записывает в СВОЙ command buffer.
+    mesh_pass: Option<(u64, Vec<crate::sim::VfStep>)>,
     /// Пробуждение по контакту на CPU — только для пути, где коллизию
     /// считает CPU. На GPU-пути этот проход не вызывается: будит SAT.
     pub wake_on_contact: bool,
@@ -993,6 +1003,9 @@ impl Live {
             gpu_pairs,
             pairs_old,
             geom_dirty: true,
+            geom_gen: 1,
+            mesh_sync: std::sync::Arc::new(crate::sim::MeshSync::new()),
+            mesh_pass: None,
             wake_on_contact: true,
             fracture_enabled: true,
             sleep_enabled: true,
@@ -1238,6 +1251,20 @@ impl Live {
          * ещё пуст, пар нет, и снаряд пролетает сквозь плиту (найдено на
          * 120 м/с: кадр 0 — 0 пар, кадр 1 — 22976, но уже поздно). */
         if self.geom_dirty {
+            /* Поля этого поколения читает КАДР (марчер в своей очереди), а мы
+             * сейчас их ПЕРЕЗАПИШЕМ. Держим замок рукопожатия до конца заливки
+             * (`MeshSync`): пока он взят, кадр не может взять проход нового
+             * поколения, а то, что он уже отправил, должно быть дочитано на
+             * GPU — ждём значение его таймлайна. Одна очередь — порядок держит
+             * сама очередь, ждать нечего. */
+            let sync = self.mesh_sync.clone();
+            let mut gate = sync.lock.lock().unwrap();
+            /* Ждём ЛЮБОЙ уже отправленный марчинг: поля на устройстве — те, что
+             * он читает, а submit'ы кадра идут по одной очереди, поэтому
+             * последнего значения достаточно. */
+            if self.gpu.split_enabled() && gate.marched_value > 0 {
+                self.gpu.wait_frame_value(gate.marched_value);
+            }
             /* Мёртвые слоты отдают ПУСТУЮ геометрию: иначе их теты висят в
              * общем пуле и пул «протекает» с каждым спавном. */
             let local: Vec<Vec<[[f32; 3]; 4]>> = self
@@ -1265,9 +1292,15 @@ impl Live {
              * ПО ЗАНЯТЫМ узлам нужны широкому проходу пар и контакту. Слоты,
              * чьё поле не изменилось, пропускаются по отпечатку. */
             self.gpu.bake_parts(&items);
-            /* Меши пересобираются ЗДЕСЬ же (марчинг на устройстве): вершины
-             * уходят в буферы рендера, окно рисует их indirect-командой. */
-            self.gpu.build_meshes();
+            /* Меши НЕ собираем здесь: марчинг переехал в КАДРОВУЮ очередь
+             * (docs/plan-mesh-on-frame-queue.md). Такт только объявляет новое
+             * поколение и раскладывает проходы — их запишет кадр в свой command
+             * buffer, и порядок «меш записан → нарисован» держит барьер внутри
+             * одного submit'а. Такт на событии больше не ждёт fence марчера. */
+            self.geom_gen = self.geom_gen.wrapping_add(1);
+            let steps = self.gpu.build_mesh_pass();
+            self.mesh_pass = Some((self.geom_gen, steps));
+            drop(gate);
             self.geom_dirty = false;
         }
 
@@ -1661,6 +1694,35 @@ impl Live {
             return Some(slot);
         }
         None
+    }
+
+    /// Кадр сообщил, что смарчил поколение `gen` submit'ом кадрового
+    /// таймлайна `value`: дождаться его и прочитать готовность мешей — строке
+    /// «mesh N/M» нужен факт УСТРОЙСТВА, а не догадка CPU.
+    pub fn note_frame_marched(&mut self, generation: u64, value: u64) {
+        if generation == 0 || value == 0 {
+            return;
+        }
+        self.gpu.refresh_mesh_ready(value);
+    }
+
+    /// Забрать проходы марчинга очередного поколения (их запишет КАДР в свой
+    /// command buffer). Возвращает (поколение, проходы); None — нового нет.
+    ///
+    /// ВАЖНО: взявший обязан взять и замок `mesh_sync()` ДО записи прохода и
+    /// держать его до submit'а — иначе такт перезапишет поля под марчером.
+    pub fn take_mesh_pass(&mut self) -> Option<(u64, Vec<crate::sim::VfStep>)> {
+        self.mesh_pass.take()
+    }
+
+    /// Рукопожатие с кадром вокруг полей геометрии (см. `MeshSync`).
+    pub fn mesh_sync(&self) -> std::sync::Arc<crate::sim::MeshSync> {
+        self.mesh_sync.clone()
+    }
+
+    /// Поколение полей, лежащих на устройстве сейчас.
+    pub fn geom_generation(&self) -> u64 {
+        self.geom_gen
     }
 
     pub fn step(&mut self, dt: f32, substeps: u32, iterations: u32) {

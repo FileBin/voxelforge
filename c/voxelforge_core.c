@@ -878,7 +878,8 @@ vf_status vf_device_info(vf_ctx *c, char *name, size_t name_len, uint32_t *api_v
     return OK;
 }
 
-vf_status vf_buffer_new(vf_ctx *c, size_t bytes, int host_visible, vf_buffer **out) {
+static vf_status buffer_new_impl(vf_ctx *c, size_t bytes, int host_visible, int exclusive,
+                                 vf_buffer **out) {
     if (!c) return ERR(-1, "нет контекста");
     vf_buffer *b = calloc(1, sizeof(*b));
     if (!b) return ERR(-2, "нет памяти под буфер");
@@ -899,7 +900,7 @@ vf_status vf_buffer_new(vf_ctx *c, size_t bytes, int host_visible, vf_buffer **o
      * (release/acquire) на каждой границе — и пропущенная передача даёт
      * ровно «мусорный адрес» в шейдере. */
     uint32_t fams[2] = {c->family, c->tick_family};
-    if (c->split && c->family != c->tick_family) {
+    if (!exclusive && c->split && c->family != c->tick_family) {
         bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
         bci.queueFamilyIndexCount = 2;
         bci.pQueueFamilyIndices = fams;
@@ -952,6 +953,18 @@ vf_status vf_buffer_new(vf_ctx *c, size_t bytes, int host_visible, vf_buffer **o
 }
 
 void *vf_buffer_handle(vf_buffer *b) { return b ? b->buf : NULL; }
+
+/* Общий путь: буфер, который пересекают оба семейства (тактовое и кадровое).
+ * Такие создаются CONCURRENT: см. shared-режим в buffer_new_impl. */
+vf_status vf_buffer_new(vf_ctx *c, size_t bytes, int host_visible, vf_buffer **out) {
+    return buffer_new_impl(c, bytes, host_visible, 0, out);
+}
+
+/* EXCLUSIVE: один поток владеет буфером и с той, и с другой стороны
+ * (марчинг мешей пишет и кадр читает — обе стороны в кадровом семействе). */
+vf_status vf_buffer_new_excl(vf_ctx *c, size_t bytes, int host_visible, vf_buffer **out) {
+    return buffer_new_impl(c, bytes, host_visible, 1, out);
+}
 
 void vf_buffer_free(vf_ctx *c, vf_buffer *b) {
     if (!b) return;
@@ -1357,6 +1370,106 @@ vf_status vf_run_stream(vf_ctx *c, vf_dispatch *list, uint32_t count, uint32_t s
     if (stream >= VF_STREAMS) return ERR(-2, "нет такого потока submit'ов");
     if (count == 0) return OK;
     return submit(c, list, count, stream, waits, n_waits, wait_now);
+}
+
+/* ---------------------------------------------------------------------------
+ * Проходы, которые записываются в ЧУЖОЙ command buffer (кадровый)
+ *
+ * Зачем отдельно от submit: марчинг мешей пишет вершины/индексы/indirect-
+ * команды, которые рисует ТОТ ЖЕ кадр. Ему нужен порядок «записал → нарисовал»
+ * ВНУТРИ одного command buffer'а, а не между submit'ами: иначе понадобился бы
+ * второй банк мешей и рукопожатие «банк прочитан» (см. docs/plan-mesh-on-frame-
+ * queue.md).
+ *
+ * Дескрипторные наборы берутся из пула ВЫЗЫВАЮЩЕГО: пул принадлежит владельцу
+ * command buffer'а и сбрасывается им тогда, когда слот кольца закрыт fence'ом
+ * (ядерный пул сбрасывать нельзя — его command buffer'ы могут исполняться).
+ * ------------------------------------------------------------------------- */
+vf_status vf_cmd_steps(vf_ctx *c, void *cmdbuf, void *descpool, const vf_step *list,
+                       uint32_t count) {
+    if (!c) return ERR(-1, "нет контекста");
+    if (!cmdbuf || !descpool) return ERR(-2, "нет command buffer или пула дескрипторов");
+    VkCommandBuffer cb = (VkCommandBuffer)cmdbuf;
+    VkDescriptorPool pool = (VkDescriptorPool)descpool;
+    for (uint32_t d = 0; d < count; d++) {
+        const vf_step *dp = &list[d];
+        if (!dp->pipeline) return ERR(-3, "проход без пайплайна");
+        if (dp->n_buffers != dp->pipeline->n_buffers)
+            return ERR(-4, "число буферов не совпадает с пайплайном");
+
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &dp->pipeline->dsl;
+        VkDescriptorSet set;
+        VkResult r = vkAllocateDescriptorSets(c->dev, &ai, &set);
+        if (r != VK_SUCCESS) return ERR(-5, "дескрипторный пул кадра исчерпан");
+
+        VkDescriptorBufferInfo infos[VF_MAX_BINDINGS];
+        VkWriteDescriptorSet writes[VF_MAX_BINDINGS];
+        memset(writes, 0, sizeof(writes));
+        for (uint32_t i = 0; i < dp->n_buffers; i++) {
+            infos[i].buffer = dp->buffers[i]->buf;
+            uint64_t off = dp->buf_off[i];
+            uint64_t len = dp->buf_range[i];
+            if (off > c->max_storage_range) return ERR(-9, "окно дескриптора за пределом устройства");
+            if (off % c->storage_align) return ERR(-10, "смещение окна не выровнено");
+            if (len && len > c->max_storage_range)
+                return ERR(-11, "длина окна больше maxStorageBufferRange");
+            infos[i].offset = off;
+            infos[i].range = len ? len : VK_WHOLE_SIZE;
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &infos[i];
+        }
+        vkUpdateDescriptorSets(c->dev, dp->n_buffers, writes, 0, NULL);
+
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dp->pipeline->pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dp->pipeline->layout,
+                                0, 1, &set, 0, NULL);
+        if (dp->pipeline->push_bytes)
+            vkCmdPushConstants(cb, dp->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                               dp->pipeline->push_bytes, dp->push);
+        vkCmdDispatch(cb, dp->groups[0], dp->groups[1], dp->groups[2]);
+        /* Шейдерная запись → шейдерное чтение следующего прохода (команды
+         * меша записал mesh_cmd, их читает марчер — тем же барьером). */
+        vf_cmd_tick_barrier(c, cb, c->family);
+    }
+    return OK;
+}
+
+/* Барьер между проходами кадра и его draw: вершины, индексы и indirect-команды
+ * записал compute, читает вершинный ввод и DRAW_INDIRECT этого же кадра. */
+vf_status vf_cmd_steps_to_draw(vf_ctx *c, void *cmdbuf) {
+    if (!c) return ERR(-1, "нет контекста");
+    if (!cmdbuf) return ERR(-2, "нет command buffer");
+    VkCommandBuffer cb = (VkCommandBuffer)cmdbuf;
+    if (c->sync2) {
+        VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                          VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                           VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT;
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &mb;
+        c->barrier2(cb, &di);
+    } else {
+        VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+                           VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                                 VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    return OK;
 }
 
 /* Сколько submit'ов отправлено в поток (= значение его таймлайна). */
