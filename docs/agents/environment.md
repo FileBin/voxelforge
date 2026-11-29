@@ -27,6 +27,24 @@ nix develop .#headless --command bash -c \
 nix develop --command bash -c "VF_SHADERS=$PWD/shaders/spv-out cargo run --release --example probe_depth"
 ```
 
+## Проба ресайза окна
+
+```bash
+SPV=$(nix build .#spirv --print-out-paths --no-link)
+LAYER=$(ls -d /nix/store/*-vulkan-validation-layers-* | sort -rV | head -1)
+nix develop .#headless --command bash -c \
+  "VF_SHADERS=$SPV VK_ICD_FILENAMES=<lvp_icd.json> \
+   VK_LAYER_PATH=$LAYER/share/vulkan/explicit_layer.d VF_VALIDATION=1 VF_VALIDATION_SYNC=1 \
+   bash scripts/validation-resize.sh"
+```
+
+Окно меняет размер САМО (`VF_RESIZE_TEST="800x600,…"` меняет окно каждые
+`VF_RESIZE_EVERY` кадров), поэтому сценарий воспроизводим без дисплея и рук.
+Проба требует: на каждый размер — своя строка `[view] ресайз: WxH` с образов ≥ 1,
+`[live] экран: WxH, аспект A` с `A == W/H` (проекция идёт за образом, а не за
+прежним окном), баланс `swapchain создано/уничтожено` сходится, отказов 0,
+после последнего размера показано ≥ 8 кадров, валидация — `ошибок 0`.
+
 ## lavapipe и реальная карта
 
 - **lavapipe — по умолчанию** для проверок агента (в `.#headless` ICD подменяется на `lvp_icd`).
