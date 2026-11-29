@@ -197,6 +197,8 @@ pub enum Despawn {
     Sleep,
     /// Вытеснено пулом снарядов (живых больше MAX_BULLETS).
     Evicted,
+    /// Убрано вручную (`Live::despawn_manual`): пробы и тесты.
+    Manual,
 }
 
 impl Despawn {
@@ -206,6 +208,7 @@ impl Despawn {
             Despawn::Ttl => "истёк TTL снаряда",
             Despawn::Sleep => "уснуло",
             Despawn::Evicted => "вытеснено пулом снарядов",
+            Despawn::Manual => "убрано вручную",
         }
     }
 }
@@ -790,6 +793,8 @@ pub struct Live {
     pub despawn_ttl: usize,
     pub despawn_sleep: usize,
     pub despawn_evicted: usize,
+    /// Убрано вручную (`despawn_manual`).
+    pub despawn_manual: usize,
     /// Одноразовое предупреждение о потолке SDF-контактов (см. `SDF_BODY_WARN`).
     sdf_warned: bool,
     /// Деление РАСКЛАДОК по компонентам поля родителя: сколько раз сработало
@@ -1004,6 +1009,7 @@ impl Live {
             despawn_ttl: 0,
             despawn_sleep: 0,
             despawn_evicted: 0,
+            despawn_manual: 0,
             sdf_warned: false,
             split_parts_events: 0,
             split_parts_extra: 0,
@@ -1483,9 +1489,35 @@ impl Live {
         self.free_list.len() + (MAX_BODIES - self.bodies.len())
     }
 
+    /// Список свободных слотов как есть (диагностика и тесты целостности).
+    pub fn free_list(&self) -> &[usize] {
+        &self.free_list
+    }
+
+    /// Все нарушения целостности списка свободных слотов. Пусто — инварианты
+    /// целы (см. `slots::check`). Числа берутся из живого состояния, поэтому
+    /// проверку можно звать после любого шага мира.
+    pub fn slot_faults(&self) -> Vec<crate::slots::Fault> {
+        crate::slots::check(
+            &self.bodies[..],
+            &self.free_list,
+            MAX_BODIES,
+            self.free_slots(),
+        )
+    }
+
     /// Сколько слотов мир освободил деспавном за прогон.
     pub fn despawned(&self) -> usize {
         self.despawn_bounds + self.despawn_ttl + self.despawn_sleep + self.despawn_evicted
+            + self.despawn_manual
+    }
+
+    /// Убрать тело вручную (пробы и тесты): тот же путь, что у отсечения —
+    /// ровно одно освобождение слота. Возвращает, было ли что убирать.
+    pub fn despawn_manual(&mut self, slot: usize) -> bool {
+        let was = slot < self.bodies.len() && self.bodies[slot].alive;
+        self.despawn(slot, Despawn::Manual);
+        was
     }
 
     fn log_capacity(&self, msg: &str) {
@@ -2642,10 +2674,12 @@ impl Live {
             Despawn::Ttl => self.despawn_ttl += 1,
             Despawn::Sleep => self.despawn_sleep += 1,
             Despawn::Evicted => self.despawn_evicted += 1,
+            Despawn::Manual => self.despawn_manual += 1,
         }
         self.bodies[slot].alive = false;
         /* Слот возвращается в free-list: следующий спавн заберёт его, а не
-         * будет искать «первое мёртвое» линейным проходом. */
+         * будет искать «первое мёртвое» линейным проходом. Возврат — через
+         * `release_slot`, чтобы освобождение оставалось в одном месте. */
         self.free_list.push(slot);
         self.bullets.retain(|&s| s != slot);
         self.log_capacity(&format!(
@@ -2858,6 +2892,7 @@ impl Live {
         self.despawn_ttl = 0;
         self.despawn_sleep = 0;
         self.despawn_evicted = 0;
+        self.despawn_manual = 0;
         self.split_parts_events = 0;
         self.split_parts_extra = 0;
         self.split_parts_skipped = 0;
