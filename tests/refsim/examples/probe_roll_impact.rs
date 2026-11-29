@@ -251,6 +251,7 @@ fn main() {
     };
     let trace = std::env::var("VF_TRACE").map(|v| v != "0").unwrap_or(true);
     let vtrace = envb("VF_VTRACE", false);
+    let park = envb("VF_PARK", true);
     let fracture = envb("VF_FRACTURE", false);
     let kind = match std::env::var("VF_KIND").unwrap_or_else(|_| "bullet".into()).as_str() {
         "target" | "body" => Kind::Target,
@@ -308,10 +309,62 @@ fn main() {
                         best = Some((i, s));
                     }
                 }
-                let Some((target, s)) = best else {
+                let Some((target, mut s)) = best else {
                     println!("{mode:5} {aim:4} {speed:5.1} · подходящего осколка нет");
                     continue;
                 };
+                let lift: f32 = envf("VF_LIFT", 0.0);
+                let slept0 = w.mirror[target].misc[1] > 0.5;
+                /* ДОРОГА: остальные осколки — на «стоянку» (вниз, спят).
+                 * Иначе шар бьёт не цель, а первый осколок на пути, и все числа
+                 * относятся к чужому удару: в живой игре выстрел идёт в осколок
+                 * с чистой дорогой. VF_PARK=0 — прежнее поведение (куча цела). */
+                if park {
+                    let mut wl: Vec<(usize, voxelforge_world::sim::GpuBody)> = Vec::new();
+                    let mut parked = 0usize;
+                    for &i in &alive0 {
+                        if i == target || !w.bodies[i].alive {
+                            continue;
+                        }
+                        if let Some(mut g) = w.mirror.get(i).copied() {
+                            g.pos_r = [0.0, -400.0 - 0.01 * i as f32, 0.0, g.pos_r[3]];
+                            g.prev_pos_r = g.pos_r;
+                            g.vel_m = [0.0, 0.0, 0.0, g.vel_m[3]];
+                            g.ang_i = [0.0, 0.0, 0.0, g.ang_i[3]];
+                            g.misc[1] = 1.0;
+                            g.misc[0] = 0.0;
+                            w.bodies[i].pos = [0.0, -400.0 - 0.01 * i as f64, 0.0];
+                            w.bodies[i].vel = [0.0; 3];
+                            w.mirror[i] = g;
+                            wl.push((i, g));
+                            parked += 1;
+                        }
+                    }
+                    w.gpu.write_slots(&wl);
+                    sync_mirror(&mut w);
+                    if trace || vtrace {
+                        println!("  на стоянку убрано осколков: {parked}");
+                    }
+                }
+                /* ПОДЪЁМ ЦЕЛИ (VF_LIFT>0): осколок переносится в воздух — это
+                 * колонка «пола нет»: ни цель, ни шар пола не касаются. Поза
+                 * ставится и в зеркало, и в GPU, иначе симуляция её не увидит. */
+                if lift != 0.0 {
+                    if let Some(mut g) = w.mirror.get(target).copied() {
+                        g.pos_r[1] += lift;
+                        g.prev_pos_r[1] += lift;
+                        g.vel_m = [0.0, 0.0, 0.0, g.vel_m[3]];
+                        g.ang_i = [0.0, 0.0, 0.0, g.ang_i[3]];
+                        w.bodies[target].pos[1] += lift as f64;
+                        w.bodies[target].vel = [0.0; 3];
+                        w.mirror[target] = g;
+                        w.gpu.write_slots(&[(target, g)]);
+                    }
+                    sync_mirror(&mut w);
+                    if let Some(s2) = solid(&w.bodies[target]) {
+                        s = s2;
+                    }
+                }
                 let h = s.y_hi - s.y_lo;
                 let frac = match *aim {
                     "low" => 0.15,
@@ -319,10 +372,9 @@ fn main() {
                     _ => 0.5,
                 };
                 let aim_y = s.y_lo + frac * h;
-                let slept0 = w.mirror[target].misc[1] > 0.5;
                 let from_x = s.x_hi + 0.45;
                 let ball_y = if *mode == "roll" { BALL_R + 0.003 } else { aim_y };
-                /* Коридор подлёта: что ещё стоит на пути шара. */
+                /* Коридор подлёта: что ещё стоит на пути шара (до стоянки). */
                 let mut blockers: Vec<(usize, Kind, f32, f32)> = Vec::new();
                 for &i in &alive0 {
                     if i == target || !w.bodies[i].alive {
@@ -339,7 +391,8 @@ fn main() {
                 println!(
                     "\n{mode} · цель {aim} · {speed:5.1} м/с · осколок {target}: узлов {} \
                      (низ {:.0} %), x [{:.3},{:.3}]· y [{:.3},{:.3}] · поле в низу ≥ {:.3} м · \
-                     спит {slept0} · масса {:.2} кг · дорога {}",
+                     спит {slept0} · масса {:.2} кг · подъём {lift:.2} · шар y {ball_y:.3} · \
+                     дорога {}",
                     s.nodes,
                     100.0 * s.low_nodes as f32 / s.nodes.max(1) as f32,
                     s.x_lo,
@@ -406,6 +459,20 @@ fn main() {
                     let cs = w.gpu.read_contacts();
                     let imp = w.gpu.read_impact();
                     let ev = w.gpu.read_impact_events();
+                    if vtrace {
+                        let ri = imp.get(slot).copied().unwrap_or([0.0; 8]);
+                        let rt = imp.get(target).copied().unwrap_or([0.0; 8]);
+                        println!(
+                            "      imp шар {:.1} (партнёр {:.0}) · imp цель {:.1} (партнёр {:.0}) · \
+                             событий {} · трещин {}",
+                            ri[0],
+                            ri[1],
+                            rt[0],
+                            rt[1],
+                            ev.len(),
+                            w.cracks - cracks0
+                        );
+                    }
                     /* mu как в impact.comp: у спящей цели обратная масса 0. */
                     let mu = if tim > 0.0 {
                         1.0 / (1.0 / BALL_M as f32 + tim)
