@@ -36,3 +36,10 @@ required-features = ["live"]
 name = "vf-bench"
 path = "src/bin/vf_bench.rs"
 required-features = ["live"]
+
+# Замер памяти под спам-сценарием: бюджет/использование heap от драйвера
+# (VK_EXT_memory_budget) + наш учёт по ёмкости и журнал роста — без окна.
+[[bin]]
+name = "vf-mem-probe"
+path = "src/bin/vf_mem.rs"
+required-features = ["live"]
