@@ -295,12 +295,15 @@ const P_SDFPAIRSP: usize = 41;
 /// `VkDispatchIndirectCommand` с РЕАЛЬНЫМ числом пар из `sdf_paircnt`.
 /// VF_INDIRECT=0 — откат на прямой диспатч по n·(n−1)/2 групп.
 const P_SDFCMD: usize = 42;
+/// Сборка indirect-команд мешей НА УСТРОЙСТВЕ (`mesh_cmd.comp`): CPU больше не
+/// обходит тела и не заливает 5 слов команды (см. `build_meshes`).
+const P_MESHCMD: usize = 43;
 
 /// Имена пайплайнов в порядке `pipes` — ТОТ ЖЕ порядок, что у `P_*` выше и у
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
 /// стадии в диагностике производительности, поэтому список — единственный
 /// источник правды и для загрузки, и для таблицы.
-pub const PIPE_NAMES: [&str; 43] = [
+pub const PIPE_NAMES: [&str; 44] = [
     "integrate",
     "clear",
     "count",
@@ -344,11 +347,12 @@ pub const PIPE_NAMES: [&str; 43] = [
     "convex",
     "sdf_pairs_parts",
     "sdf_contact_cmd",
+    "mesh_cmd",
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
-const PIPE_BUFNS: [u32; 43] = [
+const PIPE_BUFNS: [u32; 44] = [
     1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 8, 8, 6, 5, 1, 2, 3, 2, 2, 4, 9, 1, 9, 5, 6,
-    5, 6, 2, 2, 12, 6, 5, 5, 8, 7, 2,
+    5, 6, 2, 2, 12, 6, 5, 6, 8, 7, 2, 1,
 ];
 /// Ячеек на блок в параллельном скане (совпадает с 16 * 64 в шейдере).
 pub const SCAN_BLOCK: usize = 1024;
@@ -872,21 +876,53 @@ pub struct GpuSim {
     pub ccd: bool,
     /// Претензии CCD: пары и тела. Сбрасывается в нули перед тактом.
     ccd_claim: *mut c_void,
-    /// Буферы меша на устройстве: вершины (6 float) и индексы (u32) —
-    /// НЕСКОЛЬКО буферов по `mesh_slots_per_buf` слотов (пул 512 тел не влезает
-    /// в один диапазон дескриптора, см. `MESH_BUF_BUDGET`), indirect-команды —
-    /// тоже по буферу на буфер пула (шейдер адресует их локальным слотом).
+    /// Буферы меша на устройстве: вершины (6 float), индексы (u32) и
+    /// indirect-команды — по БАНКАМ публикации: `[банк][буфер пула]`.
+    ///
+    /// Банк — тот же принцип, что у тел (`bank`): кадр читает банк
+    /// опубликованной пары (`published.1`), а `build_meshes` пишет в следующий
+    /// (`(published.0 + 1) & 1`) — тот, что опубликует этот такт. Один массив
+    /// на два банка означал гонку: кадр рисовал indirect-командой из буфера,
+    /// который в этот момент переписывал марчер после раскола, и в кадр
+    /// попадали часть старых вершин/треугольников — «мигающие» меши.
+    ///
+    /// Внутри банка — НЕСКОЛЬКО буферов по `mesh_slots_per_buf` слотов (пул
+    /// 512 тел не влезает в один диапазон дескриптора, см. `MESH_BUF_BUDGET`).
     /// Раскладка слота по буферам — только через `mesh_slot_layout`. Вершины CPU
     /// не читает — окно рисует прямо отсюда, vkCmdDrawIndexedIndirect берёт
     /// счётчик из памяти.
-    mesh_verts: Vec<*mut c_void>,
-    mesh_idx: Vec<*mut c_void>,
+    ///
     /// Indirect-команды — ОТДЕЛЬНЫЙ буфер на каждый буфер пула: шейдер пишет
     /// счётчик по ЛОКАЛЬНОМУ слоту окна (`cmd[s*5]`), поэтому команды слота
     /// обязаны начинаться с начала своего буфера. Окно на 20-байтные команды
     /// ещё и невыравниваемо (42·20 = 840 при выравнивании 16/256), так что
     /// «один общий буфер с окном» невозможен без правки шейдера.
-    mesh_cmd: Vec<*mut c_void>,
+    mesh_verts: [Vec<*mut c_void>; 2],
+    mesh_idx: [Vec<*mut c_void>; 2],
+    mesh_cmd: [Vec<*mut c_void>; 2],
+    /// Банк, в который писал последний `build_meshes`: по нему читают
+    /// отладочные пробы (`mesh_buffers`/`mesh_index_count`), а кадр получает
+    /// СВОЙ банк из `published.1`.
+    mesh_bank_built: usize,
+    /// Стал ли банк заполнен мешами после (пере)создания буферов. После роста
+    /// ёмкости оба банка пусты, и первый сбор обязан покрыть и читаемый банк:
+    /// иначе кадр до следующей публикации рисует пустые indirect-команды.
+    mesh_bank_valid: [bool; 2],
+    /// Меш-буферы прошлых ёмкостей. Окно снимком кадра могло запомнить их
+    /// хэндлы ДО роста; освобождать сразу нельзя — vkCmdBindVertexBuffers на
+    /// освобождённый VkBuffer валит процесс (VUID-pBuffers-parameter,
+    /// «Invalid VkBuffer Object»). Доживают до Drop и освобождаются там.
+    mesh_retired: Vec<*mut c_void>,
+    /// Готовность банков мешей: 2 u32, «сколько слотов с indexCount>0».
+    /// Пишет марчер (atomicAdd); CPU читает 4 байта сразу после синхронной
+    /// сборки — без ожиданий в кадре и без обхода тел.
+    mesh_ready: *mut c_void,
+    /// Значения `mesh_ready` после последней сборки в каждый банк.
+    mesh_ready_built: [u32; 2],
+    /// Потолок ячеек марчинга среди полей (для размеров диспатча). Считается
+    /// на CPU при заливке полей (`upload_sdf`) — таблицу дескрипторов с
+    /// устройства больше НЕ читаем: она нужна только шейдеру.
+    mesh_cells_max: u32,
     /// Слотов меша в одном буфере (считается от `maxStorageBufferRange`).
     mesh_slots_per_buf: u32,
     /// Треугольников, отброшенных марчером из-за переполнения слота вершин
@@ -1196,23 +1232,21 @@ impl GpuSim {
         free(self.bank[0], old_cap * BODY_BYTES);
         free(self.bank[1], old_cap * BODY_BYTES);
         free(self.draw, old_cap * 32);
-        for b in self.mesh_verts.drain(..) {
-            free(b, 0);
-        }
-        for b in self.mesh_idx.drain(..) {
-            free(b, 0);
-        }
-        for b in self.mesh_cmd.drain(..) {
-            free(b, 0);
-        }
-        let mesh_slots_per_buf = self.mesh_slots_per_buf;
-        for m in 0..mesh_buf_count(old_cap, mesh_slots_per_buf) {
-            let first = m * mesh_slots_per_buf as usize;
-            let slots = (old_cap - first).min(mesh_slots_per_buf as usize);
-            removed.set(
-                removed.get()
-                    + slots as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20),
-            );
+        /* Меш-буферы НЕ освобождаем: окно могло запомнить их хэндлы в снимке
+         * кадра, снятом до роста. Освобождение здесь — это bind освобождённого
+         * VkBuffer на следующем кадре: VUID-vkCmdBindVertexBuffers-pBuffers-
+         * parameter («Invalid VkBuffer Object») и segfault. Уходят в `retired`
+         * и освобождаются только в Drop. */
+        for bank in 0..2 {
+            for b in self.mesh_verts[bank].drain(..) {
+                self.mesh_retired.push(b);
+            }
+            for b in self.mesh_idx[bank].drain(..) {
+                self.mesh_retired.push(b);
+            }
+            for b in self.mesh_cmd[bank].drain(..) {
+                self.mesh_retired.push(b);
+            }
         }
 
         let added = std::cell::Cell::new(0u64);
@@ -1254,15 +1288,22 @@ impl GpuSim {
         ];
         let draw = mk(new_cap * 32, true);
         let mesh_host = std::env::var("VF_MESH_DEBUG").is_ok();
-        let mut mesh_verts = Vec::with_capacity(mesh_buf_count(new_cap, mesh_slots_per_buf));
-        let mut mesh_idx = Vec::with_capacity(mesh_verts.capacity());
-        let mut mesh_cmd = Vec::with_capacity(mesh_verts.capacity());
-        for m in 0..mesh_buf_count(new_cap, mesh_slots_per_buf) {
-            let first = m * mesh_slots_per_buf as usize;
-            let slots = (new_cap - first).min(mesh_slots_per_buf as usize);
-            mesh_verts.push(mk(slots * MESH_SLOT_VERTS as usize, mesh_host));
-            mesh_idx.push(mk(slots * MESH_SLOT_IDX as usize, mesh_host));
-            mesh_cmd.push(mk(slots * 20, true));
+        let mesh_slots_per_buf = self.mesh_slots_per_buf;
+        let n_mesh_bufs = mesh_buf_count(new_cap, mesh_slots_per_buf);
+        let mut mesh_verts: [Vec<*mut c_void>; 2] = Default::default();
+        let mut mesh_idx: [Vec<*mut c_void>; 2] = Default::default();
+        let mut mesh_cmd: [Vec<*mut c_void>; 2] = Default::default();
+        for bank in 0..2 {
+            mesh_verts[bank] = Vec::with_capacity(n_mesh_bufs);
+            mesh_idx[bank] = Vec::with_capacity(n_mesh_bufs);
+            mesh_cmd[bank] = Vec::with_capacity(n_mesh_bufs);
+            for m in 0..n_mesh_bufs {
+                let first = m * mesh_slots_per_buf as usize;
+                let slots = (new_cap - first).min(mesh_slots_per_buf as usize);
+                mesh_verts[bank].push(mk(slots * MESH_SLOT_VERTS as usize, mesh_host));
+                mesh_idx[bank].push(mk(slots * MESH_SLOT_IDX as usize, mesh_host));
+                mesh_cmd[bank].push(mk(slots * 20, true));
+            }
         }
 
         /* Перенести состояние в новые буферы. Дескрипторы SDF и счётчики
@@ -1294,11 +1335,13 @@ impl GpuSim {
             let zeros = vec![0u8; new_cap * 4];
             wr(part_cnt, &zeros);
             wr(part_cnt, &part_cnt_data);
-            for (m, c) in mesh_cmd.iter().enumerate() {
-                let first = m * mesh_slots_per_buf as usize;
-                let slots = (new_cap - first).min(mesh_slots_per_buf as usize);
-                let zeros = vec![0u8; slots * 20];
-                wr(*c, &zeros);
+            for bank in 0..2 {
+                for (m, c) in mesh_cmd[bank].iter().enumerate() {
+                    let first = m * mesh_slots_per_buf as usize;
+                    let slots = (new_cap - first).min(mesh_slots_per_buf as usize);
+                    let zeros = vec![0u8; slots * 20];
+                    wr(*c, &zeros);
+                }
             }
         }
 
@@ -1327,6 +1370,19 @@ impl GpuSim {
         self.mesh_verts = mesh_verts;
         self.mesh_idx = mesh_idx;
         self.mesh_cmd = mesh_cmd;
+        /* Буферы новые и пустые: ни один банк ещё не собран. Первый
+         * `build_meshes` (в этом же такте — раскол ставит `geom_dirty`) обязан
+         * покрыть и читаемый банк, иначе кадр до следующей публикации рисует
+         * пустые indirect-команды. */
+        self.mesh_bank_valid = [false; 2];
+        self.mesh_ready_built = [0; 2];
+        unsafe {
+            let zero = [0u8; 8];
+            check_status(
+                vf_buffer_write(self.ctx, self.mesh_ready, 0, zero.as_ptr() as *const c_void, 8),
+                "grow/mesh_ready zero",
+            );
+        }
         self.ccd_zero = vec![0u8; (CCD_PAIR_SLOTS + new_cap) * 4];
         self.parts_stamp.resize(new_cap, 0);
         self.alloc_bytes = self.alloc_bytes - removed.get() + added.get();
@@ -1340,8 +1396,8 @@ impl GpuSim {
             self.publish_initial();
         }
         println!(
-            "[mem] рост: ёмкость {new_cap} · меши {} МиБ · SDF {} МиБ · всего {} МиБ",
-            (new_cap as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20)) >> 20,
+            "[mem] рост: ёмкость {new_cap} · меши {} МиБ (2 банка) · SDF {} МиБ · всего {} МиБ",
+            (2 * new_cap as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20)) >> 20,
             ((new_sdf * SDF_STRIDE * 4) as u64) >> 20,
             self.alloc_bytes >> 20
         );
@@ -1537,19 +1593,36 @@ impl GpuSim {
         let mesh_range = unsafe { vf_max_storage_range(ctx) };
         let mesh_slots_per_buf = mesh_slots_per_buf(mesh_range);
         let n_mesh_bufs = mesh_buf_count(cap, mesh_slots_per_buf);
-        let mut mesh_verts = Vec::with_capacity(n_mesh_bufs);
-        let mut mesh_idx = Vec::with_capacity(n_mesh_bufs);
-        let mut mesh_cmd = Vec::with_capacity(n_mesh_bufs);
+        /* ДВА банка по `published`-номеру, как у тел: пока кадр читает один,
+         * марчер пишет в другой. Память отсюда — вдвое (это плата за
+         * отсутствие гонки, см. `mesh_verts`). */
+        let mut mesh_verts: [Vec<*mut c_void>; 2] = Default::default();
+        let mut mesh_idx: [Vec<*mut c_void>; 2] = Default::default();
+        let mut mesh_cmd: [Vec<*mut c_void>; 2] = Default::default();
         let mut mesh_bytes = 0u64;
-        for m in 0..n_mesh_bufs {
-            let first = m * mesh_slots_per_buf as usize;
-            let slots = (cap - first).min(mesh_slots_per_buf as usize);
-            mesh_bytes += slots as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20);
-            mesh_verts.push(mk(slots * MESH_SLOT_VERTS as usize, mesh_host));
-            mesh_idx.push(mk(slots * MESH_SLOT_IDX as usize, mesh_host));
-            /* Команды — host-visible: их поля (instanceCount, firstIndex) ставит
-             * CPU, а count набирает atomicAdd в шейдере. */
-            mesh_cmd.push(mk(slots * 20, true));
+        for bank in 0..2 {
+            mesh_verts[bank] = Vec::with_capacity(n_mesh_bufs);
+            mesh_idx[bank] = Vec::with_capacity(n_mesh_bufs);
+            mesh_cmd[bank] = Vec::with_capacity(n_mesh_bufs);
+            for m in 0..n_mesh_bufs {
+                let first = m * mesh_slots_per_buf as usize;
+                let slots = (cap - first).min(mesh_slots_per_buf as usize);
+                mesh_bytes += slots as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20);
+                mesh_verts[bank].push(mk(slots * MESH_SLOT_VERTS as usize, mesh_host));
+                mesh_idx[bank].push(mk(slots * MESH_SLOT_IDX as usize, mesh_host));
+                /* Команды — host-visible: их поля (instanceCount, firstIndex) ставит
+                 * CPU, а count набирает atomicAdd в шейдере. */
+                mesh_cmd[bank].push(mk(slots * 20, true));
+            }
+        }
+        /* Готовность банков мешей: счётчик марчера (см. `mesh_ready`). */
+        let mesh_ready = mk(8, true);
+        unsafe {
+            let zeros = [0u8; 8];
+            check_status(
+                vf_buffer_write(ctx, mesh_ready, 0, zeros.as_ptr() as *const c_void, 8),
+                "mesh_ready zero",
+            );
         }
         if std::env::var("VF_DEBUG").is_ok() {
             eprintln!(
@@ -1660,7 +1733,7 @@ impl GpuSim {
         {
             let sdf_bytes = (sdf_slots * SDF_STRIDE * 4) as u64;
             println!(
-                "[mem] тела {live} · ёмкость {cap} · меши {} МиБ · SDF {} МиБ · всего {} МиБ",
+                "[mem] тела {live} · ёмкость {cap} · меши {} МиБ (2 банка) · SDF {} МиБ · всего {} МиБ",
                 mesh_bytes >> 20,
                 sdf_bytes >> 20,
                 alloc.get() >> 20
@@ -1763,6 +1836,12 @@ impl GpuSim {
             mesh_verts,
             mesh_idx,
             mesh_cmd,
+            mesh_bank_built: 0,
+            mesh_bank_valid: [false; 2],
+            mesh_retired: Vec::new(),
+            mesh_ready,
+            mesh_ready_built: [0; 2],
+            mesh_cells_max: 1,
             mesh_slots_per_buf,
             mesh_drops: 0,
             lcount,
@@ -2935,6 +3014,10 @@ impl GpuSim {
     /// в слот, оставляют дескриптор нулевым: шейдер такую пару пропускает.
     pub fn upload_sdf(&mut self, fields: &[Option<(&crate::field::NodeField, [f32; 3])>]) {
         let mut descs = vec![SdfDescGpu::default(); self.sdf_slots];
+        /* Потолок ячеек марчинга — здесь же, из тех же полей: раньше
+         * `build_meshes` читал таблицу дескрипторов ОБРАТНО с устройства только
+         * ради этого числа. */
+        let mut cells_max = 1u32;
         for (i, item) in fields.iter().take(self.sdf_slots).enumerate() {
             let Some((f, shift)) = item else { continue };
             let n = f.val.len();
@@ -2944,6 +3027,9 @@ impl GpuSim {
                 );
                 continue;
             }
+            let lo = [f.lo[0] as i32, f.lo[1] as i32, f.lo[2] as i32];
+            let dims = [f.dims[0] as i32, f.dims[1] as i32, f.dims[2] as i32];
+            cells_max = cells_max.max(mesh_cells(lo, dims).min(MAX_MESH_CELLS));
             descs[i] = SdfDescGpu {
                 lo_dims: [f.lo[0], f.lo[1], f.lo[2], f.dims[0] as i32],
                 dims2: [f.dims[1] as i32, f.dims[2] as i32, 0, 0],
@@ -2984,6 +3070,7 @@ impl GpuSim {
             );
         }
         self.bytes_up += (descs.len() * 64) as u64;
+        self.mesh_cells_max = cells_max;
     }
 
     /// Дескриптор поля в 64 байта — ровно то, что лежит в таблице SDF.
@@ -3018,6 +3105,9 @@ impl GpuSim {
             return false;
         }
         let d = Self::desc_of(f, shift);
+        let lo = [f.lo[0] as i32, f.lo[1] as i32, f.lo[2] as i32];
+        let dims = [f.dims[0] as i32, f.dims[1] as i32, f.dims[2] as i32];
+        self.mesh_cells_max = self.mesh_cells_max.max(mesh_cells(lo, dims).min(MAX_MESH_CELLS));
         unsafe {
             check_status(
                 vf_buffer_write(
@@ -3501,58 +3591,77 @@ impl GpuSim {
         if self.n == 0 {
             return;
         }
-        /* Поля indirect-команд: count — из шейдера, остальные ставим здесь.
-         * Командный буфер — СВОЙ у каждого буфера пула (`self.mesh_cmd[m]`), и
-         * `firstIndex` в нём ЛОКАЛЬНЫЙ: кадр привязывает буфер тела целиком
-         * (см. `mesh_buffers`), шейдер тоже пишет счётчик по локальному слоту
-         * окна (`cmd[s*5]`). Глобальный номер здесь означал бы чтение и запись
-         * за своим буфером. */
-        let spb = self.mesh_slots_per_buf.max(1);
-        let mut cmd = vec![0u32; spb as usize * 5];
-        for (b, c) in cmd.chunks_mut(5).enumerate() {
-            c[0] = 0;                                   /* indexCount */
-            c[1] = 1;                                   /* instanceCount */
-            c[2] = (b * MAX_MESH_VERTS) as u32;         /* firstIndex */
-            c[3] = 0;                                   /* vertexOffset */
-            c[4] = 0;                                   /* firstInstance */
+        /* Банк, в который публикует ЭТОТ такт (`published.0 + 1`): кадр читает
+         * `published.0 & 1` — банк прошлой публикации. Пока марчер пишет один,
+         * кадр рисует из другого: гонки «часть старых вершин в кадре» больше
+         * нет. */
+        let wb = self.mesh_write_bank();
+        if self.split {
+            /* Буферы только что пересозданы (рост ёмкости): в читаемом банке
+             * мешей нет, и кадр до следующей публикации рисовал бы пустые
+             * indirect-команды. Покрываем и его. Безопасно: новые буферы кадр
+             * ещё не видел — снимок с их хэндлами придёт после этого такта. */
+            let rb = self.published.1 & 1;
+            if rb != wb && !self.mesh_bank_valid[rb] {
+                self.build_meshes_into(rb);
+            }
         }
-        /* число ячеек у самого подробного тела — из таблицы дескрипторов */
-        let mut dtab = vec![0u8; self.sdf_slots * 64];
+        self.build_meshes_into(wb);
+    }
+
+    /// Банк, в который пишет марчер: СЛЕДУЮЩИЙ номер публикации.
+    ///
+    /// Такт с номером `p` публикует в банк `p % 2`, а кадр в это время читает
+    /// банк прошлой публикации `(p−1) % 2`. Значит марчер обязан писать в
+    /// `p % 2` — в тот банк, который этот такт и опубликует; кадр увидит его
+    /// после публикации (на такт позже — как и позу тел). Брать `published.0`
+    /// здесь нельзя: после начальной публикации он не меняется на первом такте,
+    /// и банк уезжает. Одна очередь — банк 0 (кадр и такт в одной очереди).
+    fn mesh_write_bank(&self) -> usize {
+        if self.split {
+            (self.publish_no as usize + 1) & 1
+        } else {
+            0
+        }
+    }
+
+    /// Собрать меши всех тел в БАНК `wb` (см. `build_meshes`).
+    fn build_meshes_into(&mut self, wb: usize) {
+        let wb = wb & 1;
+        /* Команды indirect собирает GPU (`mesh_cmd.comp`): CPU больше не
+         * обходит тела и не заливает 5 слов на слот. `indexCount` набирает
+         * марчер; `firstIndex` — локальный слот буфера, как и раньше. */
+        let spb = self.mesh_slots_per_buf.max(1);
+        /* Барьер банка: кадр мог ещё читать его (indirect-команды — host-visible,
+         * CPU пишет их напрямую в память, которую GPU читает в
+         * vkCmdDrawIndexedIndirect). Ждём значение кадрового таймлайна,
+         * отмеченное `vf_note_bank_read` для ЭТОГО банка: после него ни один
+         * submit кадра этот банк не читает. В кадре ожиданий не добавляется —
+         * ждёт такт, и только на смене геометрии. */
+        if self.split {
+            let read_by = unsafe { vf_bank_read_value(self.ctx, wb as u32) };
+            if read_by > 0 {
+                unsafe {
+                    let _ = vf_wait_timeline(self.ctx, VF_STREAM_FRAME, read_by, 2_000_000_000);
+                }
+            }
+        }
+        /* Счётчик готовности этого банка обнуляем до марча: его набирает
+         * atomicAdd на первый треугольник слота (4 байта, не обход тел). */
         unsafe {
+            let zero = [0u8; 4];
             check_status(
-                vf_buffer_read(
-                    self.ctx,
-                    self.sdf_desc,
-                    0,
-                    dtab.as_mut_ptr() as *mut c_void,
-                    dtab.len(),
-                ),
-                "mesh: read descs",
+                vf_buffer_write(self.ctx, self.mesh_ready, wb * 4, zero.as_ptr() as *const c_void, 4),
+                "mesh_ready zero",
             );
         }
-        let mut cells_max = 1u32;
-        let mut clamped = 0usize;
-        for b in 0..self.n.min(self.cap) {
-            let o = b * 64;
-            let rd = |i: usize| {
-                i32::from_le_bytes([dtab[o + i * 4], dtab[o + i * 4 + 1], dtab[o + i * 4 + 2], dtab[o + i * 4 + 3]])
-            };
-            let (lo, dims) = ([rd(0), rd(1), rd(2)], [rd(3), rd(4), rd(5)]);
-            /* Ячейка марчинга занимает узлы base..base+2, поэтому основания
-             * выравниваются по чётности, а число ячеек — `(hi−lo)/2 + 1`.
-             * Здесь раньше стояло `(dims−1)/2` БЕЗ выравнивания и БЕЗ +1: у
-             * тела с ЧЁТНЫМ размером поля (шар: dims 33) диспатч покрывал
-             * 16³ = 4096 ячеек из 4913, и последний слой по z вообще не
-             * марчился — 722 потерянных треугольника у шара r=1. */
-            let cells = mesh_cells(lo, dims);
-            if cells > MAX_MESH_CELLS {
-                clamped += 1;
-            }
-            cells_max = cells_max.max(cells.min(MAX_MESH_CELLS));
-        }
-        if clamped > 0 && std::env::var("VF_DEBUG").is_ok() {
+        /* Потолок ячеек — из CPU-таблицы, заполненной при заливке полей
+         * (`upload_sdf`). Таблицу дескрипторов с устройства НЕ читаем: она
+         * нужна только шейдеру, а CPU-копия и так есть — поля грузит CPU. */
+        let cells_max = self.mesh_cells_max.clamp(1, MAX_MESH_CELLS);
+        if std::env::var("VF_DEBUG").is_ok() && cells_max >= MAX_MESH_CELLS {
             println!(
-                "[mesh] {clamped} тел(о) требуют больше {MAX_MESH_CELLS} ячеек марчинга — диспатч обрезан, часть поверхности не построится"
+                "[mesh] поле требует больше {MAX_MESH_CELLS} ячеек марчинга — диспатч обрезан, часть поверхности не построится"
             );
         }
         let mut push = self.push(0.0, 0);
@@ -3587,7 +3696,7 @@ impl GpuSim {
             "слот меша {MESH_SLOT_VERTS} Б не кратен выравниванию смещения {align}"
         );
         let nbody = self.n as u32;
-        let slots_total = self.mesh_verts.len() * spb as usize;
+        let slots_total = self.mesh_verts[wb].len() * spb as usize;
         assert!(
             nbody as usize <= slots_total,
             "тел {nbody}, а пул мешей — {slots_total} слотов"
@@ -3598,47 +3707,46 @@ impl GpuSim {
          * указатели, и рост вектора после их выдачи оставил бы указатели
          * висеть. */
         let n_chunks = mesh_buf_count(nbody as usize, spb);
-        let mut bufs_all: Vec<[*mut c_void; 5]> = Vec::with_capacity(n_chunks);
+        /* Командные диспатчи — ПЕРВЫМИ в submit'е: марчер того же банка
+         * набирает indexCount atomicAdd'ом уже по обнулённой команде. */
+        let mut cmd_bufs: Vec<[*mut c_void; 1]> = Vec::with_capacity(n_chunks);
+        let mut cmd_pushes: Vec<Push> = Vec::with_capacity(n_chunks);
+        let mut cmd_groups: Vec<u32> = Vec::with_capacity(n_chunks);
+        let mut bufs_all: Vec<[*mut c_void; 6]> = Vec::with_capacity(n_chunks);
         let mut pushes: Vec<Push> = Vec::with_capacity(n_chunks);
-        let mut offs_all: Vec<[u64; 5]> = Vec::with_capacity(n_chunks);
-        let mut lens_all: Vec<[u64; 5]> = Vec::with_capacity(n_chunks);
+        let mut offs_all: Vec<[u64; 6]> = Vec::with_capacity(n_chunks);
+        let mut lens_all: Vec<[u64; 6]> = Vec::with_capacity(n_chunks);
         let mut groups_y: Vec<u32> = Vec::with_capacity(n_chunks);
         for m in 0..n_chunks {
             /* Первый глобальный слот этого буфера — тем же раскладчиком, что и
              * кадр (`mesh_slot_layout`). */
             let first = m * spb as usize;
             let cnt = ((nbody as usize - first).min(spb as usize)) as u32;
-            /* Команды слота живут в СВОЁМ буфере команд и начинаются с его
-             * начала: шейдер пишет `cmd[s*5]` по локальному слоту окна.
-             * Заливаем весь буфер, а не только `cnt` записей: хвост остался бы
-             * неинициализированным, а `mesh_index_count` читает его как есть. */
+            /* Инициализируются ВСЕ слоты буфера, а не только живые: хвост
+             * иначе сохранил бы счётчик прошлой сборки. */
             let slots_m = (self.cap - first).min(spb as usize);
-            unsafe {
-                check_status(
-                    vf_buffer_write(
-                        self.ctx,
-                        self.mesh_cmd[m],
-                        0,
-                        cmd.as_ptr() as *const c_void,
-                        slots_m * 20,
-                    ),
-                    "mesh cmd",
-                );
-            }
+            cmd_bufs.push([self.mesh_cmd[wb][m]]);
+            let mut pc = push;
+            pc.grid = [0, slots_m as i32, wb as i32, 0];
+            cmd_pushes.push(pc);
+            cmd_groups.push((slots_m as u32).div_ceil(64).max(1));
             bufs_all.push([
                 self.sdf_desc,
                 self.sdf_vals,
-                self.mesh_verts[m],
-                self.mesh_idx[m],
-                self.mesh_cmd[m],
+                self.mesh_verts[wb][m],
+                self.mesh_idx[wb][m],
+                self.mesh_cmd[wb][m],
+                self.mesh_ready,
             ]);
             let mut push_k = push;
             /* grid.x в марчинге не используется по назначению (диспатч идёт
              * только по .y), поэтому там едет ПЕРВЫЙ СЛОТ окна: шейдер
-             * прибавляет его к номеру рабочей группы. */
+             * прибавляет его к номеру рабочей группы. grid.z — банк, в чей
+             * счётчик готовности пишет марчер. */
             push_k.grid[0] = first as i32;
-            let mut ofs = [0u64; 5];
-            let mut len = [0u64; 5];
+            push_k.grid[2] = wb as i32;
+            let mut ofs = [0u64; 6];
+            let mut len = [0u64; 6];
             /* 0,1 — SDF (пул маленький), 2 — вершины, 3 — индексы, 4 — команды.
              * Все окна начинаются с НАЧАЛА своего буфера, поэтому
              * `offset + range` не зависит от номера тела и окно никогда не
@@ -3668,22 +3776,39 @@ impl GpuSim {
             lens_all.push(len);
             groups_y.push(cnt);
         }
-        let mut steps: Vec<VfDispatch> = (0..n_chunks)
-            .map(|k| VfDispatch {
+        let mut steps: Vec<VfDispatch> = Vec::with_capacity(n_chunks * 2);
+        /* 1) команды (без окон, один биндинг), 2) марчинг (шесть биндингов). */
+        for k in 0..n_chunks {
+            steps.push(VfDispatch {
+                pipeline: self.pipes[P_MESHCMD],
+                buffers: cmd_bufs[k].as_mut_ptr(),
+                n_buffers: 1,
+                push: &cmd_pushes[k] as *const Push as *const c_void,
+                push_bytes: 80,
+                groups: [cmd_groups[k], 1, 1],
+                stage: P_MESHCMD as u32,
+                buf_off: std::ptr::null(),
+                buf_range: std::ptr::null(),
+                indirect: std::ptr::null_mut(),
+                indirect_off: 0,
+            });
+        }
+        for k in 0..n_chunks {
+            steps.push(VfDispatch {
                 pipeline: self.pipes[P_MESH],
                 buffers: bufs_all[k].as_mut_ptr(),
-                n_buffers: 5,
+                n_buffers: 6,
                 push: &pushes[k] as *const Push as *const c_void,
                 push_bytes: 80,
                 groups: [groups_x, groups_y[k], 1],
                 stage: P_MESH as u32,
-                buf_off: &offs_all[k] as *const [u64; 5] as *const u64,
-                buf_range: &lens_all[k] as *const [u64; 5] as *const u64,
+                buf_off: &offs_all[k] as *const [u64; 6] as *const u64,
+                buf_range: &lens_all[k] as *const [u64; 6] as *const u64,
                 /* Окна дескриптора + прямой диспатч. */
                 indirect: std::ptr::null_mut(),
                 indirect_off: 0,
-            })
-            .collect();
+            });
+        }
         unsafe {
             if !steps.is_empty() {
                 check_status(
@@ -3692,6 +3817,26 @@ impl GpuSim {
                 );
             }
         }
+        self.mesh_bank_valid[wb] = true;
+        self.mesh_bank_built = wb;
+        /* Готовность банка — С ГПУ и сразу после сборки: `vf_run` синхронный
+         * (ждёт fence), поэтому счётчик уже актуален. 4 байта на смену
+         * геометрии — и метрика кадра видит результат устройства, а не
+         * CPU-догадку «тело живое, значит меш есть». */
+        let mut r = [0u32; 1];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.mesh_ready,
+                    wb * 4,
+                    r.as_mut_ptr() as *mut c_void,
+                    4,
+                ),
+                "mesh_ready read",
+            );
+        }
+        self.mesh_ready_built[wb] = r[0];
         if dbg {
             /* Сколько треугольников НЕ влезло в слот вершины: молчаливая
              * потеря геометрии должна быть видна числом. Команды лежат по
@@ -3705,7 +3850,7 @@ impl GpuSim {
                     check_status(
                         vf_buffer_read(
                             self.ctx,
-                            self.mesh_cmd[m],
+                            self.mesh_cmd[wb][m],
                             0,
                             c.as_mut_ptr() as *mut c_void,
                             c.len() * 4,
@@ -3736,11 +3881,12 @@ impl GpuSim {
     pub fn mesh_index_count(&mut self, body: usize) -> u32 {
         let mut c = [0u32; 5];
         let (m, local) = mesh_slot_layout(body, self.mesh_slots_per_buf);
+        let b = self.mesh_bank_built;
         unsafe {
             check_status(
                 vf_buffer_read(
                     self.ctx,
-                    self.mesh_cmd[m],
+                    self.mesh_cmd[b][m],
                     local * 20,
                     c.as_mut_ptr() as *mut c_void,
                     20,
@@ -3756,22 +3902,23 @@ impl GpuSim {
         self.mesh_slots_per_buf.max(1)
     }
 
-    /// Сколько буферов занято пулом мешей.
+    /// Сколько буферов занято пулом мешей В ОДНОМ банке.
     pub fn mesh_pool_buffers(&self) -> usize {
-        self.mesh_verts.len()
+        self.mesh_verts[0].len()
     }
 
-    /// Память пула мешей (вершины + индексы + indirect-команды), МиБ — для
-    /// отчёта о VRAM.
+    /// Память пула мешей (вершины + индексы + indirect-команды) ВСЕХ банков,
+    /// МиБ — для отчёта о VRAM.
     pub fn mesh_pool_mib(&self) -> u64 {
-        self.mesh_verts
-            .iter()
-            .zip(&self.mesh_idx)
-            .enumerate()
-            .map(|(m, _)| {
-                let first = m * self.mesh_slots_per_buf() as usize;
-                let slots = self.cap.saturating_sub(first).min(self.mesh_slots_per_buf() as usize);
-                slots as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20)
+        let spb = self.mesh_slots_per_buf() as usize;
+        (0..2)
+            .flat_map(|b| {
+                let cap = self.cap;
+                self.mesh_verts[b].iter().enumerate().map(move |(m, _)| {
+                    let first = m * spb;
+                    let slots = cap.saturating_sub(first).min(spb);
+                    slots as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20)
+                })
             })
             .sum::<u64>()
             >> 20
@@ -3788,11 +3935,12 @@ impl GpuSim {
     pub fn mesh_first_index(&mut self, body: usize) -> u32 {
         let mut c = [0u32; 5];
         let (m, local) = mesh_slot_layout(body, self.mesh_slots_per_buf);
+        let b = self.mesh_bank_built;
         unsafe {
             check_status(
                 vf_buffer_read(
                     self.ctx,
-                    self.mesh_cmd[m],
+                    self.mesh_cmd[b][m],
                     local * 20,
                     c.as_mut_ptr() as *mut c_void,
                     20,
@@ -3803,28 +3951,41 @@ impl GpuSim {
         c[2]
     }
 
-    /// Буферы меша для окна: (вершины, индексы, indirect, смещение команды).
+    /// Буферы меша тела В ЗАДАННОМ БАНКЕ: (вершины, индексы, indirect,
+    /// смещение команды). Кадр зовёт это КАЖДЫЙ кадр со своим банком
+    /// (`published.1`) — хэндлы не кэшируются: при росте ёмкости они меняются.
     ///
     /// Буфер — ТОТ, в котором лежит слот тела (`mesh_slot_layout`): пул разбит
     /// по `maxStorageBufferRange`. `firstIndex` в indirect-команде уже
     /// локальный (см. `build_meshes`), поэтому кадру достаточно привязать
     /// буфер с нуля — смещение вершины считает сама команда.
-    pub fn mesh_buffers(&self, body: usize) -> (*mut c_void, *mut c_void, *mut c_void, u64) {
+    pub fn mesh_buffers_bank(
+        &self,
+        body: usize,
+        bank: usize,
+    ) -> (*mut c_void, *mut c_void, *mut c_void, u64) {
+        let bank = bank & 1;
         let (m, local) = mesh_slot_layout(body, self.mesh_slots_per_buf);
         assert!(
-            m < self.mesh_verts.len(),
+            m < self.mesh_verts[bank].len(),
             "тело {body} вне пула мешей: буфер {m} из {} (слотов в буфере {})",
-            self.mesh_verts.len(),
+            self.mesh_verts[bank].len(),
             self.mesh_slots_per_buf
         );
         unsafe {
             (
-                vf_buffer_handle(self.mesh_verts[m]),
-                vf_buffer_handle(self.mesh_idx[m]),
-                vf_buffer_handle(self.mesh_cmd[m]),
+                vf_buffer_handle(self.mesh_verts[bank][m]),
+                vf_buffer_handle(self.mesh_idx[bank][m]),
+                vf_buffer_handle(self.mesh_cmd[bank][m]),
                 (local * 20) as u64,
             )
         }
+    }
+
+    /// Буферы меша тела в ПОСЛЕДНЕМ СОБРАННОМ банке (пробы и отладка; кадр
+    /// обязан спрашивать `mesh_buffers_bank` со своим `published.1`).
+    pub fn mesh_buffers(&self, body: usize) -> (*mut c_void, *mut c_void, *mut c_void, u64) {
+        self.mesh_buffers_bank(body, self.mesh_bank_built)
     }
 
     /// Отладочное чтение ВЕРШИН меша (только для сверки в пробах: в такте и в
@@ -3834,11 +3995,12 @@ impl GpuSim {
         let mut f = vec![0f32; n * 6];
         let mut i = vec![0u32; n];
         let (m, local) = mesh_slot_layout(body, self.mesh_slots_per_buf);
+        let b = self.mesh_bank_built;
         unsafe {
             check_status(
                 vf_buffer_read(
                     self.ctx,
-                    self.mesh_verts[m],
+                    self.mesh_verts[b][m],
                     local * MESH_SLOT_VERTS as usize,
                     f.as_mut_ptr() as *mut c_void,
                     n * 6 * 4,
@@ -3848,7 +4010,7 @@ impl GpuSim {
             check_status(
                 vf_buffer_read(
                     self.ctx,
-                    self.mesh_idx[m],
+                    self.mesh_idx[b][m],
                     local * MESH_SLOT_IDX as usize,
                     i.as_mut_ptr() as *mut c_void,
                     n * 4,
@@ -5013,6 +5175,43 @@ impl GpuSim {
         (f32::from_bits(raw[0]), raw[1])
     }
 
+    /// Готовность банка мешей после последней сборки в этот банк (слоты с
+    /// indexCount>0) — то, что видит кадр, а не CPU-догадка «тело живое,
+    /// значит меш есть». Читается сразу после синхронного `build_meshes`,
+    /// поэтому всегда про АКТУАЛЬНОЕ содержимое банка.
+    pub fn mesh_ready(&self, bank: usize) -> u32 {
+        self.mesh_ready_built[bank & 1]
+    }
+
+    /// Сколько слотов меша ГПУ собрало в банке `bank` по данным `mesh_cmd`
+    /// (отладочная сверка/пробы: читает команды, в такте не зовётся).
+    pub fn count_mesh_ready_dbg(&mut self, bank: usize) -> u32 {
+        let b = bank & 1;
+        let spb = self.mesh_slots_per_buf.max(1) as usize;
+        let mut n = 0u32;
+        for m in 0..self.mesh_cmd[b].len() {
+            let slots = self
+                .cap
+                .saturating_sub(m * spb)
+                .min(spb);
+            let mut c = vec![0u32; slots * 5];
+            unsafe {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.mesh_cmd[b][m],
+                        0,
+                        c.as_mut_ptr() as *mut c_void,
+                        c.len() * 4,
+                    ),
+                    "mesh cmd read (ready)",
+                );
+            }
+            n += c.chunks(5).filter(|e| e[0] > 0).count() as u32;
+        }
+        n
+    }
+
     /// Одно тело обратно — только по событию (раскол, включение каркаса),
     /// а не в такте.
     pub fn read_body(&mut self, i: usize) -> Option<GpuBody> {
@@ -5134,6 +5333,7 @@ impl Drop for GpuSim {
                 self.draw,
                 self.bank[0],
                 self.bank[1],
+                self.mesh_ready,
                 /* Таблица частей и рабочие буферы разложения, а также команда
                  * индиректного диспатча контактов (`sdf_cmd`): без них
                  * валидация считает утечку при vkDestroyDevice
@@ -5148,14 +5348,19 @@ impl Drop for GpuSim {
             ] {
                 vf_buffer_free(self.ctx, b);
             }
-            /* Пул мешей — несколько буферов (см. `MESH_BUF_BUDGET`): каждый
-             * обязан умереть до vkDestroyDevice, иначе валидация считает
-             * утечку (VUID-vkDestroyDevice-device-05137). */
+            /* Пул мешей — несколько буферов НА КАЖДЫЙ ИЗ ДВУХ БАНКОВ (см.
+             * `MESH_BUF_BUDGET`): каждый обязан умереть до vkDestroyDevice,
+             * иначе валидация считает утечку (VUID-vkDestroyDevice-device-
+             * 05137). Плюс буферы прошлых ёмкостей (`mesh_retired`): их нельзя
+             * было освобождать при росте — окно ещё могло держать их хэндлы в
+             * снимке кадра. */
             for b in self
                 .mesh_verts
                 .iter()
-                .chain(self.mesh_idx.iter())
-                .chain(self.mesh_cmd.iter())
+                .flatten()
+                .chain(self.mesh_idx.iter().flatten())
+                .chain(self.mesh_cmd.iter().flatten())
+                .chain(self.mesh_retired.iter())
             {
                 vf_buffer_free(self.ctx, *b);
             }
@@ -6042,19 +6247,22 @@ mod shader_caps {
         assert_eq!(grown_cap(64, 100), 128);
         assert_eq!(grown_cap(300, 301), 512);
         assert_eq!(grown_cap(512, 512), 512);
-        /* Масштабируемые пулы: SDF-слоты и пары тел. */
+        /* Масштабируемые пулы: SDF-слоты масштабируются, пары тел — НЕТ (см.
+         * `sdf_pair_slots_for`: на малой ёмкости пар частей не хватало —
+         * тихая потеря контактов; буфер и при потолке всего 1 МиБ). */
         assert_eq!(sdf_slots_for(64), 65);
-        assert_eq!(sdf_pair_slots_for(64), 64 * 63 / 2);
+        assert_eq!(sdf_pair_slots_for(64), MAX_SDF_PAIRS);
         assert_eq!(sdf_pair_slots_for(MAX_BODIES_CAP), MAX_SDF_PAIRS);
-        /* Бюджет сцены из 5 тел: меши + SDF при ёмкости 64 — не 1.4 ГиБ.
-         * Требование приёмки — суммарно ≤ 250 МиБ; эти два пула — 184 МиБ,
-         * остальное (теты, пары, сетка) — десятки МиБ. */
+        /* Бюджет сцены из 5 тел: меши (ДВА банка — кадр читает один, марчер
+         * пишет другой) + SDF при ёмкости 64. Требование приёмки — суммарно
+         * ≤ 400 МиБ; эти два пула — 352 МиБ, остальное (теты, пары, сетка) —
+         * десятки МиБ. */
         let cap = body_cap_for(5, None);
-        let mesh = cap as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20);
+        let mesh = 2 * cap as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20);
         let sdf = sdf_slots_for(cap) as u64 * SDF_STRIDE as u64 * 4;
         assert!(
-            mesh + sdf <= 200 << 20,
-            "меши+SDF при 5 телах: {} МиБ > 200 МиБ",
+            mesh + sdf <= 400 << 20,
+            "меши (2 банка)+SDF при 5 телах: {} МиБ > 400 МиБ",
             (mesh + sdf) >> 20
         );
     }

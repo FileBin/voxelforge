@@ -1,0 +1,36 @@
+#version 450
+#include "common.glsl"
+
+/* Сборка INDIRECT-КОМАНД мешей НА УСТРОЙСТВЕ.
+ *
+ * Раньше `build_meshes` на CPU обходил все тела, собирал 5 слов команды и
+ * заливал их обратно в память устройства — при каждом расколе. `indexCount`
+ * это поле всё равно перезаписывает марчер (atomicAdd), то есть CPU считал
+ * половину команды, которую устройство тут же меняло.
+ *
+ * Теперь CPU только диспатчит этот проход: один вызов на ЛОКАЛЬНЫЙ слот окна
+ * (буфера пула), команда — 5 слов с начала буфера.
+ *
+ * pc.grid.y — сколько слотов инициализировать в ЭТОМ буфере (хвост тоже:
+ * иначе в indirect-команде остался бы счётчик прошлой сборки).
+ *
+ * firstIndex ЛОКАЛЬНЫЙ (`s * MAX_VERTS`): кадр привязывает буфер тела с нуля,
+ * а глобальный номер слота в индексах считает марчер.
+ */
+
+layout(local_size_x = 64) in;
+
+const uint MAX_VERTS = 98304u;   /* совпадает с sim::MAX_MESH_VERTS */
+
+layout(std430, set = 0, binding = 0) buffer Cmds { uint cmd[]; };
+
+void main() {
+    uint s = gl_GlobalInvocationID.x;
+    if (s >= uint(pc.grid.y)) return;
+    uint o = s * 5u;
+    cmd[o + 0u] = 0u;                /* indexCount — наберёт марчер */
+    cmd[o + 1u] = 1u;                /* instanceCount */
+    cmd[o + 2u] = s * MAX_VERTS;     /* firstIndex, локальный */
+    cmd[o + 3u] = 0u;                /* vertexOffset */
+    cmd[o + 4u] = 0u;                /* firstInstance (счётчик дропа) */
+}
