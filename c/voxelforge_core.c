@@ -206,6 +206,8 @@ int vf_validation_counts(int *errors, int *warns) {
 }
 
 /* Просили ли валидацию: VF_VALIDATION != 0. */
+static int vf_want_gpuav(void) { return getenv("VF_VALIDATION_GPUAV") != NULL; }
+
 static int vf_want_validation(void) {
     const char *v = getenv("VF_VALIDATION");
     return v && v[0] && !(v[0] == '0' && v[1] == 0);
@@ -376,14 +378,26 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
     ici.enabledLayerCount = n_lay;
     ici.ppEnabledLayerNames = n_lay ? lay : NULL;
     /* sync-валидация — через фичи слоя, а не через его настройки окружения. */
-    VkValidationFeatureEnableEXT val_feat[1];
+    VkValidationFeatureEnableEXT val_feat[3];
+    uint32_t n_feat = 0;
     VkValidationFeaturesEXT vfeat = {VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
     if (want_val && vf_want_sync_validation()) {
-        val_feat[0] = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
-        vfeat.enabledValidationFeatureCount = 1;
+        val_feat[n_feat++] = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
+    }
+    /* VF_VALIDATION_GPUAV=1 — GPU-assisted проверка: ловит выход за границы
+     * SSBO ИЗ ШЕЙДЕРА. Обычная валидация этого не видит вообще, а именно это
+     * может портить чужую видеопамять (вплоть до артефактов композитора). */
+    if (want_val && vf_want_gpuav()) {
+        val_feat[n_feat++] = VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT;
+        val_feat[n_feat++] = VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_RESERVE_BINDING_SLOT_EXT;
+    }
+    if (n_feat) {
+        vfeat.enabledValidationFeatureCount = n_feat;
         vfeat.pEnabledValidationFeatures = val_feat;
         ici.pNext = &vfeat;
-        fprintf(stderr, "[validation] синхронная валидация включена (VkValidationFeaturesEXT)\n");
+        fprintf(stderr, "[validation] включены фичи слоя:%s%s\n",
+                vf_want_sync_validation() ? " sync" : "",
+                vf_want_gpuav() ? " gpuav" : "");
     }
     if (vkCreateInstance(&ici, NULL, &c->instance) != VK_SUCCESS) {
         pthread_mutex_destroy(&c->lock);
