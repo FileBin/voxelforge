@@ -1275,11 +1275,13 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
         /* Длительность кадра на GPU — из этой же пары меток. Нужна строке
          * нагрузки (`[load]`): «сколько GPU занят нашими потоками» складывает
          * такт с кадром, и без второго слагаемого оценка занижена вдвое на
-         * 60 fps. Одна пара меток на кадр — второго замера нет. */
-        v->frame_gpu_ms = v->ts_end[slot] > v->ts_start[slot]
-                              ? (float)((double)(v->ts_end[slot] - v->ts_start[slot]) *
-                                        v->ts_period_ms)
-                              : 0.0f;
+         * 60 fps. Одна пара меток на кадр — второго замера нет.
+         * Санитарный потолок, как у «простоя GPU»: домен часов бывает чужой
+         * (lavapipe отдаёт мусор), и «кадр 4.6e12 мс» хуже, чем прочерк. */
+        double dt_ms = v->ts_start[slot] > 0
+                           ? (double)(v->ts_end[slot] - v->ts_start[slot]) * v->ts_period_ms
+                           : 0.0;
+        v->frame_gpu_ms = (dt_ms > 0.0 && dt_ms < 1000.0) ? (float)dt_ms : 0.0f;
     }
 
     v->cmd = v->cmd_fif[slot];
