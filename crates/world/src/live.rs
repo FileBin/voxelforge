@@ -2115,6 +2115,10 @@ impl Live {
         if parts.len() < 2 {
             return 0;
         }
+        if std::env::var("VF_DEBUG").is_ok() {
+            let sizes: Vec<usize> = parts.iter().map(|p| p.tets.len()).collect();
+            println!("  [parts] тело {id}: {} частей, тетов {sizes:?}", parts.len());
+        }
         let c = tb.world_centroid();
         let mut touched: Vec<usize> = Vec::new();
         let mut made = 0usize;
