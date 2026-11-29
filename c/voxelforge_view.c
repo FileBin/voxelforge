@@ -126,6 +126,10 @@ struct vf_view {
      * нет: ожидание fence/acquire и present (там сидит развёртка) в работу не
      * входят, иначе «время кадра» всегда равнялось бы периоду 16.7 мс. */
     float frame_work_ms;
+    /* GPU-время кадра, мс: последняя пара меток ЭТОГО слота кольца (кадр
+     * N−VF_FIF). Метки уже пишутся ради «простоя GPU», отдельного запроса и
+     * второго замера нет — читается то же число. 0 — меток нет. */
+    float frame_gpu_ms;
     VkDescriptorSetLayout dsl;
     VkDescriptorPool dpool;
     VkDescriptorSet dset;   /* текущий набор кадра (dset_fif[fif]) */
@@ -1268,6 +1272,14 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
     if (v->ts_ok) {
         v->ts_start[slot] = v->fts_ptr[slot][0];
         v->ts_end[slot] = v->fts_ptr[slot][1];
+        /* Длительность кадра на GPU — из этой же пары меток. Нужна строке
+         * нагрузки (`[load]`): «сколько GPU занят нашими потоками» складывает
+         * такт с кадром, и без второго слагаемого оценка занижена вдвое на
+         * 60 fps. Одна пара меток на кадр — второго замера нет. */
+        v->frame_gpu_ms = v->ts_end[slot] > v->ts_start[slot]
+                              ? (float)((double)(v->ts_end[slot] - v->ts_start[slot]) *
+                                        v->ts_period_ms)
+                              : 0.0f;
     }
 
     v->cmd = v->cmd_fif[slot];
@@ -2013,4 +2025,11 @@ void vf_view_end(vf_view *v) {
  * не вторым таймером, поэтому график «frame ms» и таблица фаз не расходятся. */
 float vf_view_frame_work_ms(const vf_view *v) {
     return v ? v->frame_work_ms : 0.0f;
+}
+
+/* GPU-время последнего кадра ЭТОГО слота кольца, мс (см. frame_gpu_ms).
+ * Снимок отстаёт на VF_FIF кадров — это выборка из того же ряда, а не
+ * «задержка такта»: окно нагрузки усредняет её за секунду. */
+float vf_view_frame_gpu_ms(const vf_view *v) {
+    return v ? v->frame_gpu_ms : 0.0f;
 }

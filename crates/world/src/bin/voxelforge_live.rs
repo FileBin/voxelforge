@@ -83,6 +83,9 @@ unsafe extern "C" {
     /// Реальная работа последнего кадра, мс: запись команд + submit, без
     /// ожидания fence/acquire и без паузы развёртки в present.
     fn vf_view_frame_work_ms(v: *const c_void) -> f32;
+    /// GPU-время кадра, мс — из тех же меток, что «простой GPU» окна (0 —
+    /// меток нет). Второе слагаемое занятости в строке `[load]`.
+    fn vf_view_frame_gpu_ms(v: *const c_void) -> f32;
     /// Оверлей стадий (F3 / VF_PERF=1): строки копируются внутрь окна.
     fn vf_view_perf(
         v: *mut c_void,
@@ -477,6 +480,12 @@ struct Shared {
     /// Строка CCD (CPU-фазы прохода) для панели диагностики.
     ccd_line: String,
     log: String,
+    /// Нагрузка GPU нашими двумя потоками и ограничитель такта
+    /// (`VF_LOAD`, `VF_TICK_BUDGET_MS`, `VF_TICK_MIN_GAP_MS`). Один на оба
+    /// потока: кадры приносит главный, такты — поток физики, окно закрывает
+    /// тот, кто первым перешёл границу. Флаги выключены — метр молчит и паузы
+    /// не выдаёт (поведение по умолчанию прежнее).
+    load: voxelforge_world::loadlog::LoadMeter,
 }
 
 enum Cmd {
@@ -677,6 +686,7 @@ impl Sim {
             tick_no: live.gpu.perf_ticks(),
             ccd_line: String::new(),
             log: String::new(),
+            load: voxelforge_world::loadlog::LoadMeter::from_env(),
         }));
         let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
         let (ack_tx, ack) = std::sync::mpsc::channel::<()>();
@@ -739,10 +749,26 @@ impl Sim {
                         live.bodies[i].mesh = 0;
                     }
                 }
+                /* Строка нагрузки печатается ВНЕ замка: окно могло закрыться
+                 * внутри `live.step`, но stdout под замком держал бы главный
+                 * поток на время печати. */
+                let mut load_line: Option<String> = None;
                 if awake {
                     acc += dt;
                     let mut steps = 0;
                     while acc >= tick && steps < 2 {
+                        /* Бюджет такта: пауза ДО submit'а. Такт и так ждёт
+                         * закрытия предыдущего, поэтому простой GPU между
+                         * тактами равен ровно этой паузе — окно композитору
+                         * получается гарантированное. Флаги не заданы — ноль. */
+                        let pause = sh
+                            .lock()
+                            .unwrap()
+                            .load
+                            .pause_before_tick(live.tick_busy_ms(), tick * 1000.0);
+                        if !pause.is_zero() {
+                            std::thread::sleep(pause);
+                        }
                         sh.lock().unwrap().in_tick = true;
                         let prev: Vec<([f64; 3], [f64; 4])> =
                             live.bodies.iter().map(|b| (b.pos, b.quat)).collect();
@@ -830,6 +856,14 @@ impl Sim {
                          * ему и нужны fps/tps, чтобы строка шла перед стадиями. */
                         g.tick_no = live.gpu.perf_ticks();
                         live.gpu.perf_set_rates(g.rates);
+                        /* Окно нагрузки: сколько GPU занял этот такт. Число —
+                         * past tick: таймстемпы GPU или время такта на потоке. */
+                        if let Some(line) =
+                            g.load
+                                .note_tick(live.tick_busy_ms(), std::time::Instant::now())
+                        {
+                            load_line = Some(line);
+                        }
                         if !live.last_log.is_empty() {
                             g.log = std::mem::take(&mut live.last_log);
                         }
@@ -838,6 +872,9 @@ impl Sim {
                     }
                 } else {
                     acc = 0.0;
+                }
+                if let Some(line) = load_line {
+                    println!("{line}");
                 }
                 if !fresh.is_empty() {
                     let mut g = sh.lock().unwrap();
@@ -898,6 +935,20 @@ impl Sim {
             }
             Sim::Thread { tx, .. } => {
                 let _ = tx.send(Cmd::TogglePerf);
+            }
+        }
+    }
+
+    /// Один кадр окна в окно нагрузки: GPU-время кадра из меток окна. Главный
+    /// поток вызывает это КАЖДЫЙ кадр; при выключенных флагах метр читает один
+    /// флаг и возвращается (замок общий с публикацией такта — тот же, что уже
+    /// берётся на снимок кадра).
+    fn note_frame(&mut self, gpu_ms: f32) {
+        if let Sim::Thread { shared, .. } = self {
+            let mut g = shared.lock().unwrap();
+            if let Some(line) = g.load.note_frame(gpu_ms, std::time::Instant::now()) {
+                drop(g);
+                println!("{line}");
             }
         }
     }
@@ -1707,6 +1758,9 @@ fn main() {
         let dticks = out.tick_no.saturating_sub(last_tick_no).min(u32::MAX as u64) as u32;
         last_tick_no = out.tick_no;
         let work_ms = unsafe { vf_view_frame_work_ms(view) };
+        /* Занятость GPU: кадр входит в сумму вместе с тактом. Метки кадра
+         * пишутся окном и так (для «простоя GPU») — второго замера нет. */
+        sim.note_frame(unsafe { vf_view_frame_gpu_ms(view) });
         rates.sample(std::time::Instant::now(), frame_ms, work_ms, out.last_tick_ms, dticks);
 
         /* Ограничитель нужен только когда показ не привязан к развёртке
