@@ -61,6 +61,28 @@ struct VfInput {
     ctrl: i32,
 }
 
+/// Одна запись лога кадра (VF_FRAME_LOG=1): см. vf_frame_log в
+/// c/voxelforge_view.h. Поля — те же и в том же порядке.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VfFrameLog {
+    frame: u64,
+    present_mode: i32,
+    bank: u32,
+    value: u64,
+    gen_bind: u32,
+    gen_submit: u32,
+    ordered: i32,
+    march: i32,
+    prep_ms: f32,
+    fence_ms: f32,
+    acq_ms: f32,
+    rec_ms: f32,
+    sub_ms: f32,
+    pres_ms: f32,
+    ivl_ms: f32,
+}
+
 unsafe extern "C" {
     /// Окно живёт на девайсе ядра (core: *mut vf_ctx).
     fn vf_view_new(
@@ -102,6 +124,9 @@ unsafe extern "C" {
     fn vf_view_mesh_marched(v: *const c_void) -> i32;
     fn vf_view_set_bodies(v: *mut c_void, buffer: *mut c_void, count: u32);
     fn vf_view_present_mode(v: *mut c_void) -> i32;
+    /// Запись лога последнего отправленного кадра (VF_FRAME_LOG=1). 1 — запись
+    /// есть. Печатает хост: у него alpha и хэш поз, которых окно не знает.
+    fn vf_view_frame_log(v: *const c_void, out: *mut VfFrameLog) -> i32;
     fn vf_view_draw_lines(v: *mut c_void, lines: i32, model: *const f32, tint: *const f32);
     fn vf_view_end(v: *mut c_void);
     /// Реальная работа последнего кадра, мс: запись команд + submit, без
@@ -601,6 +626,32 @@ impl Drop for Sim {
         self.pause();
         self.finish();
     }
+}
+
+/// FNV-1a по позам, которые кадр применил: (значение публикации, alpha, тела —
+/// pos/prev/quat/prevq). Позу на устройстве CPU не читает (зеркала банка нет),
+/// поэтому хэш считается по снимку ЭТОГО кадра: одинаковый хэш = одинаковый
+/// кадр на глаз, а расхождение при том же значении публикации = «поза поехала».
+fn pose_hash(bodies: &[BSnap], value: u64, alpha: f32) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    eat(&value.to_le_bytes());
+    eat(&alpha.to_le_bytes());
+    for b in bodies {
+        if !b.alive {
+            continue;
+        }
+        eat(&b.id.to_le_bytes());
+        for v in b.pos.iter().chain(b.prev.iter()).chain(b.quat.iter()).chain(b.prevq.iter()) {
+            eat(&v.to_le_bytes());
+        }
+    }
+    h
 }
 
 fn kind_code(k: voxelforge_world::live::Kind) -> u8 {
@@ -1293,12 +1344,23 @@ fn main() {
     }
     let body_buf0 = live.gpu.body_buffer();
     let mut view: *mut c_void = std::ptr::null_mut();
+    /* Размер окна: в headless-прогоне на lavapipe кадр 1280x800 стоит дороже
+     * такта физики, и живой цикл физику не догоняет (интерполяция выключается
+     * по «такт просрочен», и мерить нечего). VF_SIZE=ШxВ ужимает окно —
+     * прогон становится про синхронизацию, а не про заполнение пикселей. */
+    let (win_w, win_h) = std::env::var("VF_SIZE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?))
+        })
+        .unwrap_or((1280, 800));
     unsafe {
         let st = vf_view_new(
             &mut view,
             live.ctx(),
-            1280,
-            800,
+            win_w,
+            win_h,
             title.as_ptr(),
             shaders_c.as_ptr(),
         );
@@ -1403,6 +1465,11 @@ fn main() {
      * публикации (такт +2 за один кадр) печатается отдельной строкой — это
      * ровно тот случай, когда кадр берёт пару не того такта. */
     let dbg_jitter = std::env::var("VF_JITTER").is_ok();
+    /* VF_FRAME_LOG=1 — строка `[frame]` на кадр: банк/значение публикации,
+     * поколение банка на привязке и на submit, фазы (ожидание fence, acquire,
+     * запись, submit, показ), alpha и хэш поз. Сводка за прогон печатается
+     * окном при уничтожении (`[frame-log]`). */
+    let dbg_frame = std::env::var("VF_FRAME_LOG").is_ok();
     let t_start = std::time::Instant::now();
     let mut jitter_since_print = 0u64;
     let mut jitter_skips = 0u64;
@@ -1860,6 +1927,67 @@ fn main() {
                 if out.perf_on { &mesh_last } else { std::ptr::null() },
             );
             vf_view_end(view);
+            /* Лог кадра (VF_FRAME_LOG=1): то, чего не видно глазом при РЕДКОМ
+             * дрожании — поколение банка поз на привязке и на submit (успел ли
+             * такт переписать его под этим кадром), ожидание образа (на FIFO
+             * здесь стоит развёртка) и пауза показа. Хэш поз — по снимку,
+             * который кадр применил: два кадра с одинаковым хэшем выглядят
+             * одинаково. */
+            if dbg_frame {
+                let mut fl = VfFrameLog::default();
+                if vf_view_frame_log(view, &mut fl) != 0 {
+                    /* Самое быстрое тело кадра: по нему видно, ровно ли идёт
+                     * поза на экране. Поза — ровно выражение шейдера
+                     * mix(prev, cur, alpha) по паре ИЗ БАНКА этого кадра. */
+                    let mut tr: Option<(u64, [f32; 3], f64)> = None;
+                    for b in out.bodies.iter().filter(|b| b.alive) {
+                        let d = [
+                            b.pos[0] - b.prev[0],
+                            b.pos[1] - b.prev[1],
+                            b.pos[2] - b.prev[2],
+                        ];
+                        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                        if tr.map_or(true, |t| l > t.2) {
+                            let a = out.alpha as f64;
+                            let p = [
+                                (b.prev[0] + d[0] * a) as f32,
+                                (b.prev[1] + d[1] * a) as f32,
+                                (b.prev[2] + d[2] * a) as f32,
+                            ];
+                            tr = Some((b.id, p, l));
+                        }
+                    }
+                    let (tid, tp) = tr.map_or((0, [0.0f32; 3]), |t| (t.0, t.1));
+                    println!(
+                        "[frame] {} mode={} bank={} value={} gen={}->{} ordered={} \
+                         prep={:.2} fence={:.2} acq={:.2} rec={:.2} sub={:.2} pres={:.2} \
+                         ivl={:.2} alpha={:.3} hash={:016x} tick={} march={} \
+                         id={} p={:.4},{:.4},{:.4}",
+                        frame_no,
+                        if fl.present_mode == 0 { "fifo" } else { "mailbox" },
+                        fl.bank,
+                        fl.value,
+                        fl.gen_bind,
+                        fl.gen_submit,
+                        fl.ordered,
+                        fl.prep_ms,
+                        fl.fence_ms,
+                        fl.acq_ms,
+                        fl.rec_ms,
+                        fl.sub_ms,
+                        fl.pres_ms,
+                        fl.ivl_ms,
+                        out.alpha,
+                        pose_hash(&out.bodies, out.pub_value, out.alpha),
+                        out.pub_tick,
+                        fl.march,
+                        tid,
+                        tp[0],
+                        tp[1],
+                        tp[2]
+                    );
+                }
+            }
             /* Марчинг отправлен: сообщаем такту значение кадрового таймлайна
              * этого submit'а. Оно и есть «поколение прочитано» — такт обязан
              * его дождаться, прежде чем писать поля следующего поколения. */
@@ -1904,13 +2032,13 @@ fn main() {
 
         /* Ограничитель нужен только когда показ не привязан к развёртке
          * (MAILBOX/IMMEDIATE): иначе цикл молотит сотни кадров, GPU забит и
-         * такт физики ждёт всю эту очередь. С FIFO ритм задаёт композитор. */
-        if max_frames == 0 && unsafe { vf_view_present_mode(view) } != 0 {
-            let want = std::env::var("VF_FPS")
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .unwrap_or(60.0)
-                .max(5.0);
+         * такт физики ждёт всю эту очередь. С FIFO ритм задаёт композитор.
+         * В прогоне по числу кадров (`--frames`) ограничителя нет — иначе не
+         * сравнить режимы на одном ритме: VF_FPS, заданный ЯВНО, включает его
+         * и там (этим пользуется scripts/fifo-jitter-run.sh). */
+        let fps_cap = std::env::var("VF_FPS").ok().and_then(|v| v.parse::<f32>().ok());
+        if unsafe { vf_view_present_mode(view) } != 0 && (max_frames == 0 || fps_cap.is_some()) {
+            let want = fps_cap.unwrap_or(60.0).max(5.0);
             let target = std::time::Duration::from_secs_f32(1.0 / want);
             if let Some(rest) = target.checked_sub(frame_t0.elapsed()) {
                 std::thread::sleep(rest);

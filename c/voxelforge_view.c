@@ -185,6 +185,10 @@ struct vf_view {
     uint64_t tl_wait;   /* значение такта, на котором стоит банк */
     uint64_t tl_value;  /* сколько кадров отмечено (значение своего таймлайна) */
     uint32_t bank;      /* какой банк читает этот кадр */
+    /* Значение кадрового таймлайна, которым кадр отметил прочтение банка
+     * (заявка ставится в vf_view_tick_ready, до долгой части кадра). Хранится,
+     * чтобы при выходе снять заявку, которую такт ещё ждёт. */
+    uint64_t tl_claim;
     /* Есть ли ЧТО читать: `vf_view_tick_ready` вызывается КАЖДЫЙ кадр, и
      * value == 0 значит «публикации ещё нет». Тогда банк не читается вовсе
      * (пустая сцена), а не «ждём таймлайн на нуле» — ожидание нуля на Vulkan
@@ -219,6 +223,17 @@ struct vf_view {
     /* Фазы текущего кадра, накапливаются по ходу begin/end. */
     float ph_cur[VF_PH_N];
     double ph_rec_start;     /* начало записи команд (после acquire) */
+
+    /* --- лог кадра (VF_FRAME_LOG=1) --------------------------------------
+     * Запись на ОТПРАВЛЕННЫЙ кадр + счётчики за прогон. Заполняется из уже
+     * измеренных фаз (отдельных таймеров нет), печатает хост: у него alpha и
+     * хэш поз, которых окно не знает. */
+    int flog;
+    uint64_t fl_frame;       /* номер следующего отправленного кадра */
+    vf_frame_log fl;         /* последняя запись */
+    uint32_t fl_gen_bind;    /* поколение банка на входе в кадр */
+    uint64_t fl_n, fl_rewrite, fl_tear, fl_starve;
+    float fl_acq_max, fl_pres_max, fl_ivl_max;
 
     gpu_shape shapes[MAX_SHAPES];
     int n_shapes;
@@ -921,6 +936,10 @@ vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *tit
         int n = atoi(getenv("VF_FIF"));
         if (n >= 1 && n <= VF_FIF) v->n_fif = n;
     }
+    /* Лог кадра: по нему видно расхождение поз внутри кадра и голод по образам.
+     * Включён — печатается хостом, счётчики копятся здесь (см. vf_view_end). */
+    v->flog = getenv("VF_FRAME_LOG") != NULL;
+    if (v->flog) fprintf(stderr, "[view] лог кадра включён (VF_FRAME_LOG)\n");
     uint32_t qn = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(v->phys, &qn, NULL);
     VkQueueFamilyProperties *qprops = calloc(qn ? qn : 1, sizeof(*qprops));
@@ -988,9 +1007,43 @@ int vf_view_present_mode(vf_view *v) {
     return v->present_mode == VK_PRESENT_MODE_FIFO_KHR ? 0 : 1;
 }
 
+/* Запись последнего отправленного кадра (см. vf_frame_log в .h). 1 — запись
+ * есть, 0 — лог выключен или кадров ещё не было. */
+int vf_view_frame_log(const vf_view *v, vf_frame_log *out) {
+    if (!v || !v->flog || !out || v->fl_n == 0) return 0;
+    *out = v->fl;
+    return 1;
+}
+
 void vf_view_free(vf_view *v) {
     if (!v) return;
+    /* Заявка на банк, которую такт ещё ждёт (кадр объявил чтение, но до submit
+     * не дошёл — окно закрыли): её значение такт получит только по сигналу
+     * кадрового таймлайна. Без этого vkDeviceWaitIdle ниже мог бы встать
+     * навсегда на очереди, которая ждёт несбывшийся сигнал. Сигналим хостом
+     * (таймлайн это позволяет) и снимаем CPU-заявку. */
+    if (v->tl_frame && v->tl_claim > v->tl_value) {
+        VkSemaphoreSignalInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+        si.semaphore = v->tl_frame;
+        si.value = v->tl_claim;
+        vkSignalSemaphore(v->dev, &si);
+        v->tl_value = v->tl_claim;
+    }
+    vf_bank_forget_claims(v->core, v->tl_value);
     vkDeviceWaitIdle(v->dev);
+    if (v->flog && v->fl_n) {
+        /* Сводка за прогон: по ней и решается «починили или нет». */
+        printf(
+            "[frame-log] кадров %llu · режим %s · банк переписан под кадром %llu · "
+            "НЕ упорядочено (гонка) %llu · acquire > 5 мс %llu · "
+            "acquire макс %.1f мс · present макс %.1f мс · интервал макс %.1f мс\n",
+            (unsigned long long)v->fl_n,
+            v->present_mode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO" : "MAILBOX/IMMEDIATE",
+            (unsigned long long)v->fl_rewrite, (unsigned long long)v->fl_tear,
+            (unsigned long long)v->fl_starve, (double)v->fl_acq_max,
+            (double)v->fl_pres_max, (double)v->fl_ivl_max);
+        fflush(stdout);
+    }
     for (int i = 0; i < v->n_shapes; i++) {
         free_buffer(v, v->shapes[i].vbuf, v->shapes[i].vmem);
         if (!v->shapes[i].is_lines) free_buffer(v, v->shapes[i].ibuf, v->shapes[i].imem);
@@ -1298,6 +1351,12 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
     /* Сброс — ДО любых ранних выходов (acquire может не дать образ): иначе
      * «в этом кадре марчинг записан» осталось бы с прошлого кадра. */
     v->mesh_marched = 0;
+    /* Поколение банка, который кадр собрался читать: если к submit'у оно
+     * выросло — в этот банк успели опубликовать ещё раз ПОД этим кадром
+     * (см. vf_view_end: упорядочено ли это ожиданием кадра). */
+    if (v->flog && v->tl_tick) {
+        vf_bank_publish_state(v->core, v->bank, &v->fl_gen_bind, NULL);
+    }
     VkFence fen = v->fence_fif[slot];
     for (int i = 0; i < VF_PH_N; i++) v->ph_cur[i] = 0.0f;
     /* Интервал между началами кадров: с ним видно, сколько поток реально
@@ -1452,6 +1511,26 @@ void vf_view_tick_ready(vf_view *v, uint64_t value, uint32_t bank) {
     v->tl_wait = value;
     v->tl_ready = value > 0;
     v->bank = bank;
+    /* ЗАЯВКА НА БАНК — ЗДЕСЬ, а не после submit'а.
+     *
+     * Кадр объявил, какой банк он читает, и это объявление должно дойти до
+     * такта ДО того, как кадр уйдёт в свою долгую часть: ожидание fence своего
+     * слота, acquire образа (на FIFO он блокируется развёрткой — десятки
+     * миллисекунд), запись команд. Такт перед записью в банк ждёт ПОСЛЕДНЮЮ
+     * заявку на него (vf_note_bank_read → vf_bank_read_value в такте). Раньше
+     * заявка ставилась после submit'а — и публикация, отправленная в это окно,
+     * не ждала кадр: такт переписывал банк, который кадр в этот момент читал,
+     * и в одном кадре оказывались позы двух тактов («редко дёргается»).
+     *
+     * Значение известно заранее: кадр сигналит tl_value + 1 в конце ЭТОГО же
+     * кадра (vf_view_end), и такт, ожидая его, встаёт на GPU-очереди за
+     * чтением кадра, а не вперёд него. Кадр, который не дошёл до submit'а,
+     * ничего не ломает: значение tl_value++ в end растёт ВСЕГДА, поэтому
+     * заявку снимет следующий же отправленный кадр. */
+    if (v->tl_ready) {
+        v->tl_claim = v->tl_value + 1;
+        vf_note_bank_read(v->core, bank, v->tl_claim);
+    }
 }
 
 /* --- марчинг мешей: очередь проходов на кадр ------------------------------
@@ -2077,6 +2156,16 @@ void vf_view_end(vf_view *v) {
     vf_queue_lock(v->core, VF_STREAM_FRAME);
     v->ph_cur[VF_PH_LOCK] = (float)(now_ms() - t);
     t = now_ms();
+    /* Состояние банка НА МОМЕНТ submit'а, до сравнения с входом в кадр (см.
+     * vf_view_begin): выросло поколение и запись НЕ ждёт нашего значения =>
+     * она могла лечь в банк, который этот кадр читает. */
+    uint32_t fl_gen_sub = v->fl_gen_bind;
+    uint64_t fl_wait_sub = 0;
+    int fl_ordered = 1;
+    if (v->flog && v->tl_tick) {
+        vf_bank_publish_state(v->core, v->bank, &fl_gen_sub, &fl_wait_sub);
+        fl_ordered = (fl_gen_sub == v->fl_gen_bind) || (fl_wait_sub >= v->tl_value);
+    }
     VkResult sres = vkQueueSubmit(v->queue, 1, &si, v->fence);
     v->ph_cur[VF_PH_SUB] = (float)(now_ms() - t);
     vf_queue_unlock(v->core, VF_STREAM_FRAME);
@@ -2091,9 +2180,11 @@ void vf_view_end(vf_view *v) {
     if (sres != VK_SUCCESS) return;
     if (tl_on) {
         /* Кадр читает этот банк на значении tl_value: такт ждёт его, прежде
-         * чем писать в этот банк снова. Пока публикации нет, банк НЕ читался
-         * (меши пропущены) — отмечать прочтение нельзя: такт тогда решил бы,
-         * что перезаписывает свободный банк. */
+         * чем писать в этот банк снова. Заявка уже поставлена ДО долгой части
+         * кадра (vf_view_tick_ready) — здесь то же значение повторяется, чтобы
+         * отметка совпадала с фактическим submit'ом. Пока публикации нет, банк
+         * НЕ читался (меши пропущены) — отмечать прочтение нельзя: такт тогда
+         * решил бы, что перезаписывает свободный банк. */
         if (v->tl_ready) vf_note_bank_read(v->core, v->bank, v->tl_value);
     }
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -2122,6 +2213,34 @@ void vf_view_end(vf_view *v) {
      * (один и тот же домен часов — обе метки пишет одна очередь). Больше нуля
      * — GPU ждал CPU или развёртку; ноль — очередь была занята. */
     push_frame_phases(v);
+    if (v->flog) {
+        vf_frame_log *f = &v->fl;
+        f->frame = v->fl_frame++;
+        f->present_mode = v->present_mode == VK_PRESENT_MODE_FIFO_KHR ? 0 : 1;
+        f->bank = v->bank;
+        f->value = v->tl_wait;
+        f->gen_bind = v->fl_gen_bind;
+        f->gen_submit = fl_gen_sub;
+        f->ordered = fl_ordered;
+        f->prep_ms = v->ph_cur[VF_PH_WAIT] + v->ph_cur[VF_PH_ACQ];
+        f->fence_ms = v->ph_cur[VF_PH_WAIT];
+        f->acq_ms = v->ph_cur[VF_PH_ACQ];
+        f->rec_ms = v->ph_cur[VF_PH_REC];
+        f->sub_ms = v->ph_cur[VF_PH_SUB];
+        f->pres_ms = v->ph_cur[VF_PH_PRES];
+        f->ivl_ms = v->ph_cur[VF_PH_IVL];
+        f->march = v->mesh_marched;
+        v->fl_n++;
+        if (fl_gen_sub != v->fl_gen_bind) {
+            v->fl_rewrite++;
+            if (!fl_ordered) v->fl_tear++;
+        }
+        /* Голод по образам: acquire дольше 5 мс — кадру нечего было взять. */
+        if (f->acq_ms > 5.0f) v->fl_starve++;
+        if (f->acq_ms > v->fl_acq_max) v->fl_acq_max = f->acq_ms;
+        if (f->pres_ms > v->fl_pres_max) v->fl_pres_max = f->pres_ms;
+        if (f->ivl_ms > v->fl_ivl_max) v->fl_ivl_max = f->ivl_ms;
+    }
     v->fif = (v->fif + 1) % (v->n_fif > 0 ? v->n_fif : 1);
     v->recording = 0;
 }

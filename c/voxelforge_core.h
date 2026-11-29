@@ -219,6 +219,25 @@ void *vf_ctx_semaphore(vf_ctx *c, uint32_t stream);
 #define VF_BANKS 2
 void vf_note_bank_read(vf_ctx *c, uint32_t bank, uint64_t frame_value);
 uint64_t vf_bank_read_value(vf_ctx *c, uint32_t bank);
+
+/* Публикация банка: такт сообщает, что ОТПРАВИЛ в банк `bank` запись, и какое
+ * значение кадрового таймлайна этот submit ждёт (`frame_wait`; 0 — не ждал
+ * ничего). Сами записи банка живут в другом счётчике — здесь только то, что
+ * нужно кадру, чтобы понять, не перепишут ли его банк прямо под чтением:
+ *
+ *   поколение банка (сколько публикаций в него отправлено)  — bank_gen;
+ *   чего ждала ПОСЛЕДНЯЯ из них                               — bank_pub_wait.
+ *
+ * Кадр снимает пару (gen, wait) в момент привязки банка и в момент submit'а.
+ * Если поколение выросло, а `bank_pub_wait < value кадра`, запись НЕ
+ * упорядочена после чтения — это и есть гонка «позы меняются внутри кадра». */
+void vf_note_bank_publish(vf_ctx *c, uint32_t bank, uint64_t frame_wait);
+/* (поколение, ожидание последней публикации) одним замером. NULL — нули. */
+void vf_bank_publish_state(vf_ctx *c, uint32_t bank, uint32_t *gen, uint64_t *wait);
+/* Снять заявки кадров на банки: после `value` кадрового таймлайна банк читать
+ * никто не будет. Нужно при выходе окна: иначе такт может ждать заявку,
+ * которую уже некому снять (кадр объявил чтение, но не дошёл до submit'а). */
+void vf_bank_forget_claims(vf_ctx *c, uint64_t value);
 void vf_queue_info(vf_ctx *c, uint32_t *gfx_family, uint32_t *tick_family, float *prio_gfx,
                    float *prio_tick);
 
