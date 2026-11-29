@@ -16,18 +16,25 @@
 //!    связность, потом выпуклость: два шара — две части, а не «одна невыпуклая».
 //! 2. Раунд = замер + решение + резка. «Почти выпукло» проверяется ОПОРНОЙ
 //!    ПЛОСКОСТЬЮ: для узла поверхности x с внешней нормалью n все узлы части
-//!    обязаны лежать в полупространстве `n·(p - x) <= 0`. Дефект раунда —
-//!    максимум этого нарушения (в узлах), поделённый на габарит части. У
-//!    выпуклого тела он нулевой; у тора внутренняя стенка даёт дефект порядка
-//!    диаметра трубки, то есть четверть габарита.
-//!    Почему не «разброс нормалей»: у тора в окрестности узла нормали узкие, а
-//!    тело всё равно невыпуклое — разброс нормалей внутри кластера этого не
-//!    видит, а опорная плоскость видит.
+//!    обязаны лежать в полупространстве `n·(p - x) <= 0`. Нарушение узла —
+//!    `max(0, best + f(x))`, где `best` — максимум `n·(p - x)` по узлам СВОЕЙ
+//!    части (в узлах поля). Узел считается «плохим», если нарушение больше
+//!    ДОПУСКА `max(TOL_FRAC * габарит, TOL_ABS_STEPS)` (`tol_steps`) — одна
+//!    формула на CPU и GPU. Часть режется, если доля плохих узлов выше
+//!    `DEFECT_FRAC`. Почему не «разброс нормалей»: у тора в окрестности узла
+//!    нормали узкие, а тело всё равно невыпуклое — разброс нормалей внутри
+//!    кластера этого не видит, а опорная плоскость видит.
 //! 3. Резка: плоскость через ЦЕНТР габарита части, перпендикулярно самой
 //!    длинной оси габарита. Одна итерация: дети проверяются в следующем
 //!    раунде, глубокая рекурсия не нужна, число раундов ограничено.
 //! 4. Каждый узел ровно в одной части (`label_map`), поэтому сумма объёмов
 //!    частей равна объёму родителя точно, без квантования.
+//!
+//! ДВА СТАРТА. `decompose` ищет связность (`parts::label_field`) — так
+//! работает боевой путь до разложения. `decompose_whole` стартует с одной
+//! части на всё поле, как `convex.comp` (режим INIT): рабочая связность уже
+//! сделана `components.comp`, и `GpuSim::run_convex` компонент не ищет.
+//! Сверка CPU↔GPU (`probe_convex_set`, `probe_convex`) обязана брать второй.
 
 use crate::field::NodeField;
 use crate::parts::{self, Bounds, DEFAULT_ERODE};
@@ -39,17 +46,26 @@ pub const MAX_PARTS: usize = 64;
 /// Раундов резки. Тор на 4 части проходит за 2 раунда; 4 — запас на рамки и
 /// U-формы. Совпадает с `MAX_ROUNDS` в `convex.comp`.
 pub const MAX_ROUNDS: u32 = 4;
-/// Порог «почти выпукло»: дефект опорной плоскости, делённый на габарит части.
-/// Шар/куб на цифровой сетке дают < 0.05 (ошибка нормали по сглаженному полю),
-/// тор и рамка — 0.2..0.5.
-pub const CONVEX_DEFECT: f32 = 0.08;
+/// Порог «почти выпукло»: ДОЛЯ поверхностных узлов с нарушением больше
+/// `tol`, выше которой часть режется. Как в постановке: ~5 %.
+/// Совпадает с `DEFECT_FRAC` в `shaders/convex.comp` (проверяет
+/// `convex_tols_match_shader`).
+///
+/// Раньше это были ДВА числа: `DEFECT_FRAC = 0.05` (шейдер) и
+/// `CONVEX_DEFECT = 0.08` (CPU-решение) — GPU резал раньше CPU. Теперь одно.
+pub const DEFECT_FRAC: f32 = 0.05;
+/// Имя того же порога для тестов, где он сравнивается с нормированным
+/// дефектом части (`дефект / габарит`). Синоним, а не второе число — иначе
+/// пороги снова разъедутся.
+pub const CONVEX_DEFECT: f32 = DEFECT_FRAC;
 /// Узел считается поверхностным, если |f| не больше этого (в шагах узла).
+/// Совпадает с `SURFACE_BAND` в `shaders/convex.comp`.
 pub const SURFACE_BAND: f32 = 1.5;
-/// Нарушение опорной плоскости считается «настоящим», если оно больше этой
-/// доли габарита части (масштабно-независимо).
+/// ОТНОСИТЕЛЬНАЯ часть допуска: нарушение считается «настоящим», если оно
+/// больше этой доли габарита части.
 pub const TOL_FRAC: f32 = 0.04;
-/// АБСОЛЮТНЫЙ пол того же допуска: два шага поля в узлах (нарушение и габарит
-/// меряются в узлах, поэтому один шаг поля = 1.0).
+/// АБСОЛЮТНЫЙ пол того же допуска, в шагах поля (единицы поля — шаги узла,
+/// поэтому 2.0 = два шага). Итог: `tol = max(TOL_FRAC * габарит, TOL_ABS_STEPS)`.
 ///
 /// Одна доля габарита работает только на крупных частях: у части в 10 узлов
 /// 4 % — это 0.4 узла, то есть ровно ступенька цифровой сетки. Такая часть
@@ -57,11 +73,26 @@ pub const TOL_FRAC: f32 = 0.04;
 /// пластины-«полки». Два шага поля — минимальное, что марчинг и сглаженная
 /// нормаль ещё разрешают уверенно.
 ///
-/// ВНИМАНИЕ: `shaders/convex.comp` (боевой путь) пока считает только
-/// относительный порог — синхронизация шейдера отдельно.
+/// ОДНА формула на обе стороны: `convex.comp` считает тот же `max(...)` (см.
+/// `tol` в режиме MEAS_DEF). Раньше шейдер брал `TOL_FRAC * max(diag, 1.0)`,
+/// и на мелких частях GPU резал там, где CPU уже нет, — наборы частей
+/// расходились. Совпадает с `TOL_ABS_STEPS` в шейдере.
 pub const TOL_ABS_STEPS: f32 = 2.0;
-/// Доля таких узлов, выше которой часть НЕ выпуклая (как в постановке: ~5 %).
-pub const DEFECT_FRAC: f32 = 0.05;
+/// Сколько поверхностных узлов обязано попасть в выборку части, чтобы вообще
+/// судить о её выпуклости. Меньше — статистики нет: одна ступенька сетки даёт
+/// 100 % «нарушителей» и часть дробится вслепую (тор 12 так распадался на 8
+/// частей по 4 узла). Совпадает с `MIN_SURF` в `shaders/convex.comp`.
+pub const MIN_SURF: usize = 8;
+
+/// Допуск «нарушение опорной плоскости» в шагах поля:
+/// `max(TOL_FRAC * габарит части, TOL_ABS_STEPS)`. ОДНА формула на обе
+/// стороны — шейдер `convex.comp` (режим MEAS_DEF) считает ровно это же.
+/// Относительная часть масштабируется с частью, абсолютный пол не даёт резать
+/// мелкую часть по ступеньке цифровой сетки.
+#[inline]
+pub fn tol_steps(extent: f32, abs_steps: f32) -> f32 {
+    (TOL_FRAC * extent).max(abs_steps)
+}
 
 /// Одна часть разложения, как её видит хост (`GpuSim::run_convex`): только
 /// описание — счётчик узлов, центр, габарит, дефект. Сами воксели остаются на
@@ -256,7 +287,59 @@ pub fn decompose_tol(f: &NodeField, rounds: u32, defect_tol: f32, abs_steps: f32
             part[i] = l;
         }
     }
-    let mut k = lab.count() as u32;
+    decompose_from(f, part, lab.count() as u32, rounds, defect_tol, abs_steps)
+}
+
+/// Разложение БЕЗ шага связности: стартовая часть — всё занятое поле, ровно
+/// как у `convex.comp` в режиме INIT (`part = val < 0 ? 0 : EMPTY`).
+///
+/// Зачем отдельная функция: связность в боевом пути уже сделана ДО разложения
+/// (`components.comp` → `parts::label_field`), а `GpuSim::run_convex` получает
+/// поле ОДНОГО тела и компонент не ищет. Сверять CPU-оракул с устройством
+/// можно только с тем же стартом — иначе у тонкого тора эрозия `label_field`
+/// даёт 8 компонент там, где GPU видит одну часть, и числа расходятся не по
+/// допуску, а по постановке задачи.
+pub fn decompose_whole(f: &NodeField) -> Vec<Part> {
+    decompose_whole_tol(f, MAX_ROUNDS, CONVEX_DEFECT, TOL_ABS_STEPS)
+}
+
+/// То же с явными числом раундов, порогом доли и абсолютным полом допуска.
+pub fn decompose_whole_tol(
+    f: &NodeField,
+    rounds: u32,
+    defect_tol: f32,
+    abs_steps: f32,
+) -> Vec<Part> {
+    let n = f.val.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut part: Vec<u32> = vec![u32::MAX; n];
+    let mut any = false;
+    for i in 0..n {
+        if f.val[i] < 0.0 {
+            part[i] = 0;
+            any = true;
+        }
+    }
+    if !any {
+        return Vec::new();
+    }
+    decompose_from(f, part, 1, rounds, defect_tol, abs_steps)
+}
+
+/// Раунды «замер → решение → резка» от готовой карты меток `part` (k частей).
+/// Одна на обе стартовые точки — чтобы связность и выпуклость не разъехались.
+fn decompose_from(
+    f: &NodeField,
+    mut part: Vec<u32>,
+    k0: u32,
+    rounds: u32,
+    defect_tol: f32,
+    abs_steps: f32,
+) -> Vec<Part> {
+    let n = f.val.len();
+    let mut k = k0;
     /* 2. Раунды: замер → решение → резка. */
     for _round in 0..rounds {
         if k as usize >= MAX_PARTS {
@@ -267,7 +350,9 @@ pub fn decompose_tol(f: &NodeField, rounds: u32, defect_tol: f32, abs_steps: f32
         let mut next = k;
         for p in 0..k as usize {
             let m = &meta[p];
-            if m.count == 0 || m.surface == 0 {
+            /* Меньше MIN_SURF узлов в выборке — статистики нет (как в
+             * `convex.comp`): часть остаётся целой. */
+            if m.count == 0 || m.surface < MIN_SURF {
                 continue;
             }
             let ext = extents(&m.bounds);
@@ -345,9 +430,14 @@ pub fn measure_abs(f: &NodeField, part: &[u32], k: usize, abs_steps: f32) -> Vec
     /* Дефект выпуклости: опорная плоскость в каждом замеренном узле поверхности. */
     let stride = sample_stride(n);
     /* Список выборки строится ОДИН раз: он не зависит от номеров частей.
-     * На устройстве то же самое делает `mode 10` (`list`). */
+     * На устройстве то же самое делает `mode 10` (`list`) — перебор ВСЕХ узлов
+     * с проверкой ячейки `x/st + 3y/st + 7z/st ≡ 0 (mod 32)`. Шага по индексу
+     * (`step_by(stride)`) здесь быть не должно: он дополнительно отбрасывал
+     * 7 из 8 узлов при stride > 1, и оракул считал долю нарушителей по выборке
+     * в `stride` раз меньше — решения о резке расходились с устройством на
+     * крупных телах (`probe_convex_set`: тор 28 — GPU 4 части, CPU 3). */
     let mut list: Vec<usize> = Vec::new();
-    for i in (0..n).step_by(stride) {
+    for i in 0..n {
         if part[i] == u32::MAX || part[i] as usize >= k {
             continue;
         }
@@ -382,8 +472,9 @@ pub fn measure_abs(f: &NodeField, part: &[u32], k: usize, abs_steps: f32) -> Vec
         let ext = extents(&meta[p].bounds);
         let diag = ext[0].max(ext[1]).max(ext[2]);
         /* max(4 % габарита, абсолютный пол): на мелкой части доля габарита
-         * меньше ступеньки сетки, и часть дробилась на пластины. */
-        let tol = (TOL_FRAC * diag).max(abs_steps);
+         * меньше ступеньки сетки, и часть дробилась на пластины. Формула —
+         * `tol_steps`, та же, что в шейдере. */
+        let tol = tol_steps(diag, abs_steps);
         let mut best = 0.0f32;
         for &j in &list {
             if part[j] != p as u32 {
@@ -900,6 +991,93 @@ mod tests {
             }
         }
         assert!(improved > 0, "абсолютный пол ничего не изменил — замер бессмысленен");
+    }
+
+    /// Разбор литерала из текста шейдера: `const float NAME = 0.04;` и
+    /// `const uint NAME = 64u;`. Тот же приём, что у `shader_caps_match_sim`
+    /// в `sim.rs`: у GLSL нет include из Rust, пары держит тест.
+    fn glsl_const(src: &str, name: &str) -> Option<f32> {
+        for line in src.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix("const ") else {
+                continue;
+            };
+            let Some((ty, rest)) = rest.split_once(' ') else {
+                continue;
+            };
+            if !matches!(ty, "float" | "uint" | "int") {
+                continue;
+            }
+            let Some((lhs, rhs)) = rest.split_once('=') else {
+                continue;
+            };
+            if lhs.trim() != name {
+                continue;
+            }
+            let rhs = rhs.split("//").next().unwrap_or(rhs);
+            let rhs = rhs.split("/*").next().unwrap_or(rhs);
+            let val = rhs
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .trim_end_matches(['u', 'f']);
+            return val.parse().ok();
+        }
+        None
+    }
+
+    /// ДОПУСК ВЫПУКЛОСТИ ОДИН НА CPU И GPU.
+    ///
+    /// Пороги живут дважды: в `shaders/convex.comp` (боевой путь) и здесь
+    /// (оракул, тесты, `sdf_contact`). Разъезжались они молча: шейдер считал
+    /// `TOL_FRAC * max(diag, 1.0)` (чисто относительный допуск), CPU —
+    /// `max(TOL_FRAC * diag, TOL_ABS_STEPS)` (относительный + абсолютный пол),
+    /// а решение о резке брало 0.05 у шейдера против 0.08 у CPU. Наборы
+    /// частей расходились на 7 из 25 тел (`probe_convex_set`), и тесты
+    /// «проходили» только на крупных полях.
+    ///
+    /// Тест держит ВСЕ пары чисел и саму формулу допуска в шейдере.
+    #[test]
+    fn convex_tols_match_shader() {
+        const SRC: &str = include_str!("../../../shaders/convex.comp");
+        let cases: [(&str, f32); 6] = [
+            ("TOL_FRAC", TOL_FRAC),
+            ("TOL_ABS_STEPS", TOL_ABS_STEPS),
+            ("DEFECT_FRAC", DEFECT_FRAC),
+            ("SURFACE_BAND", SURFACE_BAND),
+            ("MIN_SURF", MIN_SURF as f32),
+            ("MAX_PARTS", MAX_PARTS as f32),
+        ];
+        let mut bad = Vec::new();
+        for (name, want) in cases {
+            match glsl_const(SRC, name) {
+                Some(got) if got == want => {}
+                Some(got) => bad.push(format!("convex.comp: {name} = {got}, в convex.rs {want}")),
+                None => bad.push(format!("convex.comp: {name} не найден (ожидалось {want})")),
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "допуск выпуклости разошёлся CPU↔GPU:\n{}",
+            bad.join("\n")
+        );
+        /* Формула, а не только числа: `max(относительный, абсолютный)` — то,
+         * что проверяет `tol_steps`. Одна такая строка в шейдере. */
+        const FORMULA: &str = "float tol = max(TOL_FRAC * diag, TOL_ABS_STEPS);";
+        assert_eq!(
+            SRC.matches(FORMULA).count(),
+            1,
+            "в convex.comp нет единственной формулы допуска `{FORMULA}`"
+        );
+        /* И то же число у оракула: формула даёт одинаковый допуск. */
+        for diag in [0.0f32, 4.0, 10.0, 39.0, 64.0] {
+            assert_eq!(
+                tol_steps(diag, TOL_ABS_STEPS),
+                (TOL_FRAC * diag).max(TOL_ABS_STEPS)
+            );
+        }
+        /* Синоним не должен стать вторым числом. */
+        assert_eq!(CONVEX_DEFECT, DEFECT_FRAC, "CONVEX_DEFECT снова разошёлся с DEFECT_FRAC");
     }
 }
 
