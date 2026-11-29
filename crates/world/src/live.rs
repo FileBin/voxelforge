@@ -772,11 +772,6 @@ pub struct Live {
     pub pairs_old: bool,
     /// Геометрия изменилась (спавн/раскол/сброс) — нужно перезалить пул.
     geom_dirty: bool,
-    /// Поколение геометрии: +1 на каждом событии состава (спавн, раскол,
-    /// деспавн-в-слот, сброс, рост ёмкости). Поля `sdf_desc/sdf_vals` и теты на
-    /// устройстве принадлежат этому поколению; кадр его марчит и сообщает
-    /// «поколение прочитано» (см. `MeshSync`).
-    geom_gen: u64,
     /// Рукопожатие с кадром вокруг полей геометрии (поколение + «прочитано»).
     mesh_sync: std::sync::Arc<crate::sim::MeshSync>,
     /// Проходы марчинга очередного поколения — их забирает кадр
@@ -1003,7 +998,6 @@ impl Live {
             gpu_pairs,
             pairs_old,
             geom_dirty: true,
-            geom_gen: 1,
             mesh_sync: std::sync::Arc::new(crate::sim::MeshSync::new()),
             mesh_pass: None,
             wake_on_contact: true,
@@ -1297,9 +1291,9 @@ impl Live {
              * поколение и раскладывает проходы — их запишет кадр в свой command
              * buffer, и порядок «меш записан → нарисован» держит барьер внутри
              * одного submit'а. Такт на событии больше не ждёт fence марчера. */
-            self.geom_gen = self.geom_gen.wrapping_add(1);
+            let generation = self.gpu.new_geom_generation();
             let steps = self.gpu.build_mesh_pass();
-            self.mesh_pass = Some((self.geom_gen, steps));
+            self.mesh_pass = Some((generation, steps));
             drop(gate);
             self.geom_dirty = false;
         }
@@ -1700,7 +1694,7 @@ impl Live {
     /// таймлайна `value`: дождаться его и прочитать готовность мешей — строке
     /// «mesh N/M» нужен факт УСТРОЙСТВА, а не догадка CPU.
     pub fn note_frame_marched(&mut self, generation: u64, value: u64) {
-        if generation == 0 || value == 0 {
+        if generation == 0 {
             return;
         }
         self.gpu.refresh_mesh_ready(value);
@@ -1722,7 +1716,7 @@ impl Live {
 
     /// Поколение полей, лежащих на устройстве сейчас.
     pub fn geom_generation(&self) -> u64 {
-        self.geom_gen
+        self.gpu.geom_generation()
     }
 
     pub fn step(&mut self, dt: f32, substeps: u32, iterations: u32) {

@@ -1004,11 +1004,11 @@ pub struct GpuSim {
     /// содержимого команд. Считается чтением буфера на событие (в кадре не
     /// читается) — см. `refresh_mesh_ready`.
     mesh_ready_built: u32,
-    /// Поколение геометрии: растёт на КАЖДОМ событии состава тел (спавн,
-    /// раскол, деспавн-в-слот, сброс, рост ёмкости). Поля `sdf_desc/sdf_vals` и
-    /// теты, которые залил такт, принадлежат этому поколению; кадр марчит его
-    /// и сообщает «поколение G прочитано», иначе такт перезапишет поля под
-    /// марчером (см. `wait_fields_read`).
+    /// Поколение геометрии: растёт на КАЖДОМ событии состава тел — `Live`
+    /// зовёт `new_geom_generation` (спавн, раскол, деспавн-в-слот, сброс), плюс
+    /// сам рост ёмкости. Поля `sdf_desc/sdf_vals` и теты на устройстве
+    /// принадлежат этому поколению; кадр марчит его и сообщает «поколение G
+    /// прочитано» (см. `MeshSync` в sim.rs и `Live::step_gpu`).
     geom_gen: u64,
     /// Последнее, что кадр сообщил: (поколение, значение кадрового таймлайна
     /// submit'а, который его марчил).
@@ -1377,8 +1377,15 @@ impl GpuSim {
         free(self.lcount, old_cap * 4);
         free(self.cbody, old_cap * 4);
         free(self.impact, old_cap * 32);
-        free(self.sdf_desc, old_sdf * 64);
-        free(self.sdf_vals, old_sdf * SDF_STRIDE * 4);
+        /* Дескрипторы и значения SDF ЧИТАЕТ МАРЧЕР — а он теперь в кадровой
+         * очереди, то есть в записанном (и, возможно, ещё не исполненном)
+         * command buffer'е кадра: его наборы ссылаются на эти буферы. Освободить
+         * их здесь — VUID-vkDestroyBuffer-buffer-00922 «in use by
+         * VkDescriptorSet … in use by VkCommandBuffer» и use-after-free на
+         * марчинге (на RADV — GPUVM fault). Поэтому — в `retired`, до Drop, как
+         * и буферы мешей. */
+        self.mesh_retired.push(self.sdf_desc);
+        self.mesh_retired.push(self.sdf_vals);
         free(self.sdf_pairs, sdf_pair_slots_for(old_cap) * 8);
         free(self.part_tab, part_words);
         free(self.part_cnt, old_cap * 4);
@@ -1554,7 +1561,7 @@ impl GpuSim {
             self.publish_initial();
         }
         println!(
-            "[mem] рост: ёмкость {new_cap} · меши {} МиБ (2 банка) · SDF {} МиБ · всего {} МиБ",
+            "[mem] рост: ёмкость {new_cap} · меши {} МиБ (1 набор) · SDF {} МиБ · всего {} МиБ",
             (2 * new_cap as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20)) >> 20,
             ((new_sdf * SDF_STRIDE * 4) as u64) >> 20,
             self.alloc_bytes >> 20
@@ -1890,7 +1897,7 @@ impl GpuSim {
         {
             let sdf_bytes = (sdf_slots * SDF_STRIDE * 4) as u64;
             println!(
-                "[mem] тела {live} · ёмкость {cap} · меши {} МиБ (2 банка) · SDF {} МиБ · всего {} МиБ",
+                "[mem] тела {live} · ёмкость {cap} · меши {} МиБ (1 набор) · SDF {} МиБ · всего {} МиБ",
                 mesh_bytes >> 20,
                 sdf_bytes >> 20,
                 alloc.get() >> 20
@@ -2450,6 +2457,19 @@ impl GpuSim {
         unsafe {
             let _ = vf_wait_timeline(self.ctx, VF_STREAM_TICK, tick_no, 2_000_000_000);
         }
+    }
+
+    /// Следующее поколение геометрии: поля и теты, которые такт заливает
+    /// СЕЙЧАС, принадлежат ему. Возвращает номер — кадр его марчит, такт по
+    /// нему ждёт «прочитано» (см. `MeshSync`).
+    pub fn new_geom_generation(&mut self) -> u64 {
+        self.geom_gen = self.geom_gen.wrapping_add(1);
+        self.geom_gen
+    }
+
+    /// Поколение полей, лежащих на устройстве сейчас.
+    pub fn geom_generation(&self) -> u64 {
+        self.geom_gen
     }
 
     /// Две очереди (такт и кадр в РАЗНЫХ семействах)? В одной очереди порядок
@@ -3986,6 +4006,12 @@ impl GpuSim {
         }
         self.mesh_ready_built = ready;
         self.mesh_drops = drops;
+        if std::env::var("VF_DEBUG").is_ok() {
+            println!(
+                "[mesh] поколение {}: слотов с мешем {ready}, отброшено треугольников {drops}",
+                self.geom_gen
+            );
+        }
     }
 
     /// Сколько треугольников марчер отбросил из-за переполнения слота вершин
@@ -6435,16 +6461,16 @@ mod shader_caps {
         assert_eq!(sdf_slots_for(64), 65);
         assert_eq!(sdf_pair_slots_for(64), MAX_SDF_PAIRS);
         assert_eq!(sdf_pair_slots_for(MAX_BODIES_CAP), MAX_SDF_PAIRS);
-        /* Бюджет сцены из 5 тел: меши (ДВА банка — кадр читает один, марчер
-         * пишет другой) + SDF при ёмкости 64. Требование приёмки — суммарно
-         * ≤ 400 МиБ; эти два пула — 352 МиБ, остальное (теты, пары, сетка) —
-         * десятки МиБ. */
+        /* Бюджет сцены из 5 тел: меши (ОДИН набор — банков больше нет, марчинг
+         * и draw в одном submit'е кадра) + SDF при ёмкости 64. Требование
+         * приёмки — суммарно ≤ 400 МиБ, и после отказа от второго банка запас
+         * стал вдвое больше. */
         let cap = body_cap_for(5, None);
-        let mesh = 2 * cap as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20);
+        let mesh = cap as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20);
         let sdf = sdf_slots_for(cap) as u64 * SDF_STRIDE as u64 * 4;
         assert!(
             mesh + sdf <= 400 << 20,
-            "меши (2 банка)+SDF при 5 телах: {} МиБ > 400 МиБ",
+            "меши (1 набор)+SDF при 5 телах: {} МиБ > 400 МиБ",
             (mesh + sdf) >> 20
         );
     }

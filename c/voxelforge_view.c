@@ -1291,6 +1291,9 @@ static VkDescriptorSet dset_fif_of(vf_view *v, int slot) {
 void vf_view_begin(vf_view *v, float r, float g, float b) {
     double t_begin = now_ms();
     int slot = v->fif;
+    /* Сброс — ДО любых ранних выходов (acquire может не дать образ): иначе
+     * «в этом кадре марчинг записан» осталось бы с прошлого кадра. */
+    v->mesh_marched = 0;
     VkFence fen = v->fence_fif[slot];
     for (int i = 0; i < VF_PH_N; i++) v->ph_cur[i] = 0.0f;
     /* Интервал между началами кадров: с ним видно, сколько поток реально
@@ -1368,7 +1371,6 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
      * draw этого кадра. Поэтому «меш записан» и «меш нарисован» разводит
      * барьер внутри одного submit'а, а не второй банк мешей (см.
      * docs/plan-mesh-on-frame-queue.md). */
-    v->mesh_marched = 0;
     if (v->mesh_steps_n) {
         vf_status mst = vf_cmd_steps(v->core, v->cmd, v->dpool_mesh[slot], v->mesh_steps,
                                      v->mesh_steps_n);
@@ -1468,6 +1470,8 @@ void vf_view_mesh_pass(vf_view *v, const void *steps, uint32_t n) {
  * (см. «сигнал прочитано» в docs/plan-mesh-on-frame-queue.md). 0 — одной
  * очереди нет таймлайнов: там порядок держит очередь, ждать нечего. */
 uint64_t vf_view_frame_value(const vf_view *v) { return v ? v->tl_value : 0; }
+
+int vf_view_mesh_marched(const vf_view *v) { return v ? v->mesh_marched : 0; }
 
 void vf_view_set_bodies(vf_view *v, void *buffer, uint32_t count) {
     if (!v || !buffer) return;
@@ -2030,8 +2034,10 @@ void vf_view_end(vf_view *v) {
     uint64_t tl_sv[2] = {0, 0};
     VkTimelineSemaphoreSubmitInfo tsi = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     int tl_on = v->tl_tick != NULL && v->tl_frame != NULL;
+    /* Номер кадра растёт ВСЕГДА, даже без таймлайнов: по нему такт понимает,
+     * что кадр, записавший марчинг, уже отправлен (см. vf_view_frame_value). */
+    v->tl_value++;
     if (tl_on) {
-        v->tl_value++;
         /* Сигналим ровно то значение, которым отмечаем прочтение банка
          * (vf_note_bank_read ниже): такт ждёт его, и разойтись они не должны. */
         tl_sv[1] = v->tl_value;

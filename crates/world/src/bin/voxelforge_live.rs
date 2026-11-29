@@ -79,9 +79,12 @@ unsafe extern "C" {
     /// МАРЧИНГ НА КАДРОВОЙ ОЧЕРЕДИ: проходы (`VfStep`) окно записывает в СВОЙ
     /// command buffer перед render pass'ом — меш и его draw одним submit'ом.
     fn vf_view_mesh_pass(v: *mut c_void, steps: *const c_void, n: u32);
-    /// Значение кадрового таймлайна последнего отправленного кадра (0 — одной
-    /// очереди таймлайнов нет). Такт ждёт по нему окончания марчинга.
+    /// Номер последнего отправленного кадра (= значение кадрового таймлайна
+    /// при двух очередях). Такт ждёт по нему окончания марчинга.
     fn vf_view_frame_value(v: *const c_void) -> u64;
+    /// Был ли марчинг записан в последний кадр (0 — нет: проходы остались в
+    /// очереди окна до следующего кадра, поколение НЕ прочитано).
+    fn vf_view_mesh_marched(v: *const c_void) -> i32;
     fn vf_view_set_bodies(v: *mut c_void, buffer: *mut c_void, count: u32);
     fn vf_view_present_mode(v: *mut c_void) -> i32;
     fn vf_view_draw_lines(v: *mut c_void, lines: i32, model: *const f32, tint: *const f32);
@@ -1780,11 +1783,18 @@ fn main() {
              * этого submit'а. Оно и есть «поколение прочитано» — такт обязан
              * его дождаться, прежде чем писать поля следующего поколения. */
             if let Some((mut gate, generation)) = march.take() {
-                let value = vf_view_frame_value(view);
-                gate.marched_gen = generation;
-                gate.marched_value = value;
-                drop(gate);
-                sim.note_mesh_marched(generation, value);
+                /* Кадр мог не записать проходы (не дали образ / окно закрыто):
+                 * тогда проходы остались в очереди окна, поколение НЕ прочитано,
+                 * и публиковать нечего — такт подождёт следующий марчинг. */
+                if vf_view_mesh_marched(view) != 0 {
+                    let value = vf_view_frame_value(view);
+                    gate.marched_gen = generation;
+                    gate.marched_value = value;
+                    drop(gate);
+                    sim.note_mesh_marched(generation, value);
+                } else {
+                    drop(gate);
+                }
             }
         }
         /* Сводка кадра: тело живое (в снимке кадра) и форма для него вызвана.
