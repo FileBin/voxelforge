@@ -2831,6 +2831,8 @@ impl GpuSim {
                 self.published_value = self.publish_value[pb];
             }
         }
+        /* Замер памяти: ряд во времени под VF_MEM_LOG=1 (memlog.rs). */
+        crate::memlog::window(self.ctx, self.cap, self.n, self.alloc_bytes);
     }
 
     fn frame_ex(&mut self, dt: f32, substeps: u32, iterations: u32, external_contacts: bool) {

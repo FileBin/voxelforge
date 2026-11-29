@@ -17,6 +17,7 @@ pub mod perf;
 pub mod sdf_contact;
 pub mod collide;
 pub mod live;
+pub mod memlog;
 pub mod sim;
 pub mod t1;
 pub mod t1root;
