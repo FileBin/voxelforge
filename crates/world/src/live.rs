@@ -2073,7 +2073,7 @@ impl Live {
                 }
                 let mu = 1.0 / (1.0 / self.bodies[ti].mass + 1.0 / self.bodies[oi].mass);
                 let e = 0.5 * mu * vrel * vrel;
-                if e < 500.0 {
+                if e < crate::sim::FRACTURE_ENERGY as f64 {
                     continue;
                 }
                 let pi = self.bodies[ti].pos;
