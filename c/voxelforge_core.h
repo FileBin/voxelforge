@@ -234,6 +234,10 @@ uint64_t vf_bank_read_value(vf_ctx *c, uint32_t bank);
 void vf_note_bank_publish(vf_ctx *c, uint32_t bank, uint64_t frame_wait);
 /* (поколение, ожидание последней публикации) одним замером. NULL — нули. */
 void vf_bank_publish_state(vf_ctx *c, uint32_t bank, uint32_t *gen, uint64_t *wait);
+/* Снять заявки кадров на банки: после `value` кадрового таймлайна банк читать
+ * никто не будет. Нужно при выходе окна: иначе такт может ждать заявку,
+ * которую уже некому снять (кадр объявил чтение, но не дошёл до submit'а). */
+void vf_bank_forget_claims(vf_ctx *c, uint64_t value);
 void vf_queue_info(vf_ctx *c, uint32_t *gfx_family, uint32_t *tick_family, float *prio_gfx,
                    float *prio_tick);
 

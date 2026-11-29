@@ -61,8 +61,10 @@ run_one() {
     # режимы можно только на одном ритме (60 Гц, как у FIFO).
     local fps=""
     [ "$mode" != "fifo" ] && fps="${FIFO_FPS:-60}"
-    VF_SIZE="$SIZE" VF_THREADED=1 VF_FRAME_LOG=1 VF_PRESENT="$mode" ${fps:+VF_FPS=$fps} \
-        HEADLESS_EXTRA="$TICK_ARGS" \
+    local envs=(VF_SIZE="$SIZE" VF_THREADED=1 VF_FRAME_LOG=1 VF_PRESENT="$mode"
+                HEADLESS_EXTRA="$TICK_ARGS")
+    [ -n "$fps" ] && envs+=(VF_FPS="$fps")
+    env "${envs[@]}" \
         nix develop .#headless --command bash scripts/headless-run.sh \
         target/release/voxelforge-live "$FRAMES" 100,300,500 >"$OUT/$mode-$i.out" 2>&1
     local d

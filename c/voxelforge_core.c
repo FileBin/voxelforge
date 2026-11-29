@@ -1553,6 +1553,14 @@ void vf_bank_publish_state(vf_ctx *c, uint32_t bank, uint32_t *gen, uint64_t *wa
     if (wait) *wait = w;
 }
 
+void vf_bank_forget_claims(vf_ctx *c, uint64_t value) {
+    if (!c) return;
+    pthread_mutex_lock(&c->lock);
+    for (uint32_t b = 0; b < VF_BANKS; b++) {
+        if (c->bank_read[b] > value) c->bank_read[b] = value;
+    }
+    pthread_mutex_unlock(&c->lock);
+}
 
 /* Дождаться submit'а потока, отправленного `back` назад (0 — последний). */
 vf_status vf_wait_stream(vf_ctx *c, uint32_t stream, uint32_t back) {
