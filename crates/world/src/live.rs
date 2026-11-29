@@ -2154,6 +2154,50 @@ impl Live {
         }
     }
 
+    /// Поле, из которого действительно соберётся поверхность.
+    ///
+    /// Запечённое поле осколка может оказаться «тоньше» решётки ячеек марчинга
+    /// (нутро на узлах смешанной чётности, см. `field::has_marchable_surface`):
+    /// тогда тела на экране нет, хотя поле на устройстве лежит. Такой щепке
+    /// отдаём поле ИЗ ЗАНЯТОСТИ ЕЁ ТЕТОВ — тот же путь, что у любого тела без
+    /// запечённого поля; он всегда марчится (узлы тетов лежат на решётке поля).
+    /// `None` — у тела нет ни поля, ни тетов (марчить нечего и не из чего).
+    fn field_that_marches(&self, tb: &TetBody) -> Option<crate::field::NodeField> {
+        let have = tb.sdf.get().cloned();
+        if let Some(f) = &have {
+            if f.has_marchable_surface() {
+                return have;
+            }
+        }
+        if tb.tets.is_empty() {
+            return have;
+        }
+        let from_tets = TetBody {
+            tets: tb.tets.clone(),
+            level_cap: tb.level_cap,
+            origin: tb.origin,
+            sdf: Default::default(),
+        };
+        Some(from_tets.sdf().clone())
+    }
+
+    /// Поле тела: готовое, если оно марчится, иначе — из занятости его тетов.
+    fn marchable_of(&self, f: crate::field::NodeField, slot: usize) -> crate::field::NodeField {
+        if f.has_marchable_surface() {
+            return f;
+        }
+        let tb = TetBody {
+            tets: self.bodies[slot].tets.clone(),
+            level_cap: self.bodies[slot].level_cap,
+            origin: self.bodies[slot].origin,
+            sdf: Default::default(),
+        };
+        if tb.tets.is_empty() {
+            return f;
+        }
+        tb.sdf().clone()
+    }
+
     fn sync_body(&mut self, i: usize) {
         let Some(g) = self.gpu.read_body(i) else { return };
         if i >= self.bodies.len() || !self.bodies[i].alive {
@@ -2324,7 +2368,12 @@ impl Live {
                 radius: 0.2,
                 tets: fr.tets.clone(),
                 origin: fr.origin,
-                sdf: fr.sdf.get().cloned(),
+                /* Поле части — вырезка из поля родителя. Вырезка бывает
+                 * «тоньше» решётки ячеек марчинга: поля в слоте есть, а
+                 * поверхности из него не выходит — часть исчезает с экрана,
+                 * хотя её теты сталкиваются. Такая часть получает поле из
+                 * занятости своих тетов (см. `field_that_marches`). */
+                sdf: self.field_that_marches(&fr),
                 sdf_shift: [0.0; 3],
                 level_cap: fr.level_cap,
                 local: Vec::new(),
@@ -2758,6 +2807,10 @@ impl Live {
                 if kept >= 2 {
                     to_parts.push(slot);
                 }
+                /* Поле щепки может не иметь ни одной ячейки марчинга (нутро на
+                 * узлах смешанной чётности) — тогда осколок живёт, сталкивается,
+                 * но на экране его нет. Заменяем поле полем из занятости. */
+                let f = self.marchable_of(f, slot);
                 self.bodies[slot].sdf = Some(f);
                 /* Дескриптор слота уже на устройстве, но `shift` в нём нулевой
                  * (шейдер не знает центроида осколка). 64 байта вместо 250 КБ. */
