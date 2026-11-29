@@ -521,6 +521,19 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
         } else {
             c->tick_family = (uint32_t)gfx;
         }
+        /* VF_TICK_PRIO=1.0 — приоритет тактовой очереди (по умолчанию 0.0).
+         * Нужен для проверки: жалобы на артефакты композитора приходятся ровно
+         * на двухочередной путь, и приоритет 0.0 — единственное, чего нет ни у
+         * DXVK, ни у lavapipe. Равные приоритеты (1.0) проверяются без правок. */
+        const char *prio_env = getenv("VF_TICK_PRIO");
+        if (prio_env) {
+            float v = (float)atof(prio_env);
+            if (v >= 0.0f && v <= 1.0f) {
+                c->prio_tick = v;
+            } else {
+                fprintf(stderr, "[queues] VF_TICK_PRIO=%s вне [0,1] — игнорирую\n", prio_env);
+            }
+        }
         free(qf);
         break;
     }
@@ -561,6 +574,7 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
     VkDeviceQueueCreateInfo qci[2];
     memset(qci, 0, sizeof(qci));
     float prios_same[2] = {1.0f, 0.0f};
+    prios_same[1] = c->prio_tick;  /* иначе VF_TICK_PRIO молча не работал бы */
     uint32_t nqci = 0;
     qci[nqci].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     qci[nqci].queueFamilyIndex = c->family;
