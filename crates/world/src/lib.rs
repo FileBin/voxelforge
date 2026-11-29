@@ -24,5 +24,6 @@ pub mod sim;
 pub mod t1;
 pub mod t1root;
 pub mod tet;
+pub mod tet_pack;
 pub mod types;
 pub mod vfw;
