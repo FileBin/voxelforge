@@ -30,6 +30,8 @@ struct Run {
     alive: usize,
     spawn_submits: Vec<u64>,
     tick_submits: Vec<u64>,
+    spawn_step_ms: Vec<f64>,
+    plain_step_ms: Vec<f64>,
     snap: bank_audit::Snapshot,
 }
 
@@ -51,6 +53,8 @@ fn run(split: bool, shaders: &PathBuf, ticks: u32, frames_per_tick: u32) -> Run 
     let mut shots = 0u64;
     let mut spawn_submits: Vec<u64> = Vec::new();
     let mut tick_submits: Vec<u64> = Vec::new();
+    let mut spawn_step_ms: Vec<f64> = Vec::new();
+    let mut plain_step_ms: Vec<f64> = Vec::new();
     for t in 0..ticks {
         /* Спам: выстрел каждый такт. Пул снарядов (MAX_BULLETS) вытесняет
          * старые — то есть на каждый такт приходится и спавн, и деспавн. */
@@ -62,8 +66,15 @@ fn run(split: bool, shaders: &PathBuf, ticks: u32, frames_per_tick: u32) -> Run 
             }
         }
         let s1 = live.gpu.tick_submits();
+        let t0 = std::time::Instant::now();
         live.step(tick, substeps, iterations);
+        let step_ms = t0.elapsed().as_secs_f64() * 1e3;
         tick_submits.push(live.gpu.tick_submits() - s1);
+        if t % 2 == 0 {
+            spawn_step_ms.push(step_ms);
+        } else {
+            plain_step_ms.push(step_ms);
+        }
         for k in 0..frames_per_tick {
             let alpha = (k as f32 + 1.0) / frames_per_tick as f32;
             /* Асинхронно, как окно: кадр не ждёт своего fence на хосте. */
@@ -89,6 +100,8 @@ fn run(split: bool, shaders: &PathBuf, ticks: u32, frames_per_tick: u32) -> Run 
         alive,
         spawn_submits,
         tick_submits,
+        spawn_step_ms,
+        plain_step_ms,
         snap,
     }
 }
@@ -99,6 +112,14 @@ fn stat(v: &[u64]) -> (u64, u64, u64) {
     }
     let sum: u64 = v.iter().sum();
     (v.len() as u64, sum / v.len() as u64, *v.iter().max().unwrap())
+}
+
+fn stat_ms(v: &[f64]) -> (f64, f64) {
+    if v.is_empty() {
+        return (0.0, 0.0);
+    }
+    let sum: f64 = v.iter().sum();
+    (sum / v.len() as f64, v.iter().cloned().fold(0.0f64, f64::max))
 }
 
 fn main() {
@@ -131,6 +152,16 @@ fn main() {
     println!(
         "| submit'ов такта на такт (проб/сред/макс) | — | {} / {} / {} |",
         n2, a2, m2
+    );
+    let (savg, smax) = stat_ms(&two.spawn_step_ms);
+    let (pavg, pmax) = stat_ms(&two.plain_step_ms);
+    println!(
+        "| такт со спавном, мс (сред/макс) | — | {:.2} / {:.2} |",
+        savg, smax
+    );
+    println!(
+        "| такт без спавна, мс (сред/макс) | — | {:.2} / {:.2} |",
+        pavg, pmax
     );
     println!("| кадров | {} | {} |", one.frames, two.frames);
     println!(

@@ -2834,7 +2834,22 @@ impl GpuSim {
                 let prev = pub_no - 1;
                 let pb = (prev % 2) as usize;
                 self.published = (prev, pb);
-                self.published_value = self.publish_value[pb];
+                /* Кадр обязан ждать ПОСЛЕДНЮЮ запись своего банка, а не только
+                 * его публикацию: на спавне `build_meshes` переписывает в том
+                 * числе ПУБЛИКУЕМЫЙ банк (второй проход `rb = 1 - wb`, см.
+                 * тест bank_audit::tests), и эта запись идёт submit'ом с
+                 * БОЛЬШИМ значением таймлайна. Ждать меньше — значит
+                 * разрешить кадровой очереди рисовать банк, который тактовая
+                 * в этот момент дописывает (разные очереди не упорядочены).
+                 * VF_BANK_WAIT_WRITE=0 — прежнее поведение для A/B. */
+                let wait_write = std::env::var("VF_BANK_WAIT_WRITE")
+                    .map(|v| v != "0")
+                    .unwrap_or(true);
+                let mut waited = self.publish_value[pb];
+                if wait_write {
+                    waited = waited.max(crate::bank_audit::write_value(pb));
+                }
+                self.published_value = waited;
             }
         }
     }
