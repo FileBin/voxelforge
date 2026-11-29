@@ -88,6 +88,28 @@
             '';
           };
 
+          # То же живое окно, но со слоем валидации. Слой подключается ТОЛЬКО
+          # через VK_LAYER_PATH: LD_LIBRARY_PATH здесь был бы ошибкой — он
+          # подсовывает загрузчик и Mesa из замыкания слоя, и в одной сессии
+          # оказываются две разные RADV (в логах это давало mesa-26.2.2 рядом
+          # с системной). Драйвер и загрузчик должны быть системными.
+          #   nix run .#validation                  — ядро + sync
+          #   VF_VALIDATION_SYNC=0 nix run .#validation — только ядро
+          validation = pkgs.writeShellApplication {
+            name = "voxelforge-live-validation";
+            runtimeInputs = [ pkgs.vulkan-loader pkgs.sdl3 ];
+            text = ''
+              export MESA_SHADER_CACHE_DIR="''${MESA_SHADER_CACHE_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/voxelforge-mesa}"
+              export VK_LAYER_PATH="${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d"
+              export VF_VALIDATION="''${VF_VALIDATION:-1}"
+              export VF_VALIDATION_SYNC="''${VF_VALIDATION_SYNC:-1}"
+              echo "[validation] слой: $VK_LAYER_PATH"
+              echo "[validation] загрузчик и драйвер — системные (LD_LIBRARY_PATH не задан)"
+              exec ${self.packages.${system}.live}/bin/voxelforge-live \
+                --shaders ${self.packages.${system}.spirv} "$@"
+            '';
+          };
+
           # Мир: движок считает на видеокарте. В CI остаётся lavapipe.
           world = pkgs.writeShellApplication {
             name = "voxelforge-world";
@@ -157,6 +179,7 @@
           world = { type = "app"; program = "${world}/bin/voxelforge-world"; };
           viewer = { type = "app"; program = "${viewer}/bin/voxelforge-viewer"; };
           live = { type = "app"; program = "${live}/bin/voxelforge-live"; };
+          validation = { type = "app"; program = "${validation}/bin/voxelforge-live-validation"; };
           headless = { type = "app"; program = "${headless}/bin/voxelforge-headless"; };
           probe = { type = "app"; program = "${probe}/bin/voxelforge-probe"; };
           ref = { type = "app"; program = "${engine}/bin/vf-ref"; };
