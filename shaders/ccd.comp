@@ -512,6 +512,15 @@ void main() {
      * группа того, кто быстрее (иначе две группы писали бы одно тело). */
     if (ncand == 0u || s_val[2] > 0.5) return;
 
+    /* ПРОБНОЕ ТЕЛО ПАРЫ — то, у которого ПОЛЕ МЕНЬШЕ (плотнее узлы, точнее
+     * нормаль): тот же закон, что был в 58c6a9b, только теперь он выполняется
+     * ВНУТРИ группы ведущего, а не в отдельной группе пары. Пробы пересобираются
+     * только при смене пробного тела (в куче одинаковых тел — один раз).
+     * Без этого закона шар, ставший пробным, брал нормаль из ГРУБОГО поля
+     * осколка в своей же точке пробы: на 120 м/с в мелкий осколок нормаль
+     * выходила поперёк пути ([0.15, 0.53, 0.84] вместо [-0.96, -0.28, 0]),
+     * и удар отдавал 0.8 м/с вместо 88 (замер probe_fast_shard). */
+    uint cur_probe = i;
     build_probes(di, i * SDF_STRIDE);
     barrier();
 
@@ -519,7 +528,6 @@ void main() {
     for (uint c = 0u; c < ncand; c++) {
         uint j = s_cand[c];
         SdfDesc dj = descs[j];
-        Body other = b[j];
         /* ЦЕЛЬ — ОДНОМУ ведущему за такт: два тела, пишущие скорость цели, —
          * это потерянный импульс, а не физика. Своей метки ведущий НЕ ставит:
          * решений у него за такт столько, сколько попаданий (см. resolve_chain). */
@@ -530,10 +538,23 @@ void main() {
         barrier();
         if (s_val[1] < 0.5) continue;
 
-        float path = length(me.vel_m.xyz - other.vel_m.xyz) * pc.prm0.x;
+        /* пара считается В группе ведущего, но ПРОБЫ — всегда у тела с меньшим
+         * полем (ccd.comp: пара в группе меньшего поля — прежний закон) */
+        uint pi = (ni <= node_count(dj)) ? i : j;
+        uint pj = (pi == i) ? j : i;
+        if (pi != cur_probe) {
+            build_probes(descs[pi], pi * SDF_STRIDE);
+            barrier();
+            cur_probe = pi;
+        }
+        Body probe = b[pi];
+        Body other = b[pj];
+        SdfDesc do_ = descs[pj];
+
+        float path = length(probe.vel_m.xyz - other.vel_m.xyz) * pc.prm0.x;
         float over0;
         vec3 w0;
-        deepest(me, other, dj, j * SDF_STRIDE, 0.0, over0, w0);
+        deepest(probe, other, do_, pj * SDF_STRIDE, 0.0, over0, w0);
         if (path <= 1e-9 || over0 < 0.0) continue;   /* уже в контакте */
 
         float lo_s = 0.0, hi_s = 0.0;
@@ -542,7 +563,7 @@ void main() {
         for (uint k = 0u; k < TRACE_STEPS; k++) {
             float g;
             vec3 ww;
-            deepest(me, other, dj, j * SDF_STRIDE, s, g, ww);
+            deepest(probe, other, do_, pj * SDF_STRIDE, s, g, ww);
             if (g < 0.0) { lo_s = prev; hi_s = s; bracket = true; break; }
             /* шаг в долях пути: g метров — гарантированный запас до касания */
             prev = s;
@@ -555,7 +576,7 @@ void main() {
                 s = float(k) / float(SCAN_STEPS);
                 float g;
             vec3 ww;
-                deepest(me, other, dj, j * SDF_STRIDE, s, g, ww);
+                deepest(probe, other, do_, pj * SDF_STRIDE, s, g, ww);
                 if (g < 0.0) { lo_s = prev; hi_s = s; bracket = true; break; }
                 prev = s;
             }
@@ -566,14 +587,14 @@ void main() {
             float mid = 0.5 * (lo_s + hi_s);
             float g;
             vec3 ww;
-            deepest(me, other, dj, j * SDF_STRIDE, mid, g, ww);
+            deepest(probe, other, do_, pj * SDF_STRIDE, mid, g, ww);
             if (g < 0.0) hi_s = mid; else lo_s = mid;
         }
 
         /* зазор и точка минимума на найденной позе — глубина события */
         float overh;
         vec3 wh;
-        deepest(me, other, dj, j * SDF_STRIDE, hi_s, overh, wh);
+        deepest(probe, other, do_, pj * SDF_STRIDE, hi_s, overh, wh);
 
         /* попадание — в СПИСОК, а не сразу в физику: применяются они по
          * порядку s (решение — за потоком 0 после цикла). */
