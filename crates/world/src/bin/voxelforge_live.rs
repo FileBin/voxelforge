@@ -101,6 +101,9 @@ unsafe extern "C" {
     );
     /// Строка CCD под таблицей стадий (CPU-время прохода, не стадия GPU).
     fn vf_view_ccd(v: *mut c_void, line: *const c_char);
+    /// Мигание мешей: сколько тел в кадре и сколько нарисовано (F3). NULL —
+    /// строку не рисовать. Числа за прошедшее окно, копируются внутрь окна.
+    fn vf_view_mesh_stats(v: *mut c_void, s: *const VfMeshStats);
 }
 
 // ---------------------------------------------------------------- матрицы
@@ -250,6 +253,149 @@ struct MeshData {
     /// Меш целиком на устройстве: (вершины, индексы, indirect, смещение
     /// команды) как числа — кадр рисует его без единой вершины на CPU.
     gpu: Option<[u64; 4]>,
+}
+
+/// Мигание мешей: сколько тел в снимке кадра и сколько из них реально
+/// нарисовано. Считает главный поток — только он знает, что попало в кадр.
+/// Числа идут в строку F3 (и печатаются под `VF_PERF=1`): по ним видно,
+/// теряется ли меш НА CPU (тело живое, а формы в окне нет) или кадр его
+/// рисует, а пропадает он уже на устройстве.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct VfMeshStats {
+    alive: u32,          // живых тел в снимке этого кадра
+    drawn: u32,          // из них нарисовано (форма уже залита в окно)
+    frames: u32,         // кадров в окне наблюдения
+    miss_frames: u32,    // кадров, где drawn < alive
+    born: u32,           // тел, у которых меш появился за окно
+    lag_max_frames: u32, // худшая задержка появления меша, кадров
+    lag_mean_ms: f32,    // средняя задержка появления меша, мс
+    lag_max_ms: f32,     // худшая задержка, мс
+    miss_share: f32,     // 100 * miss_frames / frames за окно
+}
+
+/// Накопитель того же самого: рождение тела и первый кадр, где его меш
+/// нарисован. Задержка между ними — прямой ответ на «мигнул один кадр или
+/// два», и её можно сверить с тактом физики.
+#[derive(Default)]
+struct MeshWatch {
+    frames: u32,
+    miss_frames: u32,
+    drawn_sum: u64,
+    alive_sum: u64,
+    /// Задержка появления меша, кадров: 0 / 1 / 2 / 3+.
+    lag_hist: [u32; 4],
+    lag_n: u32,
+    lag_sum_ms: f32,
+    lag_max_frames: u32,
+    lag_max_ms: f32,
+    /// id -> (кадр рождения, момент рождения на часах кадра).
+    birth: std::collections::HashMap<u64, (u64, std::time::Instant)>,
+    /// Кто уже был нарисован хоть раз: задержку считаем один раз на тело.
+    shown: std::collections::HashSet<u64>,
+    /// За весь прогон (окна не сбрасывают): процент пропажи по всей сессии.
+    all_frames: u32,
+    all_miss: u32,
+    all_lag_hist: [u32; 4],
+    all_lag_n: u32,
+}
+
+impl MeshWatch {
+    /// Один кадр: alive — id тел из снимка, drawn — id тел, для которых в этом
+    /// кадре вызван vf_view_draw. Возвращает числа для строки F3.
+    fn sample(
+        &mut self,
+        frame_no: u64,
+        now: std::time::Instant,
+        alive: &[u64],
+        drawn: &[u64],
+    ) -> VfMeshStats {
+        self.frames += 1;
+        self.all_frames += 1;
+        let a = alive.len() as u32;
+        let d = drawn.len() as u32;
+        self.alive_sum += a as u64;
+        self.drawn_sum += d as u64;
+        if d < a {
+            self.miss_frames += 1;
+            self.all_miss += 1;
+        }
+        for &id in alive {
+            self.birth.entry(id).or_insert((frame_no, now));
+        }
+        for &id in drawn {
+            if self.shown.insert(id) {
+                if let Some(&(bf, bt)) = self.birth.get(&id) {
+                    let lagf = frame_no.saturating_sub(bf) as u32;
+                    let lagms = now.duration_since(bt).as_secs_f32() * 1000.0;
+                    self.lag_hist[lagf.min(3) as usize] += 1;
+                    self.all_lag_hist[lagf.min(3) as usize] += 1;
+                    self.all_lag_n += 1;
+                    self.lag_n += 1;
+                    self.lag_sum_ms += lagms;
+                    self.lag_max_frames = self.lag_max_frames.max(lagf);
+                    self.lag_max_ms = self.lag_max_ms.max(lagms);
+                }
+            }
+        }
+        /* Мёртвые тела из карт убираем: слот не воскресает, а карта иначе
+         * растёт с каждым осколком за всю сессию. */
+        self.birth.retain(|id, _| alive.contains(id));
+        self.shown.retain(|id| alive.contains(id));
+        VfMeshStats {
+            alive: a,
+            drawn: d,
+            frames: self.frames,
+            miss_frames: self.miss_frames,
+            born: self.lag_n,
+            lag_max_frames: self.lag_max_frames,
+            lag_mean_ms: if self.lag_n > 0 {
+                self.lag_sum_ms / self.lag_n as f32
+            } else {
+                0.0
+            },
+            lag_max_ms: self.lag_max_ms,
+            miss_share: if self.frames > 0 {
+                100.0 * self.miss_frames as f32 / self.frames as f32
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// Итог окна для консоли и сброс счётчиков окна (карты рождений живут
+    /// дальше — иначе каждое окно начинало бы счёт лага заново).
+    fn take_window(&mut self) -> (u32, u32, f64, f64, [u32; 4], u32, f32, f32) {
+        let (fr, miss) = (self.frames, self.miss_frames);
+        let drawn_avg = if fr > 0 { self.drawn_sum as f64 / fr as f64 } else { 0.0 };
+        let alive_avg = if fr > 0 { self.alive_sum as f64 / fr as f64 } else { 0.0 };
+        let out = (
+            fr,
+            miss,
+            drawn_avg,
+            alive_avg,
+            self.lag_hist,
+            self.lag_max_frames,
+            if self.lag_n > 0 { self.lag_sum_ms / self.lag_n as f32 } else { 0.0 },
+            self.lag_max_ms,
+        );
+        self.frames = 0;
+        self.miss_frames = 0;
+        self.drawn_sum = 0;
+        self.alive_sum = 0;
+        self.lag_hist = [0; 4];
+        self.lag_max_frames = 0;
+        self.lag_max_ms = 0.0;
+        self.lag_n = 0;
+        self.lag_sum_ms = 0.0;
+        out
+    }
+
+    /// Итог за весь прогон: кадров, из них с пропажей, разбивка лага 0/1/2/3+
+    /// и сколько тел вообще получило меш. Окна это не сбрасывает.
+    fn totals(&self) -> (u32, u32, [u32; 4], u32) {
+        (self.all_frames, self.all_miss, self.all_lag_hist, self.all_lag_n)
+    }
 }
 
 struct Shared {
@@ -978,6 +1124,17 @@ fn main() {
      * завершённых тактов. Отдельно от `frames` (тот счётчик печатает раз в
      * 120 кадров и нужен сводке в конце). */
     let mut rates = Rates::new();
+    /* Мигание мешей: считается по кадру, рисуется в F3 со сдвигом на один
+     * кадр — строка собирается до того, как кадр нарисован, а «нарисовано»
+     * известно только после обхода тел. 16 мс задержки числа не портят. */
+    let mut mesh_watch = MeshWatch::default();
+    let mut mesh_last = VfMeshStats::default();
+    /* Тела, которым окно не завело форму (mesh < 0): за окно, худший кадр и
+     * за прогон. Отдельно от «видимых мешей»: это не гонка такта, а отказ
+     * заливки, и лечится он иначе. */
+    let mut no_shape_win = 0u32;
+    let mut no_shape_max = 0u32;
+    let mut no_shape_all = 0u32;
     let mut last_tick_no = 0u64;
     // Последний отправленный в такт итог частот: шлём только на смене окна.
     let mut sent_rates = RatesOut::default();
@@ -1272,6 +1429,12 @@ fn main() {
         let vp = mul(proj, viewm);
         near = out.near.max(0.02);
         far = out.far.max(2.0);
+        /* Кто в этом кадре есть и кого реально нарисовали: тело живое, а формы
+         * в окне может не быть (её ещё не залили или её не отдали). Каркас (T)
+         * мешей не рисует, поэтому в этом режиме кадр в счёт не идёт. */
+        let mut alive_ids: Vec<u64> = Vec::with_capacity(out.bodies.len());
+        let mut drawn_ids: Vec<u64> = Vec::with_capacity(out.bodies.len());
+        let mut no_shape_now = 0u32;
         unsafe {
             vf_view_camera(view, vp.as_ptr(), [eye[0], eye[1], eye[2], near].as_ptr(), near, far);
             vf_view_begin(view, 0.055, 0.07, 0.10);
@@ -1286,9 +1449,16 @@ fn main() {
                 if !b.alive {
                     continue;
                 }
+                alive_ids.push(b.id);
                 let Some(&(mesh_id, line_id)) = meshes.get(&b.id) else {
                     continue;
                 };
+                if mesh_id < 0 && !lines_on {
+                    /* Форма не залилась (переполнение MAX_SHAPES в окне): тело
+                     * живое, но нарисовать нечего — это и есть настоящая
+                     * пропажа, а не «форма есть, но далеко». */
+                    no_shape_now += 1;
+                }
                 let tint = match b.kind {
                     2 => [0.95, 0.62, 0.28, 1.0],
                     0 => [0.74, 0.70, 0.62, 1.0],
@@ -1301,8 +1471,9 @@ fn main() {
                 /* Меш: позу и сглаживание считает шейдер из буфера тел.
                  * Пока включён каркас (T), меши не рисуем: режим переключается
                  * между сеткой и поверхностью, а не накладывает одно на другое. */
-                if !lines_on {
+                if !lines_on && mesh_id >= 0 {
                     vf_view_draw(view, mesh_id, i as u32, out.alpha, tint.as_ptr());
+                    drawn_ids.push(b.id);
                 }
                 if lines_on && line_id >= 0 {
                     /* Каркас тетраэдров — отладка: ему по-прежнему нужна
@@ -1356,7 +1527,22 @@ fn main() {
                     std::ptr::null()
                 },
             );
+            /* Строка мигания мешей: числа прошлого кадра (см. комментарий у
+             * `mesh_last`) — того кадра, для которого счётчики уже сведены. */
+            vf_view_mesh_stats(
+                view,
+                if out.perf_on { &mesh_last } else { std::ptr::null() },
+            );
             vf_view_end(view);
+        }
+        /* Сводка кадра: тело живое (в снимке кадра) и форма для него вызвана.
+         * Только когда меши вообще рисуются: в каркасе (T) их нет, и кадр
+         * «без мешей» ничего не значит. */
+        if !lines_on {
+            mesh_last = mesh_watch.sample(frame_no, std::time::Instant::now(), &alive_ids, &drawn_ids);
+            no_shape_win += no_shape_now;
+            no_shape_all += no_shape_now;
+            no_shape_max = no_shape_max.max(no_shape_now);
         }
 
         /* Один кадр окна: период кадра (для крайних fps), РАБОТА кадра из C
@@ -1406,6 +1592,27 @@ fn main() {
                 out.cracks,
                 out.shards
             );
+            /* Мигание мешей — только при включённой диагностике (F3/VF_PERF):
+             * строка про кадр, а не про такт, поэтому печатает её главный
+             * поток. «лаг» — через сколько кадров после рождения осколка его
+             * меш впервые попал в кадр: 0 — в том же кадре, 1 — через кадр. */
+            if out.perf_on {
+                let (fr, miss, d_avg, a_avg, hist, lag_f, lag_mean_ms, lag_max_ms) =
+                    mesh_watch.take_window();
+                println!(
+                    "[mesh] окно: {fr} кадров, видимых мешей ср {d_avg:.1} из тел {a_avg:.1}, \
+                     кадров с пропажей {miss} ({:.1}%), лаг 0/1/2/3+ {}/{}/{}/{}, \
+                     худший лаг {lag_f} кадр(ов) {lag_max_ms:.0} мс, средний {lag_mean_ms:.1} мс, \
+                     без формы {no_shape_win} (макс {no_shape_max} за кадр)",
+                    if fr > 0 { 100.0 * miss as f32 / fr as f32 } else { 0.0 },
+                    hist[0],
+                    hist[1],
+                    hist[2],
+                    hist[3]
+                );
+                no_shape_win = 0;
+                no_shape_max = 0;
+            }
             t0 = std::time::Instant::now();
             frames = 0;
         }
@@ -1415,6 +1622,22 @@ fn main() {
         println!(
             "шаг кадра: движений {moves} · разворотов {flips} ({:.0}%) · макс шаг {max_step:.4}",
             if moves > 0 { 100.0 * flips as f32 / moves as f32 } else { 0.0 }
+        );
+    }
+
+    /* Итог по всему прогону. Формулировки без «кадров <число> ·» и «тел <число> ·»:
+     * по ним scripts/headless-run.sh разбирает сводку, и лишнее совпадение
+     * подменило бы число кадров/тел прогона. */
+    let (tf, tm, th, tn) = mesh_watch.totals();
+    if tf > 0 {
+        println!(
+            "[mesh] итог: всего {tf} кадров, с пропажей {tm} ({:.1}%), тел с мешем {tn}, \
+             лаг 0/1/2/3+ {}/{}/{}/{}, без формы {no_shape_all}",
+            if tf > 0 { 100.0 * tm as f32 / tf as f32 } else { 0.0 },
+            th[0],
+            th[1],
+            th[2],
+            th[3]
         );
     }
 
