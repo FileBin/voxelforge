@@ -174,6 +174,42 @@ void vf_view_begin(vf_view *v, float r, float g, float b);
 void vf_view_draw(vf_view *v, int32_t mesh, uint32_t body, float alpha, const float *tint);
 /* 0 — FIFO (показ привязан к развёртке), 1 — MAILBOX/IMMEDIATE. */
 int vf_view_present_mode(vf_view *v);
+
+/* --- лог кадра (VF_FRAME_LOG=1) -----------------------------------------
+ *
+ * Одна запись на отправленный кадр — всё, что нужно, чтобы числами увидеть
+ * «позу, которая меняется ВНУТРИ кадра» и «пропуск ритма», не глядя на экран:
+ *
+ *   frame        — номер кадра окна (0 — первый отправленный);
+ *   present_mode — 0 FIFO, 1 MAILBOX/IMMEDIATE;
+ *   bank / value — банк тела и значение таймлайна публикации, которые кадр
+ *                  объявил своими (vf_view_tick_ready);
+ *   gen_bind / gen_submit — поколение этого банка на момент привязки и на
+ *                  момент submit: выросло => в банк успели опубликовать ещё раз;
+ *   ordered      — 1, если все такие публикации ждали значения кадра (то есть
+ *                  упорядочены ПОСЛЕ его чтения), 0 — банк переписан под
+ *                  чтением (кадр видит позы двух тактов сразу);
+ *   prep_ms      — от входа в begin до входа в запись команд: ожидание fence
+ *                  своего слота + acquire образа (на FIFO здесь стоит развёртка);
+ *   fence_ms / acq_ms / rec_ms / sub_ms / pres_ms — фазы кадра;
+ *   ivl_ms       — интервал между началами кадров.
+ *
+ * Возвращает 1, если запись есть. Сама строка печатается хостом (номер кадра,
+ * alpha и хэш поз — его данные); окно только копит счётчики и выдаёт сводку
+ * при уничтожении. */
+typedef struct vf_frame_log {
+    uint64_t frame;
+    int32_t present_mode;
+    uint32_t bank;
+    uint64_t value;
+    uint32_t gen_bind, gen_submit;
+    int32_t ordered;
+    int32_t march;            /* кадр записал проходы марчинга (0/1) */
+    float prep_ms, fence_ms, acq_ms, rec_ms, sub_ms, pres_ms, ivl_ms;
+} vf_frame_log;
+
+int vf_view_frame_log(const vf_view *v, vf_frame_log *out);
+
 void vf_view_draw_lines(vf_view *v, int32_t lines, const float *model, const float *tint);
 void vf_view_end(vf_view *v);
 /* Реальная работа последнего кадра, мс: запись команд и submit (CPU-часть
