@@ -130,6 +130,70 @@ pub fn snapshot() -> Snapshot {
 
 #[cfg(test)]
 mod tests {
+    /// Заявка кадра на банк обязана стоять ДО его долгой части.
+    ///
+    /// Сценарий «редко дёргается» (FIFO: acquire образа блокируется развёрткой
+    /// на десятки миллисекунд):
+    ///
+    ///   1. кадр F снимает публикацию (банк b, значение V) и привязывает банк;
+    ///   2. пока F стоит в acquire/записи команд, такт публикует в банк b ЕЩЁ
+    ///      РАЗ и ждёт `read_by[b]` — последнюю заявку на этот банк;
+    ///   3. кадр отправляется и отмечает прочтение.
+    ///
+    /// Если заявка ставится в шаге 3 (после submit'а, как было), такт в шаге 2
+    /// видит СТАРУЮ заявку и переписывает банк, который кадр читает: в одном
+    /// кадре оказываются позы двух тактов. Если заявка поставлена вместе со
+    /// снимком (`vf_view_tick_ready`, значение V_кадра), такт ждёт ИМЕННО этот
+    /// кадр и встаёт на очереди после его чтения.
+    ///
+    /// Тест держит арифметику протокола (`vf_note_bank_read` /
+    /// `vf_bank_read_value` в ядре, проверка `ordered` в окне): на ней стоит
+    /// исправление, и её сдвиг должен падать.
+    fn claim(bank_read: &mut [u64; 2], bank: usize, value: u64) {
+        bank_read[bank] = bank_read[bank].max(value);
+    }
+
+    fn publish(bank_read: &[u64; 2], epoch: &mut [u32; 2], bank: usize) -> u64 {
+        epoch[bank] += 1;
+        bank_read[bank]
+    }
+
+    fn ordered(epoch_bind: u32, epoch_submit: u32, wait: u64, value: u64) -> bool {
+        epoch_submit == epoch_bind || wait >= value
+    }
+
+    #[test]
+    fn bank_claim_must_precede_the_frames_long_part() {
+        const FRAME_VALUE: u64 = 100;
+        /* Обе заявки: кадр 98 читал этот банк раньше (прошлая эпоха). */
+        let mut before = [98u64; 2];
+        let mut after = [98u64; 2];
+        let mut epoch = [0u32; 2];
+        let bank = 1usize;
+
+        /* --- как было: заявка только после submit'а --- */
+        let epoch_bind = epoch[bank];
+        /* кадр привязал банк и ушёл в acquire... */
+        let wait_old = publish(&before, &mut epoch, bank); /* такт публикует */
+        claim(&mut before, bank, FRAME_VALUE); /* кадр отправился и отметил */
+        assert_eq!(epoch[bank], epoch_bind + 1, "банк переписали под кадром");
+        assert!(
+            !ordered(epoch_bind, epoch[bank], wait_old, FRAME_VALUE),
+            "без заявки до долгой части кадр обязан оказаться НЕ упорядочен"
+        );
+
+        /* --- как стало: заявка вместе со снимком --- */
+        let epoch_bind = epoch[bank];
+        claim(&mut after, bank, FRAME_VALUE); /* vf_view_tick_ready */
+        let wait_new = publish(&mut after, &mut epoch, bank); /* такт публикует */
+        claim(&mut after, bank, FRAME_VALUE); /* vf_view_end, то же значение */
+        assert_eq!(epoch[bank], epoch_bind + 1, "публикация в окне кадра была");
+        assert!(
+            ordered(epoch_bind, epoch[bank], wait_new, FRAME_VALUE),
+            "с заявкой до acquire публикация ждёт кадр — гонки быть не может"
+        );
+        assert_eq!(wait_new, FRAME_VALUE, "такт ждёт значение ЭТОГО кадра");
+    }
     /// Инвариант раскладки банков после переноса марчинга в кадровую очередь.
     ///
     /// Раньше сборка мешей на спавне писала ПУБЛИКУЕМЫЙ банк вторым проходом

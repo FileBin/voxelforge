@@ -167,6 +167,9 @@ unsafe extern "C" {
     pub fn vf_ctx_semaphore(c: *mut c_void, stream: u32) -> *mut c_void;
     pub fn vf_note_bank_read(c: *mut c_void, bank: u32, frame_value: u64);
     pub fn vf_bank_read_value(c: *mut c_void, bank: u32) -> u64;
+    /// Публикация в банк отправлена: (банк, чего ждёт её submit от кадрового
+    /// таймлайна). Кадр по этой паре видит, переписали ли его банк под чтением.
+    pub fn vf_note_bank_publish(c: *mut c_void, bank: u32, frame_wait: u64);
     pub fn vf_queue_info(
         c: *mut c_void,
         gfx_family: *mut u32,
@@ -3135,6 +3138,11 @@ impl GpuSim {
                     value: read_by,
                 });
             }
+            /* Публикация уходит в банк `bank`, и её submit ждёт `read_by`
+             * (0 — не ждал ничего). По этой паре кадр видит опасный случай:
+             * поколение банка выросло под кадром, а ожидание меньше его
+             * значения — запись не упорядочена после чтения (см. vf_view_end). */
+            unsafe { vf_note_bank_publish(self.ctx, bank as u32, read_by) };
         }
 
         let mut keep: Vec<Vec<*mut c_void>> = steps.iter().map(|s| s.bufs.clone()).collect();

@@ -105,6 +105,11 @@ struct vf_ctx {
     float prio_tick;
     /* Значение кадрового таймлайна, дочитавшего банк b (см. vf_note_bank_read). */
     uint64_t bank_read[VF_BANKS];
+    /* Публикации в банк b: сколько их было (поколение) и чего ждала последняя.
+     * Нужны кадру, чтобы увидеть «мой банк переписали под чтением»: см.
+     * vf_note_bank_publish. */
+    uint32_t bank_gen[VF_BANKS];
+    uint64_t bank_pub_wait[VF_BANKS];
     /* Потоки submit'ов: VF_TICK — физика, VF_FRAME — кадр. У каждого свой
      * пул команд, кольцо fence'ов, таймлайн и пул дескрипторов: два потока
      * пишут их из разных потоков CPU. */
@@ -1525,6 +1530,36 @@ void vf_note_bank_read(vf_ctx *c, uint32_t bank, uint64_t frame_value) {
 uint64_t vf_bank_read_value(vf_ctx *c, uint32_t bank) {
     if (!c || bank >= VF_BANKS) return 0;
     return c->bank_read[bank];
+}
+
+void vf_note_bank_publish(vf_ctx *c, uint32_t bank, uint64_t frame_wait) {
+    if (!c || bank >= VF_BANKS) return;
+    pthread_mutex_lock(&c->lock);
+    c->bank_gen[bank]++;
+    c->bank_pub_wait[bank] = frame_wait;
+    pthread_mutex_unlock(&c->lock);
+}
+
+void vf_bank_publish_state(vf_ctx *c, uint32_t bank, uint32_t *gen, uint64_t *wait) {
+    uint32_t g = 0;
+    uint64_t w = 0;
+    if (c && bank < VF_BANKS) {
+        pthread_mutex_lock(&c->lock);
+        g = c->bank_gen[bank];
+        w = c->bank_pub_wait[bank];
+        pthread_mutex_unlock(&c->lock);
+    }
+    if (gen) *gen = g;
+    if (wait) *wait = w;
+}
+
+void vf_bank_forget_claims(vf_ctx *c, uint64_t value) {
+    if (!c) return;
+    pthread_mutex_lock(&c->lock);
+    for (uint32_t b = 0; b < VF_BANKS; b++) {
+        if (c->bank_read[b] > value) c->bank_read[b] = value;
+    }
+    pthread_mutex_unlock(&c->lock);
 }
 
 /* Дождаться submit'а потока, отправленного `back` назад (0 — последний). */
