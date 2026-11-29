@@ -197,6 +197,8 @@ pub enum Despawn {
     Sleep,
     /// Вытеснено пулом снарядов (живых больше MAX_BULLETS).
     Evicted,
+    /// Убрано вручную (`Live::despawn_manual`): пробы и тесты.
+    Manual,
 }
 
 impl Despawn {
@@ -206,6 +208,7 @@ impl Despawn {
             Despawn::Ttl => "истёк TTL снаряда",
             Despawn::Sleep => "уснуло",
             Despawn::Evicted => "вытеснено пулом снарядов",
+            Despawn::Manual => "убрано вручную",
         }
     }
 }
@@ -790,6 +793,8 @@ pub struct Live {
     pub despawn_ttl: usize,
     pub despawn_sleep: usize,
     pub despawn_evicted: usize,
+    /// Убрано вручную (`despawn_manual`).
+    pub despawn_manual: usize,
     /// Одноразовое предупреждение о потолке SDF-контактов (см. `SDF_BODY_WARN`).
     sdf_warned: bool,
     /// Деление РАСКЛАДОК по компонентам поля родителя: сколько раз сработало
@@ -1004,6 +1009,7 @@ impl Live {
             despawn_ttl: 0,
             despawn_sleep: 0,
             despawn_evicted: 0,
+            despawn_manual: 0,
             sdf_warned: false,
             split_parts_events: 0,
             split_parts_extra: 0,
@@ -1479,13 +1485,82 @@ impl Live {
     }
 
     /// Свободных слотов в ёмкости: мёртвые слоты плюс ещё не занятая часть.
+    ///
+    /// Счёт — ОТ ЖИВЫХ, а не от `free_list.len()`: свободен любой мёртвый слот,
+    /// а не только тот, что уже лёг в список. Прежняя формула
+    /// `free_list.len() + (MAX_BODIES - bodies.len())` считала один и тот же
+    /// слот дважды, как только в списке оказывался повтор или живой слот
+    /// (наблюдали 557 при потолке 512).
     pub fn free_slots(&self) -> usize {
-        self.free_list.len() + (MAX_BODIES - self.bodies.len())
+        /* Потолок — `MAX_BODIES`; больше него `bodies` не растёт (`free_slot`
+         * отказывает). Если это всё-таки случилось, вычитать без проверки
+         * нельзя: в debug это паника, в release — мусорное число из минуса. */
+        if self.bodies.len() > MAX_BODIES {
+            eprintln!(
+                "[capacity] ИНВАРИАНТА: тел {} больше потолка {MAX_BODIES} — свободных слотов 0",
+                self.bodies.len()
+            );
+            return 0;
+        }
+        MAX_BODIES - self.alive_count()
+    }
+
+    /// ЕДИНСТВЕННАЯ точка возврата слота в `free_list`.
+    ///
+    /// Слот освобождается ровно один раз и только мёртвый. Живой слот в
+    /// списке — это не «лишняя запись», а занятый слот, который следующий
+    /// спавн примет за свободный: два тела в одном слоте, второе перезапишет
+    /// теты/поле/меш первого. Поэтому повтор и живой слот — ошибка, а не
+    /// повод молча выбросить запись.
+    fn release_slot(&mut self, slot: usize, why: &str) {
+        if slot >= self.bodies.len() {
+            debug_assert!(
+                false,
+                "release_slot({slot}) [{why}]: слот вне bodies (их {})",
+                self.bodies.len()
+            );
+            return;
+        }
+        if self.bodies[slot].alive {
+            debug_assert!(false, "release_slot({slot}) [{why}]: слот ЖИВОЙ — в free-list нельзя");
+            return;
+        }
+        if self.free_list.contains(&slot) {
+            debug_assert!(false, "release_slot({slot}) [{why}]: слот уже в free-list");
+            return;
+        }
+        self.free_list.push(slot);
+    }
+
+    /// Список свободных слотов как есть (диагностика и тесты целостности).
+    pub fn free_list(&self) -> &[usize] {
+        &self.free_list
+    }
+
+    /// Все нарушения целостности списка свободных слотов. Пусто — инварианты
+    /// целы (см. `slots::check`). Числа берутся из живого состояния, поэтому
+    /// проверку можно звать после любого шага мира.
+    pub fn slot_faults(&self) -> Vec<crate::slots::Fault> {
+        crate::slots::check(
+            &self.bodies[..],
+            &self.free_list,
+            MAX_BODIES,
+            self.free_slots(),
+        )
     }
 
     /// Сколько слотов мир освободил деспавном за прогон.
     pub fn despawned(&self) -> usize {
         self.despawn_bounds + self.despawn_ttl + self.despawn_sleep + self.despawn_evicted
+            + self.despawn_manual
+    }
+
+    /// Убрать тело вручную (пробы и тесты): тот же путь, что у отсечения —
+    /// ровно одно освобождение слота. Возвращает, было ли что убирать.
+    pub fn despawn_manual(&mut self, slot: usize) -> bool {
+        let was = slot < self.bodies.len() && self.bodies[slot].alive;
+        self.despawn(slot, Despawn::Manual);
+        was
     }
 
     fn log_capacity(&self, msg: &str) {
@@ -1545,13 +1620,17 @@ impl Live {
     }
 
     fn free_slot(&mut self) -> Option<usize> {
-        /* Free-list: слоты, освобождённые деспавном. Проверяем `alive` на
-         * случай, если слот успели занять другим путём — тогда он просто
-         * выбрасывается из списка. */
+        /* Free-list: слоты, освобождённые деспавном (единственная точка
+         * возврата — `release_slot`). Проверка `alive` ниже — ПОСЛЕДНЯЯ линия
+         * обороны: живой слот в списке означает, что учёт уже сломан, и брать
+         * его нельзя ни при каких условиях. Молча выбросить такую запись —
+         * меньшее зло, чем два тела в одном слоте, но само попадание живого
+         * слота в список ловит `slot_faults()` (см. `slots::check`). */
         while let Some(slot) = self.free_list.pop() {
             if slot < self.bodies.len() && !self.bodies[slot].alive {
                 return Some(slot);
             }
+            debug_assert!(false, "free_slot: слот {slot} в free-list непригоден (жив или вне bodies)");
         }
         if self.bodies.len() < MAX_BODIES {
             let _ = Body::new([0.0, -400.0, 0.0], [0.0; 3], 1.0, 0.05);
@@ -2394,7 +2473,13 @@ impl Live {
             /* Пул тетов: без бюджета спавн осколков молча вытесняет геометрию
              * целых тел из общего буфера (`MAX_POOL_TETS`). */
             if b.tets.len() > pool_left {
-                self.free_list.push(slot);
+                /* Слот, взятый под осколок, возвращается в список. НО у k == 0
+                 * это слот РОДИТЕЛЯ (`slot == ti`), а родитель жив и остаётся
+                 * в мире: раскол просто отменяется. Раньше сюда попадал живой
+                 * слот — и следующий спавн мог занять занятый слот. */
+                if slot != ti {
+                    self.release_slot(slot, "отказ осколка по пулу тетов");
+                }
                 self.refused += 1;
                 eprintln!(
                     "[capacity] пул тетов исчерпан: осколок на {} тетов не влез (свободно {}), слотов {}",
@@ -2642,11 +2727,13 @@ impl Live {
             Despawn::Ttl => self.despawn_ttl += 1,
             Despawn::Sleep => self.despawn_sleep += 1,
             Despawn::Evicted => self.despawn_evicted += 1,
+            Despawn::Manual => self.despawn_manual += 1,
         }
         self.bodies[slot].alive = false;
         /* Слот возвращается в free-list: следующий спавн заберёт его, а не
-         * будет искать «первое мёртвое» линейным проходом. */
-        self.free_list.push(slot);
+         * будет искать «первое мёртвое» линейным проходом. Возврат — через
+         * `release_slot`, чтобы освобождение оставалось в одном месте. */
+        self.release_slot(slot, "деспавн");
         self.bullets.retain(|&s| s != slot);
         self.log_capacity(&format!(
             "деспавн слота {slot} (id {}): {}",
@@ -2712,7 +2799,7 @@ impl Live {
          * сообщается, а не «мир молча перестал стрелять». */
         let ball_tets = TetBody::ball([0.0, 0.0, 0.0], 0.14, 0).tets.len();
         if self.tets_in_use() + ball_tets > self.gpu.tets_capacity() {
-            self.free_list.push(slot);
+            self.release_slot(slot, "отказ снаряда по пулу тетов");
             self.refused += 1;
             eprintln!(
                 "[capacity] пул тетов исчерпан: {} + {} > {} — снаряд не создан",
@@ -2858,6 +2945,7 @@ impl Live {
         self.despawn_ttl = 0;
         self.despawn_sleep = 0;
         self.despawn_evicted = 0;
+        self.despawn_manual = 0;
         self.split_parts_events = 0;
         self.split_parts_extra = 0;
         self.split_parts_skipped = 0;
