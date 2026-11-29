@@ -98,6 +98,13 @@ unsafe extern "C" {
     fn vf_view_timelines(v: *mut c_void, tick_sem: *mut c_void, frame_sem: *mut c_void);
     fn vf_view_tick_ready(v: *mut c_void, value: u64, bank: u32);
     fn vf_view_poll(v: *mut c_void, input: *mut VfInput) -> i32;
+    /// Применить изменение размера окна (пересоздать swapchain). Звать ДО
+    /// `vf_view_camera`: проекция считается от `vf_view_extent`, а он после
+    /// этого вызова уже новый. 0 — кадра нет (окно 0×0, свёрнуто).
+    fn vf_view_resize(v: *mut c_void) -> i32;
+    /// Размер образа (swapchain) в пикселях: 0 — образа нет. От него считается
+    /// отношение сторон проекции; окно может отличаться (драйвер зажимает).
+    fn vf_view_extent(v: *mut c_void, w: *mut u32, h: *mut u32);
     fn vf_view_camera(v: *mut c_void, vp: *const f32, eye: *const f32, near_m: f32, far_m: f32);
     fn vf_view_add_lines(v: *mut c_void, pts: *const f32, n_lines: u32) -> i32;
     /// GPU-меш: хэндлы буферов банка приходят на КАЖДЫЙ кадр (окно их не
@@ -1497,6 +1504,8 @@ fn main() {
     let mut no_shape_max = 0u32;
     let mut no_shape_all = 0u32;
     let mut last_tick_no = 0u64;
+    /* Последний размер образа, для которого печаталась строка «экран» */
+    let mut last_screen: (u32, u32) = (0, 0);
     // Последний отправленный в такт итог частот: шлём только на смене окна.
     let mut sent_rates = RatesOut::default();
     let mut frame_ms: f32;
@@ -1547,6 +1556,17 @@ fn main() {
         }
         if alive == 0 {
             break;
+        }
+        /* РЕСАЙЗ — до расчёта проекции и до vf_view_begin. Событие окна уже
+         * прочитано в poll, но настоящий размер знает поверхность: здесь окно
+         * пересоздаёт swapchain один раз на каждое изменение размера.
+         * Порядок важен: проекция считается от vf_view_extent, и если бы
+         * пересоздание шло в begin (после матрицы), этот кадр собрался бы со
+         * старым отношением сторон при новом viewport — рывок растяжения.
+         * 0 — окна нет (свёрнуто в 0×0): кадр пропускается, окно живо. */
+        let drawable = unsafe { vf_view_resize(view) } != 0;
+        if !drawable {
+            std::thread::sleep(std::time::Duration::from_millis(8));
         }
         if split_log_on && SPLIT_LOG_INT.load(std::sync::atomic::Ordering::SeqCst) {
             println!("[split] Ctrl+C: завершаю прогон, сводка журнала — на выходе");
@@ -1769,11 +1789,27 @@ fn main() {
         }
 
         // кадр
-        let aspect = if input.height > 0 {
-            input.width as f32 / input.height as f32
+        /* Отношение сторон — от РАЗМЕРА ОБРАЗА, а не от размера окна: viewport
+         * и render area в окне заданы extent'ом swapchain, и проекция обязана
+         * идти с ним в ногу. На HiDPI и при зажатом драйвером размере окно и
+         * образ расходятся — по окну картинка была бы растянута. Образа нет
+         * (0×0, свёрнуто) — берём окно, чтобы матрица осталась осмысленной. */
+        let (mut sw, mut sh) = (0u32, 0u32);
+        unsafe { vf_view_extent(view, &mut sw, &mut sh) };
+        let (aw, ah) = if sw > 0 && sh > 0 {
+            (sw, sh)
         } else {
-            1.6
+            (input.width, input.height)
         };
+        let aspect = if ah > 0 { aw as f32 / ah as f32 } else { 1.6 };
+        /* Строка «экран» — раз на смену размера образа: проба
+         * scripts/validation-resize.sh по ней проверяет, что матрица проекции
+         * действительно пересчитана под НОВОЕ отношение сторон (а не осталась
+         * от прежнего окна — иначе объекты растянуты). */
+        if (aw, ah) != last_screen {
+            last_screen = (aw, ah);
+            println!("[live] экран: {aw}x{ah}, аспект {aspect:.6}");
+        }
         let proj = persp(1.05, aspect, near, far);
         let target = [
             eye[0] + cam.forward()[0],

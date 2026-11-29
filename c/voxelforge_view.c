@@ -71,6 +71,29 @@ struct vf_view {
     int present_mode; /* выбранный VkPresentModeKHR — окну и приложению */
     VkExtent2D extent;
 
+    /* --- РЕСАЙЗ ОКНА ------------------------------------------------------
+     * Размер окна меняется асинхронно с кадром (Wayland присылает configure,
+     * SDL — PIXEL_SIZE_CHANGED), а образ swapchain создаётся под конкретный
+     * размер. Пока swapchain не пересоздан, композитор растягивает старый
+     * образ на новое окно — это и есть «картинка прежнего разрешения».
+     * Флаг ставят события окна; пересоздание делает vf_view_begin ДО ожидания
+     * fence и acquire (см. recreate_swapchain). */
+    int resize_pending;
+    /* 1 — swapchain вышел из строя: окно нулевого размера (свёрнуто/схлопнуто)
+     * или создание нового не удалось. Кадр пропускается до следующего размера:
+     * образов 0×0 не бывает, и acquire на VK_NULL_HANDLE — это падение. */
+    int sc_stale;
+    uint32_t sc_ood, sc_subopt;      /* acquire/present сказали «устарел» */
+    uint32_t resizes, resize_fail;   /* пересозданий удачных / с отказом */
+    uint32_t frames_skipped;         /* кадров без образа (0×0 или ошибка) */
+    uint32_t frames_presented;       /* кадров реально показано (для пробы) */
+    uint32_t sc_created, sc_destroyed; /* баланс: создано/уничтожено swapchain */
+    /* VF_RESIZE_TEST="800x600,1280x720,..." — проба: окно меняет размер по
+     * кадрам, чтобы путь «событие → пересоздание swapchain» отработал сам,
+     * без рук. rt_every — кадров между ресайзами (VF_RESIZE_EVERY). */
+    uint32_t rt_w[16], rt_h[16];
+    int rt_n, rt_i, rt_tick, rt_every, rt_frame;
+
     /* Глубина — СВОЯ на образ swapchain: с двумя кадрами в полёте общий буфер
      * глубины читал бы кадр N+1, пока кадр N ещё в него пишет. */
     VkImage depth_img[MAX_SWAP];
@@ -650,7 +673,23 @@ static int make_swapchain(vf_view *v) {
     if (fmt_n > MAX_SWAP * 4) fmt_n = MAX_SWAP * 4;
     vkGetPhysicalDeviceSurfaceFormatsKHR(v->phys, v->surf, &fmt_n, fmts);
     VkSurfaceFormatKHR pick = fmts[0];
-    for (uint32_t i = 0; i < fmt_n; i++) {
+    int picked = 0;
+    /* Формат держим ОДИН на всё время жизни окна: render pass и конвейеры
+     * создаются под него, и смена формата на ресайзе потребовала бы их
+     * пересоздания. На практике набор форматов поверхности не меняется, но
+     * проверка стоит копейки. */
+    if (!fmt_n) {
+        fprintf(stderr, "[view] swapchain: у поверхности нет форматов\n");
+        return 0;
+    }
+    for (uint32_t i = 0; i < fmt_n && v->sc_fmt != VK_FORMAT_UNDEFINED; i++) {
+        if (fmts[i].format == v->sc_fmt) {
+            pick = fmts[i];
+            picked = 1;
+            break;
+        }
+    }
+    for (uint32_t i = 0; i < fmt_n && !picked; i++) {
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM &&
             fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
             pick = fmts[i];
@@ -659,13 +698,13 @@ static int make_swapchain(vf_view *v) {
     }
     v->sc_fmt = pick.format;
 
-    if (caps.currentExtent.width != 0xFFFFFFFF) {
-        v->extent = caps.currentExtent;
-    } else {
-        int w = 0, h = 0;
-        SDL_GetWindowSizeInPixels(v->win, &w, &h);
-        v->extent.width = (uint32_t)w;
-        v->extent.height = (uint32_t)h;
+    /* Размер задаёт ВЫЗЫВАЮЩИЙ (surface_extent) — один источник правды:
+     * make_swapchain не должен «поправить» extent иначе, чем его уже знает
+     * рендер-проход (framebuffers, viewport, камера). */
+    if (v->extent.width == 0 || v->extent.height == 0) {
+        fprintf(stderr, "[view] swapchain: размер %ux%u недопустим\n",
+                v->extent.width, v->extent.height);
+        return 0;
     }
 
     /* Минимальное число образов, которое даёт драйвер. Меньше нельзя —
@@ -728,13 +767,30 @@ static int make_swapchain(vf_view *v) {
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     ci.presentMode = pm;
     ci.clipped = VK_TRUE;
-    if (!ok(vkCreateSwapchainKHR(v->dev, &ci, NULL, &v->sc), "swapchain")) return 0;
-    fprintf(stderr, "[view] swapchain: %u образов, режим %s\n", want, pm_name);
+    VkResult scr = vkCreateSwapchainKHR(v->dev, &ci, NULL, &v->sc);
+    if (!ok(scr, "swapchain")) {
+        /* OUT_OF_DATE здесь — окно успело измениться между опросом
+         * возможностей и созданием: это не порча, следующий кадр попробует
+         * снова. Остальные коды — настоящая ошибка. */
+        v->sc = VK_NULL_HANDLE;
+        return 0;
+    }
+    fprintf(stderr, "[view] swapchain: %ux%u, %u образов, режим %s\n",
+            v->extent.width, v->extent.height, want, pm_name);
+    v->sc_created++;
 
     v->sc_n = 0;
-    vkGetSwapchainImagesKHR(v->dev, v->sc, &v->sc_n, NULL);
-    if (v->sc_n > MAX_SWAP) v->sc_n = MAX_SWAP;
-    vkGetSwapchainImagesKHR(v->dev, v->sc, &v->sc_n, v->sc_img);
+    if (vkGetSwapchainImagesKHR(v->dev, v->sc, &v->sc_n, NULL) != VK_SUCCESS || !v->sc_n) {
+        fprintf(stderr, "[view] swapchain: образов не получено\n");
+        return 0;
+    }
+    if (v->sc_n > MAX_SWAP) {
+        fprintf(stderr, "[view] swapchain: образов %u > %d, лишние не видны\n",
+                v->sc_n, MAX_SWAP);
+        v->sc_n = MAX_SWAP;
+    }
+    if (vkGetSwapchainImagesKHR(v->dev, v->sc, &v->sc_n, v->sc_img) != VK_SUCCESS) return 0;
+    for (uint32_t i = 0; i < v->sc_n; i++) v->sc_view[i] = VK_NULL_HANDLE;
     for (uint32_t i = 0; i < v->sc_n; i++) {
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = v->sc_img[i];
@@ -749,7 +805,13 @@ static int make_swapchain(vf_view *v) {
 }
 
 static void drop_swapchain(vf_view *v) {
-    for (uint32_t i = 0; i < v->fb_count; i++) vkDestroyFramebuffer(v->dev, v->fb[i], NULL);
+    /* Порядок — обратный созданию: framebuffers держат вьюхи, вьюхи держат
+     * образы. Снять в другом порядке значит оставить в объекте висячие
+     * дескрипторы (валидация: VUID-vkDestroyImageView-image-01232 и т. п.). */
+    for (uint32_t i = 0; i < v->fb_count; i++) {
+        vkDestroyFramebuffer(v->dev, v->fb[i], NULL);
+        v->fb[i] = VK_NULL_HANDLE;
+    }
     v->fb_count = 0;
     for (uint32_t i = 0; i < MAX_SWAP; i++) {
         if (v->depth_view[i]) vkDestroyImageView(v->dev, v->depth_view[i], NULL);
@@ -759,10 +821,136 @@ static void drop_swapchain(vf_view *v) {
         v->depth_img[i] = VK_NULL_HANDLE;
         v->depth_mem[i] = VK_NULL_HANDLE;
     }
-    for (uint32_t i = 0; i < v->sc_n; i++) vkDestroyImageView(v->dev, v->sc_view[i], NULL);
+    for (uint32_t i = 0; i < v->sc_n; i++) {
+        if (v->sc_view[i]) vkDestroyImageView(v->dev, v->sc_view[i], NULL);
+        v->sc_view[i] = VK_NULL_HANDLE;
+    }
     v->sc_n = 0;
-    if (v->sc) vkDestroySwapchainKHR(v->dev, v->sc, NULL);
+    if (v->sc) {
+        vkDestroySwapchainKHR(v->dev, v->sc, NULL);
+        v->sc_destroyed++;
+    }
     v->sc = VK_NULL_HANDLE;
+}
+
+/* ---- РЕСАЙЗ ОКНА ------------------------------------------------------- */
+
+/* Размер образа под текущее состояние окна. 1 — размер годен, 0 — окно
+ * нулевого размера (свёрнуто/схлопнуто) или возможностей поверхности не
+ * получить: swapchain в таком состоянии НЕ создаётся, кадр пропускается.
+ *
+ * caps.currentExtent == 0xFFFFFFFF значит «размер диктует приложение» — берём
+ * окно в ПИКСЕЛЯХ (на HiDPI логический и пиксельный размеры расходятся, а
+ * imageExtent задан в пикселях). Если драйвер задал currentExtent сам
+ * (фуллскрин, фиксированный вывод), спорить с ним нельзя — берём его. */
+static int surface_extent(vf_view *v, VkExtent2D *out) {
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(v->phys, v->surf, &caps) != VK_SUCCESS)
+        return 0;
+    VkExtent2D e;
+    if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.height != 0xFFFFFFFFu) {
+        e = caps.currentExtent;
+    } else {
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(v->win, &w, &h);
+        if (w <= 0 || h <= 0) return 0; /* свёрнуто: extent 0×0 */
+        e.width = (uint32_t)w;
+        e.height = (uint32_t)h;
+    }
+    if (e.width == 0 || e.height == 0) return 0;
+    /* Границы драйвера: imageExtent вне min/maxImageExtent — это VUID и отказ
+     * создания. currentExtent драйвер держит в границах сам, но кламп одинаков
+     * для обоих путей и стоит копейки. */
+    if (e.width < caps.minImageExtent.width) e.width = caps.minImageExtent.width;
+    if (e.height < caps.minImageExtent.height) e.height = caps.minImageExtent.height;
+    if (caps.maxImageExtent.width && e.width > caps.maxImageExtent.width)
+        e.width = caps.maxImageExtent.width;
+    if (caps.maxImageExtent.height && e.height > caps.maxImageExtent.height)
+        e.height = caps.maxImageExtent.height;
+    if (e.width == 0 || e.height == 0) return 0;
+    *out = e;
+    return 1;
+}
+
+/* 1 — swapchain есть и его размер совпадает с текущим размером поверхности. */
+static int swapchain_size_ok(vf_view *v) {
+    if (!v->sc || v->sc_stale) return 0;
+    VkExtent2D e;
+    if (!surface_extent(v, &e)) return 0;
+    return e.width == v->extent.width && e.height == v->extent.height;
+}
+
+/* Бинарные семафоры «образ готов к показу» — свои на индекс образа (см.
+ * vf_view_end). При пересоздании swapchain их состояние НЕИЗВЕСТНО: если показ
+ * вернул OUT_OF_DATE, он мог не съесть ожидание, и семафор остался взведённым.
+ * Подать взведённый бинарный семафор в submit — нарушение (VUID-vkQueueSubmit-
+ * pSignalSemaphores-00066 и «semaphore already signaled»), поэтому набор
+ * создаётся заново: новый семафор заведомо не взведён. Стоит это 8
+ * vkCreateSemaphore на ресайз — дешевле, чем ловить это руками. */
+static int remake_image_semaphores(vf_view *v) {
+    VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (uint32_t i = 0; i < MAX_SWAP; i++) {
+        if (v->sem_done_img[i]) vkDestroySemaphore(v->dev, v->sem_done_img[i], NULL);
+        v->sem_done_img[i] = VK_NULL_HANDLE;
+        if (vkCreateSemaphore(v->dev, &si, NULL, &v->sem_done_img[i]) != VK_SUCCESS) {
+            fprintf(stderr, "[view] ресайз: семафоры образов не созданы — кадр пропущен\n");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Пересоздать swapchain под текущий размер окна.
+ *
+ * Всё, что от него зависит (образы, вьюхи, буферы глубины, framebuffers),
+ * снимается и создаётся заново. Физика, меши, конвейеры и render pass НЕ
+ * трогаются: формат поверхности постоянен (см. make_swapchain), поэтому
+ * пересоздавать pass не нужно.
+ *
+ * 1 — swapchain готов (пересоздан или уже нужного размера);
+ * 0 — кадра в этом состоянии не будет (0×0 или ошибка создания): окно живо,
+ *     счётчик отказов/пропусков растёт, следующий размер попробует снова. */
+static int recreate_swapchain(vf_view *v) {
+    VkExtent2D ne;
+    v->resize_pending = 0;
+    if (!surface_extent(v, &ne)) {
+        v->sc_stale = 1;
+        return 0;
+    }
+    if (v->sc && !v->sc_stale && ne.width == v->extent.width && ne.height == v->extent.height) {
+        /* Размер тот же И swapchain не помечен устаревшим — делать нечего.
+         * Проверка `!sc_stale` обязательна: показ/получение образа могут
+         * вернуть OUT_OF_DATE и при НЕИЗМЕННОМ размере (композитор перезапустил
+         * поверхность, сменил трансформ). Тогда swapchain негоден, и «размер
+         * совпал» — не повод его оставить. */
+        return 1;
+    }
+    /* Кадры в полёте (слот N-1) ещё читают старые образы и глубину: сначала
+     * тишина на устройстве, потом снятие. Без этого — обращение к
+     * уничтоженным VkImageView из записанного command buffer. */
+    vf_idle(v->core);
+    drop_swapchain(v);
+    if (!remake_image_semaphores(v)) {
+        v->sc_stale = 1;
+        return 0;
+    }
+    v->extent = ne;
+    if (!make_swapchain(v) || !make_depth(v) || !make_framebuffers(v)) {
+        /* Полусозданное снимаем сразу: иначе образы/память утекут, а кадр
+         * всё равно не нарисуется. */
+        if (v->sc) vf_idle(v->core);
+        drop_swapchain(v);
+        v->sc_stale = 1;
+        v->resize_fail++;
+        fprintf(stderr, "[view] ресайз %ux%u: swapchain не создан — кадр пропущен\n",
+                ne.width, ne.height);
+        return 0;
+    }
+    v->sc_stale = 0;
+    v->resizes++;
+    fprintf(stderr, "[view] ресайз: %ux%u, образов %u (показано кадров до него %u)\n",
+            ne.width, ne.height, v->sc_n, v->frames_presented);
+    return 1;
 }
 
 vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *title,
@@ -798,6 +986,40 @@ vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *tit
         free(v);
         return st(2, "SDL_CreateWindow failed");
     }
+
+    /* ПРОБА РЕСАЙЗА (headless): VF_RESIZE_TEST="800x600,1280x720,640x480".
+     * Окно меняет размер по кадрам само — так путь «событие окна → пересоздание
+     * swapchain → новый viewport и аспект» проходит без рук и без дисплея.
+     * Размер задаётся ЛОГИЧЕСКИЙ (SDL_SetWindowSize), пиксельный приходит
+     * событием — ровно как при ручном ресайзе. Интервал между размерами —
+     * VF_RESIZE_EVERY кадров (по умолчанию 4). */
+    {
+        const char *rt = getenv("VF_RESIZE_TEST");
+        if (rt && *rt) {
+            const char *p = rt;
+            while (*p && v->rt_n < (int)(sizeof(v->rt_w) / sizeof(v->rt_w[0]))) {
+                unsigned rw = 0, rh = 0;
+                if (sscanf(p, "%ux%u", &rw, &rh) != 2) break;
+                if (rw && rh && rw <= 16384 && rh <= 16384) {
+                    v->rt_w[v->rt_n] = rw;
+                    v->rt_h[v->rt_n] = rh;
+                    v->rt_n++;
+                }
+                p = strchr(p, ',');
+                if (!p) break;
+                p++;
+            }
+            v->rt_every = 4;
+            const char *ev = getenv("VF_RESIZE_EVERY");
+            if (ev) {
+                int n = atoi(ev);
+                if (n > 0) v->rt_every = n;
+            }
+            if (v->rt_n)
+                fprintf(stderr, "[view] resize-test: %d размеров, по %d кадров\n",
+                        v->rt_n, v->rt_every);
+        }
+    }
     if (!SDL_Vulkan_CreateSurface(v->win, v->inst, NULL, &v->surf)) {
         fprintf(stderr, "[view] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
         return st(4, "surface failed");
@@ -813,6 +1035,14 @@ vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *tit
         return st(5, "queue family cannot present");
     }
 
+    /* Размер образа — по реальному размеру окна: на HiDPI он в ПИКСЕЛЯХ, а не
+     * в точках. Если драйвер диктует размер сам (currentExtent задан), берём
+     * его. Окно может быть ещё не смаплено — тогда падаем на запрошенный
+     * размер, а первый кадр поправит его пересозданием. */
+    if (!surface_extent(v, &v->extent)) {
+        v->extent.width = (uint32_t)(w > 0 ? w : 640);
+        v->extent.height = (uint32_t)(h > 0 ? h : 480);
+    }
     if (!make_swapchain(v)) return st(7, "swapchain");
 
     // дескриптор кадра: 0 — UBO кадра, 1 — буфер тел физики (шаг 1: поза
@@ -1007,6 +1237,32 @@ int vf_view_present_mode(vf_view *v) {
     return v->present_mode == VK_PRESENT_MODE_FIFO_KHR ? 0 : 1;
 }
 
+/* Размер образа, под который построен кадр. Хост считает по нему отношение
+ * сторон: окно и образ не всегда совпадают (драйвер может зажать размер), а
+ * viewport и render area в окне уже равны extent — проекция обязана совпасть с
+ * ними, иначе объекты растянуты. 0 — образа нет. */
+void vf_view_extent(const vf_view *v, uint32_t *w, uint32_t *h) {
+    if (!v || !v->sc) {
+        if (w) *w = 0;
+        if (h) *h = 0;
+        return;
+    }
+    if (w) *w = v->extent.width;
+    if (h) *h = v->extent.height;
+}
+
+/* Применить изменение размера окна НЕМЕДЛЕННО. Хост зовёт это между poll и
+ * расчётом матрицы проекции: к моменту расчёта extent уже новый, и кадр не
+ * получает ни одного «растянутого» промежуточного состояния. vf_view_begin
+ * проверяет размер сам (события и OUT_OF_DATE приходят и мимо хоста), поэтому
+ * вызов здесь — не обязанность, а способ убрать этот один кадр.
+ * 1 — кадр можно рисовать; 0 — образа нет (0×0, свёрнуто/ошибка создания). */
+int vf_view_resize(vf_view *v) {
+    if (!v) return 0;
+    if (!v->resize_pending && swapchain_size_ok(v)) return 1;
+    return recreate_swapchain(v);
+}
+
 /* Запись последнего отправленного кадра (см. vf_frame_log в .h). 1 — запись
  * есть, 0 — лог выключен или кадров ещё не было. */
 int vf_view_frame_log(const vf_view *v, vf_frame_log *out) {
@@ -1044,11 +1300,25 @@ void vf_view_free(vf_view *v) {
             (double)v->fl_pres_max, (double)v->fl_ivl_max);
         fflush(stdout);
     }
+    /* Итог: по нему проба (scripts/validation-resize.sh) и человек видят, что
+     * пересоздание было, что баланс swapchain сходится (создано == уничтожено)
+     * и что кадры после последнего размера реально показывались. Это числа, а
+     * не шум: печатается всегда, одной строкой.
+     * Печатается ПОСЛЕ drop_swapchain — иначе последний swapchain ещё жив и
+     * баланс выглядел бы утечкой. Размер и число образов снимаем заранее. */
+    uint32_t last_w = v->extent.width, last_h = v->extent.height, last_img = v->sc_n;
     for (int i = 0; i < v->n_shapes; i++) {
         free_buffer(v, v->shapes[i].vbuf, v->shapes[i].vmem);
         if (!v->shapes[i].is_lines) free_buffer(v, v->shapes[i].ibuf, v->shapes[i].imem);
     }
     drop_swapchain(v);
+    printf("[view] ресайз-итог: пересоздано %u · отказов %u · OUT_OF_DATE %u · "
+           "SUBOPTIMAL %u · кадров без образа %u · показано кадров %u · "
+           "swapchain создано/уничтожено %u/%u · последний размер %ux%u · образов %u\n",
+           v->resizes, v->resize_fail, v->sc_ood, v->sc_subopt, v->frames_skipped,
+           v->frames_presented, v->sc_created, v->sc_destroyed,
+           last_w, last_h, last_img);
+    fflush(stdout);
     if (v->pipe_mesh) vkDestroyPipeline(v->dev, v->pipe_mesh, NULL);
     if (v->pipe_line) vkDestroyPipeline(v->dev, v->pipe_line, NULL);
     if (v->pipe_ui) vkDestroyPipeline(v->dev, v->pipe_ui, NULL);
@@ -1092,7 +1362,11 @@ int vf_view_poll(vf_view *v, vf_input *in) {
             break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         case SDL_EVENT_WINDOW_RESIZED:
+        /* Развернули из свёрнутого/фуллскрина: размер мог не прийти
+         * отдельным событием, а swapchain за это время протух. */
+        case SDL_EVENT_WINDOW_RESTORED:
             in->resized = 1;
+            v->resize_pending = 1;
             break;
         case SDL_EVENT_MOUSE_MOTION:
             in->dx += e.motion.xrel;
@@ -1151,6 +1425,28 @@ int vf_view_poll(vf_view *v, vf_input *in) {
     SDL_GetWindowSizeInPixels(v->win, &w, &h);
     in->width = (uint32_t)w;
     in->height = (uint32_t)h;
+    /* Проба ресайза: очередной размер — раз в rt_every кадров. Меняем именно
+     * окно, а не extent: проверяется весь путь от SDL-события до нового
+     * swapchain и новой матрицы, а не только функция пересоздания. */
+    if (v->rt_n) {
+        v->rt_frame++;
+        if (v->rt_i < v->rt_n) {
+            if (++v->rt_tick >= v->rt_every) {
+                v->rt_tick = 0;
+                uint32_t nw = v->rt_w[v->rt_i], nh = v->rt_h[v->rt_i];
+                v->rt_i++;
+                if (!SDL_SetWindowSize(v->win, (int)nw, (int)nh))
+                    fprintf(stderr, "[view] resize-test: SDL_SetWindowSize(%ux%u): %s\n",
+                            nw, nh, SDL_GetError());
+                else
+                    fprintf(stderr, "[view] resize-test: кадр %d -> %ux%u\n", v->rt_frame, nw, nh);
+            }
+        } else if (v->rt_i == v->rt_n) {
+            v->rt_i++; /* «все применены» — один раз */
+            fprintf(stderr, "[view] resize-test: все размеры применены (кадр %d)\n",
+                    v->rt_frame);
+        }
+    }
     return in->alive;
 }
 
@@ -1348,9 +1644,30 @@ static VkDescriptorSet dset_fif_of(vf_view *v, int slot) {
 void vf_view_begin(vf_view *v, float r, float g, float b) {
     double t_begin = now_ms();
     int slot = v->fif;
+    /* Кадр не начат, пока не дошли до конца записи: все ранние выходы ниже
+     * (0×0, acquire без образа) обязаны оставить recording == 0, иначе draw
+     * попадёт в command buffer, который никогда не отправят. */
+    v->recording = 0;
     /* Сброс — ДО любых ранних выходов (acquire может не дать образ): иначе
      * «в этом кадре марчинг записан» осталось бы с прошлого кадра. */
     v->mesh_marched = 0;
+    /* РЕСАЙЗ — здесь, до ожидания fence и acquire.
+     *
+     * Событие окна (RESIZED / PIXEL_SIZE_CHANGED / RESTORED) только ставит
+     * флаг: настоящий размер знает поверхность, а не событие. Проверка
+     * `swapchain_size_ok` ловит и случай, когда событие пришло раньше, чем
+     * композитор отдал новый размер, и случай «события не было, а размер
+     * другой». Размер 0×0 — окно свёрнуто: swapchain не создаётся,
+     * кадр пропускается, окно живо и ждёт следующего размера. */
+    if (v->resize_pending || !swapchain_size_ok(v)) {
+        if (!recreate_swapchain(v)) {
+            v->frames_skipped++;
+            /* Проходы марчинга НЕ выбрасываем: они остаются в очереди окна и
+             * уйдут следующим кадром. `mesh_marched` уже 0 — такт не решит,
+             * что поколение прочитано. */
+            return;
+        }
+    }
     /* Поколение банка, который кадр собрался читать: если к submit'у оно
      * выросло — в этот банк успели опубликовать ещё раз ПОД этим кадром
      * (см. vf_view_end: упорядочено ли это ожиданием кадра). */
@@ -1401,16 +1718,44 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
     uint32_t img = 0;
     t = now_ms();
     VkResult ar = vkAcquireNextImageKHR(v->dev, v->sc, UINT64_MAX, v->sem_ready, VK_NULL_HANDLE, &img);
-    if (ar == VK_ERROR_OUT_OF_DATE_KHR || ar == VK_SUBOPTIMAL_KHR) {
-        vkDeviceWaitIdle(v->dev);
-        drop_swapchain(v);
-        make_swapchain(v);
-        make_depth(v);
-        make_framebuffers(v);
+    if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+        /* Размер поменялся между проверкой в начале кадра и acquire: образ не
+         * выдан, семафор НЕ взведён — можно спокойно пересоздать и попробовать
+         * снова. Если и это не вышло (окно успело стать 0×0) — кадра нет. */
+        v->sc_ood++;
+        if (!recreate_swapchain(v)) {
+            v->frames_skipped++;
+            v->ph_cur[VF_PH_ACQ] = (float)(now_ms() - t);
+            return;
+        }
         ar = vkAcquireNextImageKHR(v->dev, v->sc, UINT64_MAX, v->sem_ready, VK_NULL_HANDLE, &img);
+        if (ar == VK_ERROR_OUT_OF_DATE_KHR || ar == VK_SUBOPTIMAL_KHR) {
+            /* Второй раз «устарел» — окно меняется прямо сейчас. Помечаем и
+             * ждём следующий кадр: крутиться в acquire без образа нельзя. */
+            v->ph_cur[VF_PH_ACQ] = (float)(now_ms() - t);
+            if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+                v->sc_ood++;
+                v->sc_stale = 1;
+                v->frames_skipped++;
+                return;
+            }
+            v->sc_subopt++;
+            v->resize_pending = 1;
+        }
+    } else if (ar == VK_SUBOPTIMAL_KHR) {
+        /* SUBOPTIMAL — НЕ ошибка: образ ВЫДАН, и семафор уже взведён.
+         * Пересоздавать swapchain прямо сейчас нельзя: второй acquire на
+         * взведённом семафоре — нарушение (VUID-vkAcquireNextImageKHR-semaphore-01286).
+         * Поэтому кадр рисуем в текущем масштабе, а на следующий кадр просим
+         * сверку размера: если он изменился — swapchain будет пересоздан уже
+         * со съеденным семафором. Флаг именно resize_pending, а не sc_stale:
+         * SUBOPTIMAL при НЕИЗМЕННОМ размере пересоздавать нечего, иначе
+         * получился бы цикл «пересоздали — снова SUBOPTIMAL». */
+        v->sc_subopt++;
+        v->resize_pending = 1;
     }
     v->ph_cur[VF_PH_ACQ] = (float)(now_ms() - t);
-    if (ar != VK_SUCCESS) return;
+    if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) return;
     v->cur_img = img;
     vkResetFences(v->dev, 1, &v->fence);
     vkResetCommandBuffer(v->cmd, 0);
@@ -2202,13 +2547,26 @@ void vf_view_end(vf_view *v) {
     VkResult pr = vkQueuePresentKHR(v->queue, &pi);
     v->ph_cur[VF_PH_PRES] = (float)(now_ms() - t);
     vf_queue_unlock(v->core, VF_STREAM_FRAME);
-    if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
-        vkDeviceWaitIdle(v->dev);
-        drop_swapchain(v);
-        make_swapchain(v);
-        make_depth(v);
-        make_framebuffers(v);
+    /* Устаревший swapchain после показа: образ уже отдан композитору (или
+     * показ отвергнут), поэтому здесь ничего не снимаем — только помечаем.
+     * Пересоздание сделает следующий vf_view_begin, когда GPU точно закончил
+     * с текущими образами. Так же ловится SUBOPTIMAL: кадр показан, но
+     * масштаб старый — следующий будет уже под новый размер. */
+    if (pr == VK_ERROR_OUT_OF_DATE_KHR) {
+        /* Показ отвергнут — swapchain негоден безусловно. */
+        v->sc_ood++;
+        v->sc_stale = 1;
+    } else if (pr == VK_SUBOPTIMAL_KHR) {
+        /* Кадр показан, но не оптимально (обычно — размер уже другой).
+         * Просим сверку размера: пересоздадим, только если он правда изменился
+         * (иначе SUBOPTIMAL при том же размере дал бы цикл пересозданий). */
+        v->sc_subopt++;
+        v->resize_pending = 1;
     }
+    /* Счётчик показанных кадров — не для красоты: проба ресайза по нему
+     * проверяет, что после последнего размера картинка РИСУЕТСЯ, а не висит
+     * чёрной (кадр собран, отправлен и отдан композитору). */
+    if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) v->frames_presented++;
     /* Простой GPU между кадрами: начало этого кадра минус конец прошлого
      * (один и тот же домен часов — обе метки пишет одна очередь). Больше нуля
      * — GPU ждал CPU или развёртку; ноль — очередь была занята. */

@@ -113,6 +113,20 @@ void vf_view_mesh_stats(vf_view *v, const vf_mesh_stats *s);
 // Опросить события. Возвращает 0, если окно закрыто.
 int vf_view_poll(vf_view *v, vf_input *in);
 
+/* Текущий размер ОБРАЗА (swapchain) в пикселях: 0 — образа ещё нет (окно
+ * свёрнуто, swapchain пересоздаётся). Хосту нужен именно он, а не размер окна:
+ * драйвер вправе зажать размер (фуллскрин, фиксированный вывод), и матрица
+ * проекции обязана идти за образом — иначе картинка растянута по одной оси.
+ * Читать ПОСЛЕ vf_view_begin: там же swapchain пересоздаётся под новый размер. */
+void vf_view_extent(const vf_view *v, uint32_t *w, uint32_t *h);
+
+/* Применить изменение размера окна сейчас (пересоздать swapchain), не дожидаясь
+ * следующего vf_view_begin. Нужно хосту, который считает матрицу проекции по
+ * vf_view_extent ДО кадра: иначе один кадр соберётся со старым отношением
+ * сторон при новом viewport. 1 — кадр можно рисовать; 0 — образа нет (окно
+ * 0×0/свёрнуто или swapchain не создался): кадр пропустить. */
+int vf_view_resize(vf_view *v);
+
 // Камера на кадр: матрица view-projection (16 float, column-major) и позиция глаза.
 void vf_view_camera(vf_view *v, const float *vp, const float *eye, float near_m, float far_m);
 
