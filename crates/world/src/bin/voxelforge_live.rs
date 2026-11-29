@@ -10,6 +10,21 @@ use voxelforge_world::live::{model_matrix, Live};
 use voxelforge_world::perf::{Rates, RatesOut, VfPerfRow, VfRatesView, VfSceneCounts};
 use voxelforge_world::sim::find_shaders;
 
+/// VF_SPLIT_LOG: Ctrl+C обязан довести прогон до СВОДКИ журнала раскола, а не
+/// убить процесс без неё. Обработчик ставится ТОЛЬКО под флагом; без него
+/// SIGINT, как и раньше, просто завершает процесс — обычный прогон не меняется.
+static SPLIT_LOG_INT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn split_log_on_sigint(_sig: i32) {
+    SPLIT_LOG_INT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+unsafe extern "C" {
+    /// SIGINT = 2 (Linux): libc-символ, без внешних зависимостей.
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
 #[repr(C)]
 struct VfStatus {
     code: i32,
@@ -1435,6 +1450,14 @@ fn main() {
     } else {
         None
     };
+    /* Журнал раскола: Ctrl+C не должен стирать сводку. Ставим ловушку только
+     * под флагом — без VF_SPLIT_LOG поведение и SIGINT прежние. */
+    let split_log_on = std::env::var("VF_SPLIT_LOG").is_ok();
+    if split_log_on {
+        unsafe {
+            signal(2, split_log_on_sigint as *const () as usize);
+        }
+    }
     loop {
         // Реальная дельта кадра: камера должна идти по времени, а не по
         // фиксированному 1/60 — иначе на просевшем FPS она двигается медленнее.
@@ -1456,6 +1479,10 @@ fn main() {
             }
         }
         if alive == 0 {
+            break;
+        }
+        if split_log_on && SPLIT_LOG_INT.load(std::sync::atomic::Ordering::SeqCst) {
+            println!("[split] Ctrl+C: завершаю прогон, сводка журнала — на выходе");
             break;
         }
         // Первые кадры окно ещё мапится, и SDL успевает отдать мусорные
