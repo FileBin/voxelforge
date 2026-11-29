@@ -337,7 +337,7 @@ pub const PIPE_NAMES: [&str; 42] = [
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
 const PIPE_BUFNS: [u32; 42] = [
-    1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 7, 8, 6, 5, 1, 2, 3, 2, 2, 4, 9, 1, 9, 5, 6,
+    1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 8, 8, 6, 5, 1, 2, 3, 2, 2, 4, 9, 1, 9, 5, 6,
     5, 6, 2, 2, 12, 6, 5, 5, 8, 7,
 ];
 /// Ячеек на блок в параллельном скане (совпадает с 16 * 64 в шейдере).
@@ -421,6 +421,30 @@ pub const SDF_SLOTS: usize = MAX_BODIES + 1;
 /// 512 · 511 / 2 = 130816. Совпадает с MAX_SDF_PAIRS в common.glsl
 /// (проверяется тестом `shader_caps_match_sim`).
 pub const MAX_SDF_PAIRS: usize = MAX_BODIES * (MAX_BODIES - 1) / 2;
+/// Раскладка счётчиков переполнения в буфере `pair_count` (тет-путь).
+/// Слова 1..7 заняты диагностикой прохода пар (`VF_PAIR_STATS`), поэтому
+/// счётчики начинаются с 8. Значения обязаны совпадать с `PC_*` в
+/// `common.glsl` — пару проверяет `shader_caps_match_sim`.
+///
+/// Что в буфере: `запрошено` — число выданных слотов (pair_count[0] для пар,
+/// PC_CELL_REQ для раскладки), `влезло` = запрошено − дроп, дроп — двумя
+/// словами: по размеру буфера (и окну ячейки) и по покрытию диспатча.
+pub const PC_PAIRS: usize = 0;
+pub const PC_CELL_REQ: usize = 8;
+pub const PC_CELL_DROP: usize = 9;
+pub const PC_CELL_WIN: usize = 10;
+pub const PC_CELL_DISP: usize = 11;
+pub const PC_PAIR_DROP: usize = 12;
+/// Сколько слов `pair_count` занято счётчиками (буфер — 64 слова).
+pub const PAIR_CNT_WORDS: usize = 13;
+/// Раскладка счётчиков в буфере `sdf_paircnt` (SDF-путь): [0] — число пар,
+/// его читает `sdf_contact.comp`, дальше дроп. Пары `SDF_*` — в `common.glsl`.
+pub const SDF_PAIRS: usize = 0;
+pub const SDF_PAIR_DROP: usize = 1;
+pub const SDF_PAIR_DISP: usize = 2;
+/// Слов в `sdf_paircnt`. Было одно (только число пар) — расширено под
+/// счётчики дропа; лишние слова шейдеры не читают.
+pub const SDF_CNT_WORDS: usize = 4;
 /// Потолок числа ВЫПУКЛЫХ частей на тело в постоянной таблице частей
 /// (совпадает с `MAX_PARTS` в `convex.comp` / `convex::MAX_PARTS`).
 pub const PARTS_PER_BODY: usize = crate::convex::MAX_PARTS;
@@ -823,6 +847,87 @@ pub struct GpuSim {
     frame_t0: std::time::Instant,
 }
 
+/// Счётчики переполнения списков такта — «запрошено / влезло / дропнуто».
+///
+/// Все три числа берутся с устройства (`read_drop_counts`), а не выводятся из
+/// потолка: `запрошено` — сколько слотов выдал atomicAdd (то есть сколько
+/// записей стадия хотела положить), `влезло` = запрошено − дроп, дроп — из
+/// счётчиков шейдера (только он знает, что именно не легло).
+///
+/// Дроп разделён на два вида, потому что лечится он по-разному:
+/// * `*_drop` — не влезло в БУФЕР (потолок = размер буфера): поднимать потолок
+///   вместе с буфером или дробить сцену;
+/// * `*_disp` — запись/пара не попала в покрытие ДИСПАТЧА (сетка вызовов
+///   меньше числа записей): лечится размером диспатча, а не памятью.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DropCounts {
+    /// Пары тетов: запрошено (выдано слотов), дроп по размеру буфера, потолок.
+    pub tet_req: u32,
+    pub tet_drop: u32,
+    pub tet_cap: u32,
+    /// Записи «тет × ячейка»: запрошено, дроп по буферу, дроп по окну ячейки
+    /// (в норме ноль — это признак разъехавшейся раскладки), вне покрытия.
+    pub cell_req: u32,
+    pub cell_drop: u32,
+    pub cell_win: u32,
+    pub cell_disp: u32,
+    pub cell_cap: u32,
+    /// Пары частей/тел SDF: запрошено, дроп по буферу, вне покрытия контакта.
+    pub part_req: u32,
+    pub part_drop: u32,
+    pub part_disp: u32,
+    pub part_cap: u32,
+}
+
+impl DropCounts {
+    /// Сколько пар тетов реально легло в буфер.
+    pub fn tet_fit(&self) -> u32 {
+        self.tet_req.saturating_sub(self.tet_drop)
+    }
+    /// Сколько записей раскладки легло (дроп по буферу и по окну).
+    pub fn cell_fit(&self) -> u32 {
+        self.cell_req
+            .saturating_sub(self.cell_drop)
+            .saturating_sub(self.cell_win)
+    }
+    /// Сколько SDF-пар легло в буфер (и в покрытие контакта — см. `part_disp`).
+    pub fn part_fit(&self) -> u32 {
+        self.part_req.saturating_sub(self.part_drop)
+    }
+    /// Есть ли хоть один дроп (любого вида).
+    pub fn any_drop(&self) -> bool {
+        self.tet_drop + self.cell_drop + self.cell_win + self.cell_disp
+            + self.part_drop
+            + self.part_disp
+            > 0
+    }
+    /// Строка для лога/отчёта: запрошено/влезло из потолка, дроп с разбивкой.
+    pub fn line(&self) -> String {
+        format!(
+            "[pairs] тетов: {}/{} из {}, дроп {} (буфер {} + дисп {}) · частей: {}/{} из {}, \
+             дроп {} (буфер {} + дисп {}) · тет×ячейка: {}/{} из {}, дроп {} (буфер {} + окно {})",
+            self.tet_req,
+            self.tet_fit(),
+            self.tet_cap,
+            self.tet_drop + self.cell_disp,
+            self.tet_drop,
+            self.cell_disp,
+            self.part_req,
+            self.part_fit(),
+            self.part_cap,
+            self.part_drop + self.part_disp,
+            self.part_drop,
+            self.part_disp,
+            self.cell_req,
+            self.cell_fit(),
+            self.cell_cap,
+            self.cell_drop + self.cell_win,
+            self.cell_drop,
+            self.cell_win,
+        )
+    }
+}
+
 impl GpuSim {
     /// Девайс ядра наружу: окно рендерит на нём же, иначе буфер тел
     /// физически недоступен графике (шаг 0 — один общий девайс).
@@ -1012,7 +1117,10 @@ impl GpuSim {
         let sdf_desc = mk(SDF_SLOTS * 64, true);
         let sdf_vals = mk(SDF_SLOTS * SDF_STRIDE * 4, true);
         let sdf_pairs = mk(MAX_SDF_PAIRS * 8, true);
-        let sdf_paircnt = mk(4, true);
+        /* Счётчики дропа SDF-пар: [0] — число пар, [1..] — переполнение.
+         * Host-visible: читаются по требованию (VF_DEBUG/проба), в такте
+         * ничего не стоит — шейдер пишет туда только при переполнении. */
+        let sdf_paircnt = mk(SDF_CNT_WORDS * 4, true);
         /* Таблица частей: host-visible намеренно. Атомиков в ней нет (публикация
          * — одна нить на часть), хост обнуляет только счётчик при заливке поля,
          * а читают её широкий проход пар (две записи на пару) и контакт — на
@@ -1087,7 +1195,7 @@ impl GpuSim {
                 "sdf_desc zero",
             );
             check_status(
-                vf_buffer_write(ctx, sdf_paircnt, 0, [0u8; 4].as_ptr() as *const c_void, 4),
+                vf_buffer_write(ctx, sdf_paircnt, 0, [0u8; SDF_CNT_WORDS * 4].as_ptr() as *const c_void, SDF_CNT_WORDS * 4),
                 "sdf_paircnt zero",
             );
             /* Счётчики частей — нули: у тела без разложения частей нет, и
@@ -1795,8 +1903,8 @@ impl GpuSim {
                         self.ctx,
                         self.sdf_paircnt,
                         0,
-                        [0u8; 4].as_ptr() as *const c_void,
-                        4,
+                        [0u8; SDF_CNT_WORDS * 4].as_ptr() as *const c_void,
+                        SDF_CNT_WORDS * 4,
                     );
                 }
             }
@@ -3685,6 +3793,8 @@ impl GpuSim {
                     self.tetcursor,
                     self.cell_tets,
                     self.cellid,
+                    /* счётчики переполнения раскладки (PC_CELL_*) */
+                    self.pair_count,
                 ],
                 push,
                 groups: [g_body, 1, 1],
@@ -3862,6 +3972,8 @@ impl GpuSim {
                 self.tetcursor,
                 self.cell_tets,
                 self.cellid,
+                /* счётчики переполнения раскладки (PC_CELL_*) */
+                self.pair_count,
             ],
             push,
             groups: [g_body, 1, 1],
@@ -3984,6 +4096,55 @@ impl GpuSim {
             );
         }
         c[0]
+    }
+
+    /// Счётчики переполнения списков за последний такт: пары тетов, записи
+    /// «тет × ячейка» (тет-путь) и пары частей (SDF-путь).
+    ///
+    /// Зачем: стадии с ёмкостью (буфер пар, раскладка по ячейкам, буфер пар
+    /// частей) при переполнении теряли записи МОЛЧА — по числу «par 120340 из
+    /// 262144» нельзя отличить «столько и было» от «дропнули 9000». Теперь
+    /// каждая такая стадия пишет дроп в host-visible счётчик, а CPU читает его
+    /// только по требованию (VF_DEBUG / проба), без лишних синхронизаций.
+    pub fn read_drop_counts(&self) -> DropCounts {
+        let mut c = [0u32; PAIR_CNT_WORDS];
+        let mut s = [0u32; SDF_CNT_WORDS];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.pair_count,
+                    0,
+                    c.as_mut_ptr() as *mut c_void,
+                    PAIR_CNT_WORDS * 4,
+                ),
+                "read_drop_counts (tet)",
+            );
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_paircnt,
+                    0,
+                    s.as_mut_ptr() as *mut c_void,
+                    SDF_CNT_WORDS * 4,
+                ),
+                "read_drop_counts (sdf)",
+            );
+        }
+        DropCounts {
+            tet_req: c[PC_PAIRS],
+            tet_drop: c[PC_PAIR_DROP],
+            tet_cap: MAX_PAIRS as u32,
+            cell_req: c[PC_CELL_REQ],
+            cell_drop: c[PC_CELL_DROP],
+            cell_win: c[PC_CELL_WIN],
+            cell_disp: c[PC_CELL_DISP],
+            cell_cap: MAX_CELL_TETS as u32,
+            part_req: s[SDF_PAIRS],
+            part_drop: s[SDF_PAIR_DROP],
+            part_disp: s[SDF_PAIR_DISP],
+            part_cap: MAX_SDF_PAIRS as u32,
+        }
     }
 
     /// События раскола из кольца: читаем счётчик 4 Б и, только если он
@@ -4275,6 +4436,13 @@ impl GpuSim {
                 vf_buffer_read(self.ctx, self.stat, 0, raw.as_mut_ptr() as *mut c_void, 8),
                 "read_stats",
             );
+        }
+        /* Счётчики переполнения — в статистику такта, но только под VF_DEBUG:
+         * это лишние 68 Б чтения и строка в лог на такт. Такт закрыт
+         * (`wait_idle` до этого), поэтому числа — прошедшего такта. Без флага
+         * дроп виден через `read_drop_counts` (проба/бенч), а не в логе. */
+        if std::env::var("VF_DEBUG").is_ok() {
+            println!("{}", self.read_drop_counts().line());
         }
         (f32::from_bits(raw[0]), raw[1])
     }
@@ -5272,10 +5440,11 @@ mod shader_caps {
          * МЕШЕВЫЕ лимиты здесь были ОТСУТСТВОВАЛИ: MAX_VERTS (вершин на тело),
          * потолок событий CCD, претензии CCD и точный бюджет поля —
          * ровно те числа, которые при правке одной стороны разъезжаются. */
-        let cases: [(&str, &str, usize); 13] = [
+        let cases: [(&str, &str, usize); 23] = [
             ("common.glsl", "MAX_SDF_PAIRS", MAX_SDF_PAIRS),
             ("common.glsl", "MAX_EVENTS", MAX_EVENTS),
             ("common.glsl", "CAP", CAP),
+            ("common.glsl", "PARTS_PER_BODY", PARTS_PER_BODY),
             ("tet_pairs.comp", "MAX_PAIRS", MAX_PAIRS),
             ("tet_pairs_flat.comp", "MAX_PAIRS", MAX_PAIRS),
             ("tet_fill.comp", "MAX_ENTRIES", MAX_CELL_TETS),
@@ -5286,6 +5455,19 @@ mod shader_caps {
             ("marching_tets.comp", "SDF_STRIDE", SDF_STRIDE),
             ("marching_tets.comp", "MAX_VERTS", MAX_MESH_VERTS),
             ("ccd.comp", "MAX_BODIES", MAX_BODIES),
+            /* Раскладка счётчиков переполнения: шейдер пишет дроп в конкретное
+             * слово host-visible буфера, CPU читает его по номеру. Сдвиг слова
+             * на одной стороне — это «дроп 0» при реальных потерях (или чужая
+             * диагностика в качестве дропа), поэтому сверяем каждый номер. */
+            ("common.glsl", "PC_PAIRS", PC_PAIRS),
+            ("common.glsl", "PC_CELL_REQ", PC_CELL_REQ),
+            ("common.glsl", "PC_CELL_DROP", PC_CELL_DROP),
+            ("common.glsl", "PC_CELL_WIN", PC_CELL_WIN),
+            ("common.glsl", "PC_CELL_DISP", PC_CELL_DISP),
+            ("common.glsl", "PC_PAIR_DROP", PC_PAIR_DROP),
+            ("common.glsl", "SDF_PAIRS", SDF_PAIRS),
+            ("common.glsl", "SDF_PAIR_DROP", SDF_PAIR_DROP),
+            ("common.glsl", "SDF_PAIR_DISP", SDF_PAIR_DISP),
         ];
         let mut bad = Vec::new();
         for (file, name, want) in cases {
@@ -5296,6 +5478,86 @@ mod shader_caps {
             }
         }
         assert!(bad.is_empty(), "потолки шейдеров разошлись с sim.rs:\n{}", bad.join("\n"));
+        /* Кламп пар SDF обязан остаться В КОДЕ стадии: потолок приходит из
+         * common.glsl, а проверка «слот < потолок» — в самом шейдере. Убрать
+         * её — значит писать за буфер пар (GPUVM fault на RADV). */
+        for f in ["sdf_pairs_parts.comp", "sdf_pairs.comp"] {
+            let text = std::fs::read_to_string(shader_dir().join(f)).unwrap();
+            assert!(
+                text.contains(">= MAX_SDF_PAIRS"),
+                "{f}: пропал кламп записи пар по MAX_SDF_PAIRS"
+            );
+        }
+    }
+
+    /// Счётчики дропа обязаны помещаться в свои буферы и не залезать на
+    /// диагностику `VF_PAIR_STATS` (слова 1..7 в `pair_count`): иначе атомарный
+    /// дроп затирал бы чужие цифры, а «дроп 0» означал бы «не туда записали».
+    #[test]
+    fn drop_counters_fit_their_buffers() {
+        /* pair_count — 256 Б (см. mk(256, true) в GpuSim::new). */
+        const PAIR_COUNT_WORDS: usize = 256 / 4;
+        assert!(
+            PAIR_CNT_WORDS <= PAIR_COUNT_WORDS,
+            "счётчики {PAIR_CNT_WORDS} слов не влезают в pair_count ({PAIR_COUNT_WORDS})"
+        );
+        /* Слова 1..7 заняты диагностикой прохода пар (рассмотрено, макс. ячейка,
+         * по записям, не влезло в дебаге). Счётчики начинаются после них. */
+        assert!(PC_CELL_REQ > 7, "PC_CELL_REQ={PC_CELL_REQ} залезает на VF_PAIR_STATS");
+        assert_eq!(PC_PAIRS, 0, "слово 0 занято числом пар — его читает sat.comp");
+        /* Индексы счётчиков не должны повторяться: два атомика в одно слово —
+         * это и «дроп 0», и чужие числа. */
+        let tet: [usize; 5] = [PC_CELL_REQ, PC_CELL_DROP, PC_CELL_WIN, PC_CELL_DISP, PC_PAIR_DROP];
+        for (i, a) in tet.iter().enumerate() {
+            for b in &tet[i + 1..] {
+                assert_ne!(a, b, "слова счётчиков переполнения совпали: {a}");
+            }
+        }
+        /* SDF-путь: [0] — число пар (его читает sdf_contact.comp), дальше дроп. */
+        assert_eq!(SDF_PAIRS, 0);
+        assert_ne!(SDF_PAIR_DROP, SDF_PAIRS);
+        assert_ne!(SDF_PAIR_DISP, SDF_PAIR_DROP);
+        assert!(SDF_CNT_WORDS >= 3, "sdf_paircnt мал под счётчики: {SDF_CNT_WORDS} слов");
+    }
+
+    /// Число storage-буферов в `PIPE_BUFNS` обязано совпадать с числом
+    /// `binding` в шейдере пайплайна. Это тот самый «тихий» класс ошибок:
+    /// забыл буфер в шаге — шейдер читает чужой (`binding` совпадает по номеру,
+    /// а данные нет), добавил в шейдер — вызов уходит с меньшим `n_buffers`.
+    /// Проверяем по ТЕКСТУ шейдеров: `binding = N` обязаны быть 0..n−1 без дыр.
+    #[test]
+    fn pipe_bufns_match_shader_bindings() {
+        let mut bad = Vec::new();
+        for (i, name) in PIPE_NAMES.iter().enumerate() {
+            let file = format!("{name}.comp");
+            let Ok(text) = std::fs::read_to_string(shader_dir().join(&file)) else {
+                bad.push(format!("{file}: не найден"));
+                continue;
+            };
+            let mut bind: Vec<usize> = Vec::new();
+            for tok in text.split("binding = ") {
+                /* `binding = 7) buffer ...` → 7 */
+                let digits: String = tok.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(v) = digits.parse::<usize>() {
+                    if !bind.contains(&v) {
+                        bind.push(v);
+                    }
+                }
+            }
+            bind.sort_unstable();
+            let want: Vec<usize> = (0..PIPE_BUFNS[i] as usize).collect();
+            if bind != want {
+                bad.push(format!(
+                    "{file}: bindings {:?}, PIPE_BUFNS[{}] = {}",
+                    bind, i, PIPE_BUFNS[i]
+                ));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "число буферов пайплайна разошлось с шейдерами:\n{}",
+            bad.join("\n")
+        );
     }
 
     /// Пул SDF — ОДИН SSBO на все слоты, и дескриптор нельзя связать с

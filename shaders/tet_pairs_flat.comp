@@ -68,6 +68,14 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     /* Записей не больше MAX_CELL_TETS, групп столько же — лишние выходят. */
     uint total = start[uint(pc.grid.x * pc.grid.y * pc.grid.z)];
+    /* Счётчики раскладки (PC_* в common.glsl): запрошено — сколько записей
+     * планировал скан; вне покрытия диспатча — хвост сверх MAX_CELL_TETS, его
+     * пары уже не испустятся (раньше это терялось молча). Пишет один вызов. */
+    if (idx == 0u) {
+        pcnt[PC_CELL_REQ] = total;
+        uint miss = max(total, MAX_CELL_TETS) - MAX_CELL_TETS;
+        if (miss > 0u) atomicAdd(pcnt[PC_CELL_DISP], miss);
+    }
     if (idx >= total) return;
 
     uint c = cellid[idx]; /* O(1): ячейку записал tet_fill */
@@ -82,8 +90,10 @@ void main() {
     float cell = pc.prm1.w;
     vec3 lo_box = pc.lo.xyz;
     /* Диагностика (VF_PAIR_STATS=1): счётчики в pcnt[1..]. Выключены — ноль
-     * работы: одна униформа на invocation. */
-    bool dbg = pc.hi.w > 0.5;
+     * работы: одна униформа на invocation. Бит 1 в pc.hi.w — ИМЕННО
+     * диагностика: бит 0 в том же поле — CCD, и проверка «> 0.5» включала бы
+     * счётчики заодно с ним (лишние атомики на каждом такте с CCD). */
+    bool dbg = (uint(pc.hi.w) & 2u) != 0u;
     if (dbg) {
         atomicAdd(pcnt[1], e - idx); /* сколько пар рассмотрит эта запись */
         atomicMax(pcnt[2], e - start[c]);
@@ -127,11 +137,14 @@ void main() {
         if (uint(canon) != c) continue;
 
         if (dbg) atomicAdd(pcnt[5], 1u);
-        uint k = atomicAdd(pcnt[0], 1u);
+        uint k = atomicAdd(pcnt[PC_PAIRS], 1u);
         if (k < MAX_PAIRS) {
             pairs[k] = uvec2((A.x << 20) | ta, (B.x << 20) | tb);
-        } else if (dbg) {
-            atomicAdd(pcnt[7], 1u); /* сколько пар не влезло в буфер */
+        } else {
+            /* Переполнение буфера пар: запись не делаем (за буфером — соседний
+             * буфер и GPUVM fault), но и не молчим — это отдельное слово. */
+            atomicAdd(pcnt[PC_PAIR_DROP], 1u);
+            if (dbg) atomicAdd(pcnt[7], 1u); /* старый счётчик «не влезло» */
         }
     }
 }
