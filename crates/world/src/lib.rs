@@ -28,3 +28,6 @@ pub mod tet;
 pub mod tet_pack;
 pub mod types;
 pub mod vfw;
+
+#[cfg(test)]
+mod mesh_rebuild_tests;
