@@ -879,15 +879,37 @@ struct SdfDescGpu {
 
 /// Где лежат скомпилированные шейдеры: аргумент → `VF_SHADERS` → два обычных
 /// места запуска (из корня репозитория и из каталога крейта).
+///
+/// Если путь задан ЯВНО (аргументом или `VF_SHADERS`), отката на репозиторий НЕТ:
+/// иначе битый явный путь молча подменяется старыми шейдерами из `shaders/spv`,
+/// и разобраться в этом невозможно (симптом — «шейдеры вроде новые, а картинка
+/// старая»). Заодно явный путь обязан быть непустым.
 pub fn find_shaders(explicit: Option<&Path>) -> Option<PathBuf> {
+    let usable = |p: &Path| -> bool {
+        let probe = p.join("solve.spv");
+        match std::fs::metadata(&probe) {
+            Ok(m) if m.len() > 0 => true,
+            Ok(_) => {
+                eprintln!(
+                    "[шейдеры] {probe:?} пуст (0 байт) — пересоберите: nix build .#spirv --rebuild"
+                );
+                false
+            }
+            Err(_) => false,
+        }
+    };
     if let Some(p) = explicit {
-        return p.join("solve.spv").exists().then(|| p.to_path_buf());
+        if !usable(p) {
+            eprintln!("[шейдеры] заданный путь {:?} не годится: нет solve.spv", p);
+        }
+        return usable(p).then(|| p.to_path_buf());
     }
     if let Ok(p) = std::env::var("VF_SHADERS") {
         let p = PathBuf::from(p);
-        if p.join("solve.spv").exists() {
-            return Some(p);
+        if !usable(&p) {
+            eprintln!("[шейдеры] VF_SHADERS={p:?} не годится: нет solve.spv");
         }
+        return usable(&p).then(|| p);
     }
     for p in ["shaders/spv", "../../shaders/spv"] {
         let p = PathBuf::from(p);
@@ -2086,6 +2108,22 @@ impl GpuSim {
             let path = shader_dir.join(format!("{nm}.spv"));
             let bytes = std::fs::read(&path)
                 .unwrap_or_else(|e| panic!("нет {path:?}: {e} (соберите: glslc)"));
+            // Пустой .spv — это молча испорченная сборка шейдеров (так бывает, если
+            // билд убило в момент записи: файл есть, размера нет). Без этой проверки
+            // vkCreateShaderModule получает codeSize = 0, пайплайн не создаётся, и
+            // приложение падает на старте без внятной причины.
+            if bytes.len() < 4 {
+                panic!(
+                    "шейдер {nm} пуст ({len} байт): {path:?} — сборка шейдеров повреждена, \
+                     пересоберите: nix build .#spirv --rebuild",
+                    len = bytes.len()
+                );
+            }
+            let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            assert_eq!(
+                magic, 0x0723_0203,
+                "шейдер {nm} не SPIR-V (magic {magic:#x}): {path:?}"
+            );
             assert!(bytes.len() % 4 == 0, "SPIR-V не кратен 4 байтам");
             let mut p: *mut c_void = std::ptr::null_mut();
             let cname = std::ffi::CString::new(*nm).unwrap();
