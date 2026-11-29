@@ -2032,13 +2032,13 @@ fn main() {
 
         /* Ограничитель нужен только когда показ не привязан к развёртке
          * (MAILBOX/IMMEDIATE): иначе цикл молотит сотни кадров, GPU забит и
-         * такт физики ждёт всю эту очередь. С FIFO ритм задаёт композитор. */
-        if max_frames == 0 && unsafe { vf_view_present_mode(view) } != 0 {
-            let want = std::env::var("VF_FPS")
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .unwrap_or(60.0)
-                .max(5.0);
+         * такт физики ждёт всю эту очередь. С FIFO ритм задаёт композитор.
+         * В прогоне по числу кадров (`--frames`) ограничителя нет — иначе не
+         * сравнить режимы на одном ритме: VF_FPS, заданный ЯВНО, включает его
+         * и там (этим пользуется scripts/fifo-jitter-run.sh). */
+        let fps_cap = std::env::var("VF_FPS").ok().and_then(|v| v.parse::<f32>().ok());
+        if unsafe { vf_view_present_mode(view) } != 0 && (max_frames == 0 || fps_cap.is_some()) {
+            let want = fps_cap.unwrap_or(60.0).max(5.0);
             let target = std::time::Duration::from_secs_f32(1.0 / want);
             if let Some(rest) = target.checked_sub(frame_t0.elapsed()) {
                 std::thread::sleep(rest);

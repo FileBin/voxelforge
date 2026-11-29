@@ -56,7 +56,12 @@ fi
 
 run_one() {
     local mode="$1" i="$2" log="$OUT/$mode-$i.log"
-    VF_SIZE="$SIZE" VF_THREADED=1 VF_FRAME_LOG=1 VF_PRESENT="$mode" \
+    # MAILBOX/IMMEDIATE не привязаны к развёртке: без ограничителя прогон
+    # молотит тысячи кадров и такт физики не публикует ничего — сравнивать
+    # режимы можно только на одном ритме (60 Гц, как у FIFO).
+    local fps=""
+    [ "$mode" != "fifo" ] && fps="${FIFO_FPS:-60}"
+    VF_SIZE="$SIZE" VF_THREADED=1 VF_FRAME_LOG=1 VF_PRESENT="$mode" ${fps:+VF_FPS=$fps} \
         HEADLESS_EXTRA="$TICK_ARGS" \
         nix develop .#headless --command bash scripts/headless-run.sh \
         target/release/voxelforge-live "$FRAMES" 100,300,500 >"$OUT/$mode-$i.out" 2>&1
