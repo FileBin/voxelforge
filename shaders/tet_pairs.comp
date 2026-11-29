@@ -16,6 +16,9 @@ layout(std430, set = 0, binding = 5) buffer Pairs { uvec2 pairs[]; };
 layout(std430, set = 0, binding = 6) buffer PairCount { uint pcnt[]; };
 layout(std430, set = 0, binding = 7) buffer BodyAabb { vec4 baabb[]; };
 
+/* Потолок — ровно размер буфера (sim::MAX_PAIRS): больше в него не влезает,
+ * а записи за границей били в соседние буферы. С ёмкостью тел 512 пар стало
+ * больше, и буфер вырос вместе с этим числом — держать их надо парой. */
 const uint MAX_PAIRS = 262144u;
 
 vec3 qrot(vec4 q, vec3 v) {
@@ -30,6 +33,8 @@ void aabb(uint body, uint tet_in_body, out vec3 lo, out vec3 hi, out bool ok) {
     Body x = b[body];
     if (tet_in_body >= span[body].y) return;
     uint idx = (span[body].x + tet_in_body) * 4u;
+    /* Кламп на чтение: тет обязан лежать в пуле (см. TET_POOL_TETS). */
+    if (idx / 4u >= TET_POOL_TETS) return;
     vec3 v0 = qrot(x.quat, tets[idx + 0u].xyz) + x.pos_r.xyz;
     vec3 v1 = qrot(x.quat, tets[idx + 1u].xyz) + x.pos_r.xyz;
     vec3 v2 = qrot(x.quat, tets[idx + 2u].xyz) + x.pos_r.xyz;
@@ -43,6 +48,12 @@ void main() {
     uint c = gl_GlobalInvocationID.x;
     uint nc = uint(pc.grid.x * pc.grid.y * pc.grid.z);
     if (c >= nc) return;
+
+    /* Счётчики раскладки (PC_* в common.glsl): запрошено — сколько записей
+     * планировал скан. Диспатч этого крыла покрывает ВСЕ ячейки, поэтому
+     * «вне покрытия» тут всегда ноль — слово пишется, чтобы раскладка
+     * счётчиков была одинаковой у обоих крыльев. */
+    if (c == 0u) pcnt[PC_CELL_REQ] = start[nc];
 
     uint s = start[c];
     uint e = start[c + 1u];
@@ -90,9 +101,12 @@ void main() {
             int canon = (canon3.z * dims.y + canon3.y) * dims.x + canon3.x;
             if (uint(canon) != c) continue;
 
-            uint k = atomicAdd(pcnt[0], 1u);
-            if (k >= MAX_PAIRS) continue;
-            pairs[k] = uvec2((A.x << 20) | ta, (B.x << 20) | tb);
+            uint k = atomicAdd(pcnt[PC_PAIRS], 1u);
+            if (k < MAX_PAIRS) pairs[k] = uvec2((A.x << 20) | ta, (B.x << 20) | tb);
+            else {
+                /* за буфер пар не пишем — и не молчим (см. PC_PAIR_DROP) */
+                atomicAdd(pcnt[PC_PAIR_DROP], 1u);
+            }
         }
     }
 }

@@ -1,6 +1,10 @@
 // Живое окно движка: SDL3 + Vulkan. Логики мира здесь нет — только
 // поверхность, swapchain, два конвейера (меши и линии) и ввод.
+/* clock_gettime/CLOCK_MONOTONIC под -std=c11: определять ДО системных
+ * заголовков, иначе glibc их прячет. */
+#define _POSIX_C_SOURCE 199309L
 #include "voxelforge_view.h"
+#include "vf_font5x7.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -9,9 +13,37 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MAX_SHAPES 512
 #define MAX_SWAP 8
+/* Кадров в полёте и число фаз кадра, которые меряются на CPU. */
+#define VF_FIF 2
+/* Сколько проходов марчинга кадр записывает за кадр: 2 на буфер пула
+ * (команды + марчер) × до 16 буферов пула (ёмкость 512 при 42 слотах/буфер).
+ * Хвост обрезается с предупреждением — молча терять геометрию нельзя. */
+#define VF_MESH_STEPS_MAX 64
+#define VF_PH_SAMPLES 512
+/* Фазы кадра — по порядку в таблице. IVL — интервал между кадрами: если он
+ * равен сумме фаз, поток занят целиком; если больше — стоим на развёртке. */
+enum { VF_PH_WAIT, VF_PH_ACQ, VF_PH_REC, VF_PH_LOCK, VF_PH_SUB, VF_PH_PLOCK,
+       VF_PH_PRES, VF_PH_IVL };
+#define VF_PH_N 8
+
+/* Настенное время CPU, мс — для фаз кадра. */
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+/* Оверлей стадий: не больше стольких строк и столько байт под его вершины.
+ * Потолок держим с запасом: строка текста в 18 знаков при scale 2 — это
+ * ~600 вершин, 16 строк — ~10 тыс. вершин, 240 КБ. Буфер 2 МБ заведомо выше. */
+#define VF_PERF_MAX_ROWS 24
+/* История работы кадра и такта для графиков: 120 кадров ≈ 2 с при 60 fps. */
+#define VF_HIST_MAX 120
+#define VF_UI_VBUF_BYTES (2u * 1024u * 1024u)
 
 typedef struct gpu_shape {
     VkBuffer vbuf, ibuf;
@@ -39,9 +71,11 @@ struct vf_view {
     int present_mode; /* выбранный VkPresentModeKHR — окну и приложению */
     VkExtent2D extent;
 
-    VkImage depth;
-    VkDeviceMemory depth_mem;
-    VkImageView depth_view;
+    /* Глубина — СВОЯ на образ swapchain: с двумя кадрами в полёте общий буфер
+     * глубины читал бы кадр N+1, пока кадр N ещё в него пишет. */
+    VkImage depth_img[MAX_SWAP];
+    VkDeviceMemory depth_mem[MAX_SWAP];
+    VkImageView depth_view[MAX_SWAP];
 
     VkRenderPass rp;
     VkFramebuffer fb[MAX_SWAP];
@@ -49,29 +83,173 @@ struct vf_view {
 
     VkPipeline pipe_mesh, pipe_line;
     VkPipelineLayout lay_mesh, lay_line;
+    /* Оверлей диагностики: треугольники в NDC с цветом на вершине, без
+     * дескрипторов и push-констант. Вершины собираются на CPU каждый кадр. */
+    VkPipeline pipe_ui;
+    VkPipelineLayout lay_ui;
+    /* Вершинный буфер оверлея — СВОЙ на слот кольца. Общего быть не может: с
+     * двумя кадрами в полёте CPU собирает вершины кадра N, пока GPU ещё
+     * читает буфер кадра N-1, — это гонка «запись хоста против чтения
+     * устройства», и лечится она не ожиданием, а разделением по слоту (слот
+     * освобождается его fence'ом в vf_view_begin). */
+    VkBuffer ui_vbuf[VF_FIF];
+    VkDeviceMemory ui_vmem[VF_FIF];
+    float *ui_ptr_fif[VF_FIF];  /* замапленные вершины по слотам */
+    VkBuffer ui_buf;            /* буфер текущего слота (для bind) */
+    float *ui_ptr;              /* то же, указатель текущего слота */
+    uint32_t ui_n;      /* вершин в буфере за этот кадр */
+    uint32_t ui_cap;    /* вершин максимум */
+    vf_perf_row perf_rows[VF_PERF_MAX_ROWS];
+    uint32_t perf_n;
+    /* ИТОГО такта за то же окно: мин/сред/макс, мс. */
+    float perf_tick_min_ms, perf_tick_mean_ms, perf_tick_max_ms;
+    /* Строка тел/контактов под таблицей; scene_ok == 0 — не рисовать. */
+    vf_scene_counts perf_scene;
+    int perf_scene_ok;
+    /* Строка мигания мешей: жилых тел против нарисованных за окно. */
+    vf_mesh_stats perf_mesh;
+    int perf_mesh_ok;
+    int ccd_ok;                /* есть строка CCD (CPU-время прохода) */
+    char ccd_line[128];
+    /* Оверлей запрошен этим кадром (F3 / VF_PERF), даже если данных ещё нет:
+     * тогда панель показывает «ждём такт», а не исчезает молча. */
+    int perf_show;
+    /* Времена кадра и такта: среднее и крайние за окно + история на графики.
+     * Копия vf_rates внутри окна — указатели Rust-истории живут один вызов. */
+    float fps_mean, fps_min, fps_max;
+    float tps_mean, tps_min, tps_max;
+    float frame_mean_ms, frame_min_ms, frame_max_ms; /* работа кадра */
+    float tick_mean_ms, tick_min_ms, tick_max_ms;    /* работа такта */
+    uint32_t rates_frames;
+    float hist_frame[VF_HIST_MAX];
+    float hist_tick[VF_HIST_MAX];
+    uint32_t hist_n;
+    int rates_ok;
+    /* Реальная работа кадра, мс: запись команд + замок очереди + submit —
+     * сумма уже измеренных фаз кадра (REC + LOCK + SUB). Отдельного таймера
+     * нет: ожидание fence/acquire и present (там сидит развёртка) в работу не
+     * входят, иначе «время кадра» всегда равнялось бы периоду 16.7 мс. */
+    float frame_work_ms;
+    /* GPU-время кадра, мс: последняя пара меток ЭТОГО слота кольца (кадр
+     * N−VF_FIF). Метки уже пишутся ради «простоя GPU», отдельного запроса и
+     * второго замера нет — читается то же число. 0 — меток нет. */
+    float frame_gpu_ms;
     VkDescriptorSetLayout dsl;
     VkDescriptorPool dpool;
-    VkDescriptorSet dset;
+    VkDescriptorSet dset;   /* текущий набор кадра (dset_fif[fif]) */
+
     VkBuffer body_buf;   /* буфер тел физики (тот же девайс) */
     uint32_t body_n;
+    /* Кадров в полёте: VF_FIF. С одним кадром CPU стоит ровно столько, сколько
+     * GPU рисует кадр (ждать его fence перед записью следующего), и любая
+     * задержка GPU целиком попадает в интервал. С двумя — пока GPU рисует кадр
+     * N, CPU пишет N+1. Всё, что GPU читает во время кадра, обязано быть
+     * СВОИМ на слот: command buffer, fence, семафор образа, UBO, набор. */
     VkBuffer ubo;
     VkDeviceMemory ubo_mem;
     void *ubo_ptr;
 
     VkCommandPool cmd_pool;
-    VkCommandBuffer cmd;
-    VkSemaphore sem_ready, sem_done;
-    VkFence fence;
+    VkCommandBuffer cmd;    /* текущий (cmd_fif[fif]) */
+    VkCommandBuffer cmd_fif[VF_FIF];
+    VkFence fence;          /* текущий (fence_fif[fif]) */
+    VkFence fence_fif[VF_FIF];
+    VkSemaphore sem_ready;       /* текущий (sem_ready_fif[fif]) */
+    VkSemaphore sem_ready_fif[VF_FIF];
+    /* Семафор «образ отрисован» — НА ОБРАЗ: acquire того же образа сам
+     * гарантирует, что прошлый показ с него закончился, поэтому семафор можно
+     * переиспользовать, не дожидаясь present. */
+    VkSemaphore sem_done_img[MAX_SWAP];
+    VkDescriptorSet dset_fif[VF_FIF];
+    /* Дескриптор буфера тел в наборе slots. Обновлять набор МОЖНО только когда
+     * команды, записанные с ним, уже исполнились: иначе валидация даёт
+     * VUID-vkUpdateDescriptorSets-None-03047, а драйвер вправе прочитать
+     * дескриптор в момент обновления — вершины уезжают в чужую память (на
+     * экране мусор). Поэтому: запомнили желаемый буфер, применили к тем слотам,
+     * чей fence уже закрыт, а остальным — в начале их кадра (fence только что
+     * дождались). */
+    VkBuffer body_buf_want;
+    int body_dirty[VF_FIF];
+    VkBuffer ubo_slot[VF_FIF];
+    VkDeviceMemory ubo_mem_slot[VF_FIF];
+    void *ubo_ptr_slot[VF_FIF];
+    int fif;                /* какой слот сейчас в работе */
+    /* Сколько кадров в полёте: 2 по умолчанию, VF_FIF=1 — прежний путь с одним
+     * кадром (для сравнения «до/после» на одном бинаре). */
+    int n_fif;
+
+    /* Две очереди (VF_SPLIT=1): кадр ждёт тактовый таймлайн («банк
+     * опубликован») и сигналит свой — по нему такт понимает, что банк, в
+     * который он собирается писать, уже прочитан. Оба NULL — прежний путь. */
+    VkSemaphore tl_tick, tl_frame;
+    uint64_t tl_wait;   /* значение такта, на котором стоит банк */
+    uint64_t tl_value;  /* сколько кадров отмечено (значение своего таймлайна) */
+    uint32_t bank;      /* какой банк читает этот кадр */
+    /* Есть ли ЧТО читать: `vf_view_tick_ready` вызывается КАЖДЫЙ кадр, и
+     * value == 0 значит «публикации ещё нет». Тогда банк не читается вовсе
+     * (пустая сцена), а не «ждём таймлайн на нуле» — ожидание нуля на Vulkan
+     * не ждёт ничего, и кадр рисовал недозалитый банк (невидимый куб на
+     * холодном старте). Одна очередь — всегда 1. */
+    int tl_ready;
     int recording;
     uint32_t cur_img;
 
+    /* --- фазы кадра на CPU (мс): где стоит главный поток --- */
+    float ph[VF_PH_SAMPLES][VF_PH_N];
+    float ph_gap[VF_PH_SAMPLES];   /* простой GPU между кадрами, мс */
+    float ph_gap_stat[4];
+    uint32_t ph_n;
+
+    double ph_w0;            /* начало окна накопления, мс */
+    /* Итог последнего окна: min/mean/max/p99 по каждой фазе + окно целиком. */
+    float ph_stat[VF_PH_N][4];
+    uint32_t ph_win_frames;
+    double ph_prev_begin;    /* начало прошлого кадра (для интервала) */
+    /* Метки GPU на кадр: [0] — начало, [1] — конец. Читаются на СЛЕДУЮЩЕМ
+     * кадре этого слота, поэтому ничего не ждут. */
+    VkQueryPool fq[VF_FIF];
+    VkBuffer fts[VF_FIF];
+    VkDeviceMemory fts_mem[VF_FIF];
+    uint64_t *fts_ptr[VF_FIF];
+    uint64_t ts_start[VF_FIF], ts_end[VF_FIF];
+    double ts_period_ms;
+    int ts_ok;               /* драйвер даёт таймстемпы на этой очереди */
+    uint64_t ts_prev_end;    /* конец прошлого кадра, тиков (для простоя GPU) */
+    int ts_prev_valid;
+    /* Фазы текущего кадра, накапливаются по ходу begin/end. */
+    float ph_cur[VF_PH_N];
+    double ph_rec_start;     /* начало записи команд (после acquire) */
+
     gpu_shape shapes[MAX_SHAPES];
     int n_shapes;
+    /* Прошлое состояние F3 для фронта: событие SDL приходит и с автоповтором, а
+     * опрос состояния — только «зажата», поэтому переключение ловим по фронту
+     * 0→1, а не по самому факту удержания. */
+    int f3_prev;
 
     float vp[16];
     float eye[4];
     float far_m;
     const char *shader_dir;
+
+    /* --- МАРЧИНГ МЕШЕЙ НА КАДРОВОЙ ОЧЕРЕДИ -------------------------------
+     * Проходы (`vf_step`: mesh_cmd.comp → marching_tets.comp) ставит хост
+     * (`vf_view_mesh_pass`), а ЗАПИСЫВАЕТ их vf_view_begin — в СВОЙ command
+     * buffer, до render pass'а. Так порядок «меш записан → меш нарисован»
+     * держит барьер внутри одного submit'а: второй банк и ожидание «банк
+     * прочитан» не нужны (docs/plan-mesh-on-frame-queue.md).
+     *
+     * Список копируется внутрь окна: указатель хоста живёт один вызов.
+     * Очередь — одна на кадр, больше одного прохода за кадр не бывает. */
+    vf_step mesh_steps[VF_MESH_STEPS_MAX];
+    uint32_t mesh_steps_n;
+    /* Слот меша записал проход в ЭТОТ кадр: в кадровых метриках и в сигнале
+     * «поля поколения прочитаны» (см. vf_view_frame_value) это отдельный факт. */
+    int mesh_marched;
+    /* Пул дескрипторов под наборы проходов — СВОЙ на слот кольца: сброс пула,
+     * чей command buffer ещё исполняется, освобождает дескрипторы под работающим
+     * шейдером. Слот сбрасывается после fence'а (как в ядре, см. submit). */
+    VkDescriptorPool dpool_mesh[VF_FIF];
 };
 
 static int ok(VkResult r, const char *what) {
@@ -182,34 +360,37 @@ static int make_swapchain(vf_view *v);
 static int make_swapchain_shaders(vf_view *v);
 
 static int make_depth(vf_view *v) {
-    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ci.imageType = VK_IMAGE_TYPE_2D;
-    ci.format = VK_FORMAT_D32_SFLOAT;
-    ci.extent.width = v->extent.width;
-    ci.extent.height = v->extent.height;
-    ci.extent.depth = 1;
-    ci.mipLevels = 1;
-    ci.arrayLayers = 1;
-    ci.samples = VK_SAMPLE_COUNT_1_BIT;
-    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (!ok(vkCreateImage(v->dev, &ci, NULL, &v->depth), "vkCreateImage(depth)")) return 0;
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(v->dev, v->depth, &req);
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    ai.allocationSize = req.size;
-    ai.memoryTypeIndex = mem_type(v->phys, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (!ok(vkAllocateMemory(v->dev, &ai, NULL, &v->depth_mem), "alloc depth")) return 0;
-    vkBindImageMemory(v->dev, v->depth, v->depth_mem, 0);
-    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vi.image = v->depth;
-    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vi.format = VK_FORMAT_D32_SFLOAT;
-    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    vi.subresourceRange.levelCount = 1;
-    vi.subresourceRange.layerCount = 1;
-    return ok(vkCreateImageView(v->dev, &vi, NULL, &v->depth_view), "depth view");
+    for (uint32_t i = 0; i < v->sc_n; i++) {
+        VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = VK_FORMAT_D32_SFLOAT;
+        ci.extent.width = v->extent.width;
+        ci.extent.height = v->extent.height;
+        ci.extent.depth = 1;
+        ci.mipLevels = 1;
+        ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (!ok(vkCreateImage(v->dev, &ci, NULL, &v->depth_img[i]), "vkCreateImage(depth)")) return 0;
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(v->dev, v->depth_img[i], &req);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = mem_type(v->phys, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (!ok(vkAllocateMemory(v->dev, &ai, NULL, &v->depth_mem[i]), "alloc depth")) return 0;
+        vkBindImageMemory(v->dev, v->depth_img[i], v->depth_mem[i], 0);
+        VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = v->depth_img[i];
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = VK_FORMAT_D32_SFLOAT;
+        vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        vi.subresourceRange.levelCount = 1;
+        vi.subresourceRange.layerCount = 1;
+        if (!ok(vkCreateImageView(v->dev, &vi, NULL, &v->depth_view[i]), "depth view")) return 0;
+    }
+    return 1;
 }
 
 static int make_render_pass(vf_view *v) {
@@ -264,7 +445,7 @@ static int make_render_pass(vf_view *v) {
 static int make_framebuffers(vf_view *v) {
     v->fb_count = 0;
     for (uint32_t i = 0; i < v->sc_n; i++) {
-        VkImageView att[2] = {v->sc_view[i], v->depth_view};
+        VkImageView att[2] = {v->sc_view[i], v->depth_view[i]};
         VkFramebufferCreateInfo ci = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
         ci.renderPass = v->rp;
         ci.attachmentCount = 2;
@@ -359,6 +540,87 @@ static VkPipeline make_pipeline(vf_view *v, VkPipelineLayout lay, VkShaderModule
     ci.renderPass = v->rp;
     VkPipeline p = VK_NULL_HANDLE;
     if (!ok(vkCreateGraphicsPipelines(v->dev, VK_NULL_HANDLE, 1, &ci, NULL, &p), "graphics pipeline"))
+        return VK_NULL_HANDLE;
+    return p;
+}
+
+/* Конвейер оверлея: NDC-треугольники с цветом на вершине, без дескрипторов,
+ * без глубины, с альфа-смешением (панель полупрозрачная). */
+static VkPipeline make_ui_pipeline(vf_view *v, VkPipelineLayout lay, VkShaderModule vs,
+                                   VkShaderModule fs) {
+    VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+                                             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    st[0].module = vs;
+    st[0].pName = "main";
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    st[1].module = fs;
+    st[1].pName = "main";
+
+    VkVertexInputBindingDescription bind = {0, sizeof(float) * 6, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attr[2] = {
+        {0, 0, VK_FORMAT_R32G32_SFLOAT, 0},
+        {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, sizeof(float) * 2},
+    };
+    VkPipelineVertexInputStateCreateInfo vin = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vin.vertexBindingDescriptionCount = 1;
+    vin.pVertexBindingDescriptions = &bind;
+    vin.vertexAttributeDescriptionCount = 2;
+    vin.pVertexAttributeDescriptions = attr;
+
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    ds.depthTestEnable = VK_FALSE;
+    ds.depthWriteEnable = VK_FALSE;
+
+    VkPipelineColorBlendAttachmentState cba = {0};
+    cba.blendEnable = VK_TRUE;
+    cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.colorBlendOp = VK_BLEND_OP_ADD;
+    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.alphaBlendOp = VK_BLEND_OP_ADD;
+    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dv = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dv.dynamicStateCount = 2;
+    dv.pDynamicStates = dyn;
+
+    VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    ci.stageCount = 2;
+    ci.pStages = st;
+    ci.pVertexInputState = &vin;
+    ci.pInputAssemblyState = &ia;
+    ci.pViewportState = &vp;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pDepthStencilState = &ds;
+    ci.pColorBlendState = &cb;
+    ci.pDynamicState = &dv;
+    ci.layout = lay;
+    ci.renderPass = v->rp;
+    VkPipeline p = VK_NULL_HANDLE;
+    if (!ok(vkCreateGraphicsPipelines(v->dev, VK_NULL_HANDLE, 1, &ci, NULL, &p), "ui pipeline"))
         return VK_NULL_HANDLE;
     return p;
 }
@@ -474,12 +736,14 @@ static int make_swapchain(vf_view *v) {
 static void drop_swapchain(vf_view *v) {
     for (uint32_t i = 0; i < v->fb_count; i++) vkDestroyFramebuffer(v->dev, v->fb[i], NULL);
     v->fb_count = 0;
-    if (v->depth_view) vkDestroyImageView(v->dev, v->depth_view, NULL);
-    if (v->depth) vkDestroyImage(v->dev, v->depth, NULL);
-    if (v->depth_mem) vkFreeMemory(v->dev, v->depth_mem, NULL);
-    v->depth_view = VK_NULL_HANDLE;
-    v->depth = VK_NULL_HANDLE;
-    v->depth_mem = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < MAX_SWAP; i++) {
+        if (v->depth_view[i]) vkDestroyImageView(v->dev, v->depth_view[i], NULL);
+        if (v->depth_img[i]) vkDestroyImage(v->dev, v->depth_img[i], NULL);
+        if (v->depth_mem[i]) vkFreeMemory(v->dev, v->depth_mem[i], NULL);
+        v->depth_view[i] = VK_NULL_HANDLE;
+        v->depth_img[i] = VK_NULL_HANDLE;
+        v->depth_mem[i] = VK_NULL_HANDLE;
+    }
     for (uint32_t i = 0; i < v->sc_n; i++) vkDestroyImageView(v->dev, v->sc_view[i], NULL);
     v->sc_n = 0;
     if (v->sc) vkDestroySwapchainKHR(v->dev, v->sc, NULL);
@@ -496,6 +760,10 @@ vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *tit
     }
     vf_view *v = calloc(1, sizeof(vf_view));
     v->core = core;
+    /* Пока окно не знает о двух очередях (таймлайнов нет), кадр читает буфер
+     * физики напрямую и «готов» всегда. Двухочередной режим сбросит это в
+     * `vf_view_tick_ready`, как только получит значение публикации. */
+    v->tl_ready = 1;
     v->shader_dir = shader_dir;
     /* Девайс, очередь и семейство — ядра. Ядро уже создало instance с
      * расширениями окна (vf_init_ext), поэтому surface делается на нём же:
@@ -555,24 +823,64 @@ vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *tit
     dpi.pPoolSizes = ps;
     if (!ok(vkCreateDescriptorPool(v->dev, &dpi, NULL, &v->dpool), "dpool")) return st(9, "dpool");
 
-    VkDescriptorSetAllocateInfo da = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    da.descriptorPool = v->dpool;
-    da.descriptorSetCount = 1;
-    da.pSetLayouts = &v->dsl;
-    if (!ok(vkAllocateDescriptorSets(v->dev, &da, &v->dset), "dset")) return st(10, "dset");
+    /* Пул наборов под ПРОХОДЫ МАРЧИНГА (см. vf_view_mesh_pass): один набор на
+     * проход, до VF_MESH_STEPS_MAX проходов, в каждом до 5 storage-буферов.
+     * Пул свой на слот кадра: сбрасывается в vf_view_begin, когда fence слота
+     * уже дождались. */
+    {
+        VkDescriptorPoolSize mps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * VF_MESH_STEPS_MAX};
+        VkDescriptorPoolCreateInfo mpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        mpi.maxSets = VF_MESH_STEPS_MAX;
+        mpi.poolSizeCount = 1;
+        mpi.pPoolSizes = &mps;
+        for (int i = 0; i < VF_FIF; i++) {
+            if (!ok(vkCreateDescriptorPool(v->dev, &mpi, NULL, &v->dpool_mesh[i]), "dpool_mesh"))
+                return st(19, "dpool_mesh");
+        }
+    }
 
-    if (!make_buffer(v, sizeof(float) * 24, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &v->ubo, &v->ubo_mem,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-        return st(11, "ubo");
-    vkMapMemory(v->dev, v->ubo_mem, 0, VK_WHOLE_SIZE, 0, &v->ubo_ptr);
-    VkDescriptorBufferInfo dbi = {v->ubo, 0, sizeof(float) * 24};
-    VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    wd.dstSet = v->dset;
-    wd.dstBinding = 0;
-    wd.descriptorCount = 1;
-    wd.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    wd.pBufferInfo = &dbi;
-    vkUpdateDescriptorSets(v->dev, 1, &wd, 0, NULL);
+    /* Набор — СВОЙ на кадр в полёте: пока GPU читает UBO кадра N, CPU пишет
+     * камеру кадра N+1. */
+    for (int i = 0; i < VF_FIF; i++) {
+        VkDescriptorSetAllocateInfo da = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = v->dpool;
+        da.descriptorSetCount = 1;
+        da.pSetLayouts = &v->dsl;
+        if (!ok(vkAllocateDescriptorSets(v->dev, &da, &v->dset_fif[i]), "dset")) return st(10, "dset");
+        if (!make_buffer(v, sizeof(float) * 24, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &v->ubo,
+                         &v->ubo_mem,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            return st(11, "ubo");
+        vkMapMemory(v->dev, v->ubo_mem, 0, VK_WHOLE_SIZE, 0, &v->ubo_ptr);
+        VkDescriptorBufferInfo dbi = {v->ubo, 0, sizeof(float) * 24};
+        VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wd.dstSet = v->dset_fif[i];
+        wd.dstBinding = 0;
+        wd.descriptorCount = 1;
+        wd.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        wd.pBufferInfo = &dbi;
+        vkUpdateDescriptorSets(v->dev, 1, &wd, 0, NULL);
+        /* UBO/набор кадра i — в массивы, чтобы был доступ по слоту. Держим
+         * отдельные массивы: ubo/ubo_ptr выше — «текущий» слот. */
+        v->ubo_slot[i] = v->ubo;
+        v->ubo_mem_slot[i] = v->ubo_mem;
+        v->ubo_ptr_slot[i] = v->ubo_ptr;
+    }
+    v->dset = v->dset_fif[0];
+
+
+    /* Вершинный буфер оверлея: host-visible и постоянно замапен — вершины
+     * собираются на CPU каждый кадр. Свой на слот: кадр в полёте читает буфер
+     * СВОЕГО слота, а CPU пишет буфер следующего — пересечься они не могут. */
+    for (int i = 0; i < VF_FIF; i++) {
+        if (!make_buffer(v, VF_UI_VBUF_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &v->ui_vbuf[i],
+                         &v->ui_vmem[i],
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            return st(18, "ui vbuf");
+        vkMapMemory(v->dev, v->ui_vmem[i], 0, VK_WHOLE_SIZE, 0, (void **)&v->ui_ptr_fif[i]);
+    }
+    v->ui_ptr = v->ui_ptr_fif[0];
+    v->ui_cap = VF_UI_VBUF_BYTES / (sizeof(float) * 6);
 
     // Порядок важен: конвейерам нужен render pass, а ему — формат swapchain.
     if (!make_depth(v)) return st(13, "depth");
@@ -587,15 +895,52 @@ vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *tit
     VkCommandBufferAllocateInfo ca = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ca.commandPool = v->cmd_pool;
     ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ca.commandBufferCount = 1;
-    if (!ok(vkAllocateCommandBuffers(v->dev, &ca, &v->cmd), "cmd buffer")) return st(17, "cmd");
+    ca.commandBufferCount = VF_FIF;
+    if (!ok(vkAllocateCommandBuffers(v->dev, &ca, v->cmd_fif), "cmd buffer")) return st(17, "cmd");
 
     VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    vkCreateSemaphore(v->dev, &si, NULL, &v->sem_ready);
-    vkCreateSemaphore(v->dev, &si, NULL, &v->sem_done);
+    for (int i = 0; i < VF_FIF; i++) vkCreateSemaphore(v->dev, &si, NULL, &v->sem_ready_fif[i]);
+    for (uint32_t i = 0; i < MAX_SWAP; i++) vkCreateSemaphore(v->dev, &si, NULL, &v->sem_done_img[i]);
     VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    vkCreateFence(v->dev, &fi, NULL, &v->fence);
+    for (int i = 0; i < VF_FIF; i++) vkCreateFence(v->dev, &fi, NULL, &v->fence_fif[i]);
+    v->cmd = v->cmd_fif[0];
+    v->fence = v->fence_fif[0];
+    v->sem_ready = v->sem_ready_fif[0];
+
+    /* Метки GPU на кадр: две на слот (начало и конец command buffer).
+     * Результат забирается на следующем кадре этого слота — внутри кадра
+     * ничего не ждётся, картинка и поток не сериализуются диагностикой. */
+    VkPhysicalDeviceProperties pr;
+    vkGetPhysicalDeviceProperties(v->phys, &pr);
+    v->ts_period_ms = (double)pr.limits.timestampPeriod * 1e-6;
+    /* Кадров в полёте: 2 (по умолчанию). VF_FIF=1 — прежний, однокадровый
+     * путь: он и даёт «кадр стоит, пока GPU рисует предыдущий». */
+    v->n_fif = VF_FIF;
+    if (getenv("VF_FIF")) {
+        int n = atoi(getenv("VF_FIF"));
+        if (n >= 1 && n <= VF_FIF) v->n_fif = n;
+    }
+    uint32_t qn = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(v->phys, &qn, NULL);
+    VkQueueFamilyProperties *qprops = calloc(qn ? qn : 1, sizeof(*qprops));
+    if (qprops) vkGetPhysicalDeviceQueueFamilyProperties(v->phys, &qn, qprops);
+    v->ts_ok = v->ts_period_ms > 0.0 && qprops && v->qfam < qn &&
+               qprops[v->qfam].timestampValidBits > 0;
+    free(qprops);
+    VkQueryPoolCreateInfo qci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qci.queryCount = 2;
+    if (v->ts_ok)
+    for (int i = 0; i < VF_FIF; i++) {
+        if (!ok(vkCreateQueryPool(v->dev, &qci, NULL, &v->fq[i]), "query pool(frame)")) return st(19, "fq");
+        if (!make_buffer(v, 2 * sizeof(uint64_t),
+                         VK_BUFFER_USAGE_TRANSFER_DST_BIT, &v->fts[i], &v->fts_mem[i],
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            return st(19, "fts");
+        vkMapMemory(v->dev, v->fts_mem[i], 0, VK_WHOLE_SIZE, 0, (void **)&v->fts_ptr[i]);
+    }
+
 
     *out = v;
     fprintf(stderr, "[view] %s · %ux%u\n", v->gpu_name, v->extent.width, v->extent.height);
@@ -618,7 +963,22 @@ static int make_swapchain_shaders(vf_view *v) {
     vkDestroyShaderModule(v->dev, fs, NULL);
     vkDestroyShaderModule(v->dev, lvs, NULL);
     vkDestroyShaderModule(v->dev, lfs, NULL);
-    return v->pipe_mesh && v->pipe_line;
+    if (!v->pipe_mesh || !v->pipe_line) return 0;
+
+    /* Оверлей диагностики — необязателен: если SPIR-V для него нет, окно
+     * обязано подняться, а оверлей просто не рисуется (числа остаются в
+     * консоли). Поэтому ошибки здесь не валят инициализацию. */
+    VkShaderModule uvs = load_shader(v->dev, v->shader_dir, "view_ui.vert.spv");
+    VkShaderModule ufs = load_shader(v->dev, v->shader_dir, "view_ui.frag.spv");
+    if (uvs && ufs) {
+        VkPipelineLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        if (ok(vkCreatePipelineLayout(v->dev, &lci, NULL, &v->lay_ui), "pipeline layout(ui)"))
+            v->pipe_ui = make_ui_pipeline(v, v->lay_ui, uvs, ufs);
+    }
+    if (uvs) vkDestroyShaderModule(v->dev, uvs, NULL);
+    if (ufs) vkDestroyShaderModule(v->dev, ufs, NULL);
+    if (!v->pipe_ui) fprintf(stderr, "[view] оверлей стадий недоступен (нет view_ui SPIR-V)\n");
+    return 1;
 }
 
 /* Режим показа: 0 — FIFO (развёртка сама задаёт ритм, ограничитель кадра
@@ -638,15 +998,26 @@ void vf_view_free(vf_view *v) {
     drop_swapchain(v);
     if (v->pipe_mesh) vkDestroyPipeline(v->dev, v->pipe_mesh, NULL);
     if (v->pipe_line) vkDestroyPipeline(v->dev, v->pipe_line, NULL);
+    if (v->pipe_ui) vkDestroyPipeline(v->dev, v->pipe_ui, NULL);
     if (v->lay_mesh) vkDestroyPipelineLayout(v->dev, v->lay_mesh, NULL);
     if (v->lay_line) vkDestroyPipelineLayout(v->dev, v->lay_line, NULL);
+    if (v->lay_ui) vkDestroyPipelineLayout(v->dev, v->lay_ui, NULL);
     if (v->rp) vkDestroyRenderPass(v->dev, v->rp, NULL);
     if (v->dpool) vkDestroyDescriptorPool(v->dev, v->dpool, NULL);
+    for (int i = 0; i < VF_FIF; i++) {
+        if (v->dpool_mesh[i]) vkDestroyDescriptorPool(v->dev, v->dpool_mesh[i], NULL);
+    }
     if (v->dsl) vkDestroyDescriptorSetLayout(v->dev, v->dsl, NULL);
-    free_buffer(v, v->ubo, v->ubo_mem);
-    if (v->sem_ready) vkDestroySemaphore(v->dev, v->sem_ready, NULL);
-    if (v->sem_done) vkDestroySemaphore(v->dev, v->sem_done, NULL);
-    if (v->fence) vkDestroyFence(v->dev, v->fence, NULL);
+    for (int i = 0; i < VF_FIF; i++) {
+        free_buffer(v, v->ubo_slot[i], v->ubo_mem_slot[i]);
+        if (v->fq[i]) vkDestroyQueryPool(v->dev, v->fq[i], NULL);
+        free_buffer(v, v->fts[i], v->fts_mem[i]);
+        if (v->sem_ready_fif[i]) vkDestroySemaphore(v->dev, v->sem_ready_fif[i], NULL);
+        if (v->fence_fif[i]) vkDestroyFence(v->dev, v->fence_fif[i], NULL);
+    }
+    for (uint32_t i = 0; i < MAX_SWAP; i++)
+        if (v->sem_done_img[i]) vkDestroySemaphore(v->dev, v->sem_done_img[i], NULL);
+    for (int i = 0; i < VF_FIF; i++) free_buffer(v, v->ui_vbuf[i], v->ui_vmem[i]);
     if (v->cmd_pool) vkDestroyCommandPool(v->dev, v->cmd_pool, NULL);
     /* девайс и instance принадлежат ядру — здесь только своё */
     if (v->surf) vkDestroySurfaceKHR(v->inst, v->surf, NULL);
@@ -686,9 +1057,17 @@ int vf_view_poll(vf_view *v, vf_input *in) {
             case SDLK_R: in->key_r = 1; break;
             case SDLK_T: in->key_t = 1; break;
             case SDLK_F: in->key_f = 1; break;
+            /* F3 — переключатель диагностики стадий (как в Minecraft). Автоповтор
+             * SDL не считаем: иначе удержание клавиши мигало бы таблицей. */
+            case SDLK_F3:
+                if (!e.key.repeat) in->key_f3 = 1;
+                break;
             case SDLK_ESCAPE: in->alive = 0; break;
             default: break;
             }
+            /* Раскладка может дать другой keycode на той же физической клавише —
+             * F3 ловим ещё и по scancode. */
+            if (e.key.scancode == SDL_SCANCODE_F3 && !e.key.repeat) in->key_f3 = 1;
             break;
         default:
             break;
@@ -706,6 +1085,11 @@ int vf_view_poll(vf_view *v, vf_input *in) {
         in->key_e = ks[SDL_SCANCODE_E];
         in->shift = ks[SDL_SCANCODE_LSHIFT] || ks[SDL_SCANCODE_RSHIFT];
         in->ctrl = ks[SDL_SCANCODE_LCTRL] || ks[SDL_SCANCODE_RCTRL];
+        /* F3 — переключатель, поэтому важен только фронт нажатия: удержание
+         * (и автоповтор) не должны мигать диагностикой. */
+        int f3 = ks[SDL_SCANCODE_F3] ? 1 : 0;
+        if (f3 && !v->f3_prev) in->key_f3 = 1;
+        v->f3_prev = f3;
     }
     SDL_MouseButtonFlags flags = SDL_GetMouseState(&in->mx, &in->my);
     in->lmb = (flags & SDL_BUTTON_LMASK) != 0;
@@ -782,9 +1166,181 @@ int32_t vf_view_add_lines(vf_view *v, const float *pts, uint32_t n_lines) {
 
 // ---------------------------------------------------------------- кадр
 
+/* Имена фаз — ASCII: оверлей рисует их встроенным шрифтом 5x7. */
+static const char *const ph_names[] = {"wait fence", "acquire", "record", "lock sub",
+                                       "submit", "lock pres", "present", "interval"};
+/* Фазы, которые стоит видеть в оверлее в этом порядке (без IVL — она есть в
+ * строке заголовка вместе с простоем GPU). */
+static const int ph_show[] = {VF_PH_WAIT, VF_PH_ACQ, VF_PH_REC, VF_PH_LOCK,
+                              VF_PH_SUB, VF_PH_PLOCK, VF_PH_PRES};
+
+/* Итог окна по ряду чисел: мин / среднее / макс / p99. */
+static void stat_of(const float *s, uint32_t n, float *out) {
+    float t[VF_PH_SAMPLES];
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    if (n == 0) return;
+    double sum = 0.0;
+    uint32_t m = 0; /* сколько значений годных: отрицательные — «нет данных» */
+    float mn = 0.0f, mx = 0.0f;
+    for (uint32_t i = 0; i < n; i++) {
+        if (s[i] < 0.0f) continue;
+        if (m == 0 || s[i] < mn) mn = s[i];
+        if (m == 0 || s[i] > mx) mx = s[i];
+        sum += (double)s[i];
+        t[m++] = s[i];
+    }
+    if (m == 0) return;
+    /* p99 — сортировкой копии: сэмплов за секунду 200-400, это дешевле, чем
+     * держать гистограмму, и точно. */
+    for (uint32_t i = 1; i < m; i++) {
+        float x = t[i];
+        uint32_t j = i;
+        while (j > 0 && t[j - 1] > x) { t[j] = t[j - 1]; j--; }
+        t[j] = x;
+    }
+    out[0] = mn;
+    out[1] = (float)(sum / (double)m);
+    out[2] = mx;
+    out[3] = t[(uint32_t)((double)(m - 1) * 0.99)];
+}
+
+/* Итог окна по одной фазе кадра. */
+static void ph_summarize(vf_view *v, int ph, float *out) {
+    float s[VF_PH_SAMPLES];
+    uint32_t n = v->ph_n;
+    for (uint32_t i = 0; i < n; i++) s[i] = v->ph[i][ph];
+    stat_of(s, n, out);
+}
+
+/* Закрыть окно: посчитать итоги, напечатать блок «фазы кадра». */
+static void ph_close_window(vf_view *v) {
+    for (int p = 0; p < VF_PH_N; p++) ph_summarize(v, p, v->ph_stat[p]);
+    stat_of(v->ph_gap, v->ph_n, v->ph_gap_stat);
+    v->ph_win_frames = v->ph_n;
+    if (v->perf_show && v->ph_n > 0) {
+        printf("[perf] кадр: %u кадров · фазы CPU, мс (мин / среднее / макс / p99)\n",
+               (unsigned)v->ph_n);
+        for (unsigned k = 0; k < sizeof(ph_show) / sizeof(ph_show[0]); k++) {
+            int p = ph_show[k];
+            const float *st = v->ph_stat[p];
+            printf("  %-12s %6.3f %8.3f %8.3f %8.3f\n", ph_names[p], (double)st[0],
+                   (double)st[1], (double)st[2], (double)st[3]);
+        }
+        printf("  %-12s %6.3f %8.3f %8.3f %8.3f\n", "interval", (double)v->ph_stat[VF_PH_IVL][0],
+               (double)v->ph_stat[VF_PH_IVL][1], (double)v->ph_stat[VF_PH_IVL][2],
+               (double)v->ph_stat[VF_PH_IVL][3]);
+        if (v->ts_ok) {
+            const float *g = v->ph_gap_stat;
+            printf("  %-12s %6.3f %8.3f %8.3f %8.3f\n", "gpu idle", (double)g[0],
+                   (double)g[1], (double)g[2], (double)g[3]);
+        }
+        fflush(stdout);
+    }
+    v->ph_n = 0;
+    v->ph_w0 = now_ms();
+}
+
+/* Сложить фазы кадра в окно диагностики. Стоит микросекунды, поэтому работает
+ * всегда; печать — только когда таблица включена (F3 / VF_PERF=1). */
+static void push_frame_phases(vf_view *v) {
+    /* Простой GPU: начало этого кадра минус конец прошлого, тики → мс. Считаем
+     * ДО переключения слота: ts_start/ts_end этого слота прочитаны в begin. */
+    int slot = v->fif;
+    float gap = -1.0f; /* -1 — метки ещё не готовы (первые кадры) */
+    if (v->ts_ok && v->ts_prev_valid && v->ts_start[slot] > 0 && v->ts_prev_end > 0 &&
+        v->ts_start[slot] >= v->ts_prev_end) {
+        double g = (double)(v->ts_start[slot] - v->ts_prev_end) * v->ts_period_ms;
+        /* Санитарный потолок: если домен часов не тот, числа будут абсурдными,
+         * и лучше не показывать их вовсе, чем «простой 4000 секунд». */
+        if (g >= 0.0 && g < 1000.0) gap = (float)g;
+    }
+    if (v->ts_ok) {
+        v->ts_prev_end = v->ts_end[slot];
+        v->ts_prev_valid = 1;
+    }
+    if (v->ph_n >= VF_PH_SAMPLES) ph_close_window(v);
+    memcpy(v->ph[v->ph_n], v->ph_cur, sizeof(v->ph_cur));
+    v->ph_gap[v->ph_n] = gap;
+    v->ph_n++;
+    if (v->ph_w0 <= 0.0) v->ph_w0 = now_ms();
+    if (now_ms() - v->ph_w0 >= 1000.0) ph_close_window(v);
+}
+
+/* Записать дескриптор буфера тел в набор одного слота кольца. */
+static void write_body_binding(vf_view *v, int slot) {
+    VkBuffer want = v->body_buf_want ? v->body_buf_want : v->body_buf;
+    if (!want) return;
+    VkDescriptorBufferInfo dbi = {want, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet wd;
+    memset(&wd, 0, sizeof(wd));
+    wd.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    wd.dstSet = v->dset_fif[slot];
+    wd.dstBinding = 1;
+    wd.descriptorCount = 1;
+    wd.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    wd.pBufferInfo = &dbi;
+    vf_ctx_lock(v->core);
+    vkUpdateDescriptorSets(v->dev, 1, &wd, 0, NULL);
+    vf_ctx_unlock(v->core);
+    v->body_dirty[slot] = 0;
+}
+
+/* Набор слота: перед использованием применяем отложенное обновление буфера
+ * тел — fence этого слота только что дождались, значит его набор свободен. */
+static VkDescriptorSet dset_fif_of(vf_view *v, int slot) {
+    if (v->body_dirty[slot]) write_body_binding(v, slot);
+    return v->dset_fif[slot];
+}
+
 void vf_view_begin(vf_view *v, float r, float g, float b) {
-    vkWaitForFences(v->dev, 1, &v->fence, VK_TRUE, UINT64_MAX);
+    double t_begin = now_ms();
+    int slot = v->fif;
+    /* Сброс — ДО любых ранних выходов (acquire может не дать образ): иначе
+     * «в этом кадре марчинг записан» осталось бы с прошлого кадра. */
+    v->mesh_marched = 0;
+    VkFence fen = v->fence_fif[slot];
+    for (int i = 0; i < VF_PH_N; i++) v->ph_cur[i] = 0.0f;
+    /* Интервал между началами кадров: с ним видно, сколько поток реально
+     * простаивает (интервал минус работа), а не только где он стоит. */
+    if (v->ph_prev_begin > 0.0) v->ph_cur[VF_PH_IVL] = (float)(t_begin - v->ph_prev_begin);
+    v->ph_prev_begin = t_begin;
+
+    /* Ждём ТОЛЬКО свой слот кольца: с двумя кадрами в полёте это кадр N-2, а не
+     * предыдущий. С одним кадром здесь стояло всё время кадра на GPU — отсюда и
+     * «ладнo, но иногда дёргается»: интервал = GPU + CPU, без перекрытия. */
+    double t = now_ms();
+    vkWaitForFences(v->dev, 1, &fen, VK_TRUE, UINT64_MAX);
+    v->ph_cur[VF_PH_WAIT] = (float)(now_ms() - t);
+
+    /* Метки GPU прошлого кадра этого слота: он закрыт (fence), значит буфер
+     * цел и читается без ожидания. */
+    if (v->ts_ok) {
+        v->ts_start[slot] = v->fts_ptr[slot][0];
+        v->ts_end[slot] = v->fts_ptr[slot][1];
+        /* Длительность кадра на GPU — из этой же пары меток. Нужна строке
+         * нагрузки (`[load]`): «сколько GPU занят нашими потоками» складывает
+         * такт с кадром, и без второго слагаемого оценка занижена вдвое на
+         * 60 fps. Одна пара меток на кадр — второго замера нет.
+         * Санитарный потолок, как у «простоя GPU»: домен часов бывает чужой
+         * (lavapipe отдаёт мусор), и «кадр 4.6e12 мс» хуже, чем прочерк. */
+        double dt_ms = v->ts_start[slot] > 0
+                           ? (double)(v->ts_end[slot] - v->ts_start[slot]) * v->ts_period_ms
+                           : 0.0;
+        v->frame_gpu_ms = (dt_ms > 0.0 && dt_ms < 1000.0) ? (float)dt_ms : 0.0f;
+    }
+
+    v->cmd = v->cmd_fif[slot];
+    v->fence = fen;
+    v->sem_ready = v->sem_ready_fif[slot];
+    v->ubo_ptr = v->ubo_ptr_slot[slot];
+    /* Оверлей — буфер СВОЕГО слота: прошлый кадр этого слота закрыт fence'ом
+     * (ждём выше), другого слота — пишет в свой буфер, не в этот. */
+    v->ui_ptr = v->ui_ptr_fif[slot];
+    v->ui_buf = v->ui_vbuf[slot];
+    v->dset = dset_fif_of(v, slot);
+
     uint32_t img = 0;
+    t = now_ms();
     VkResult ar = vkAcquireNextImageKHR(v->dev, v->sc, UINT64_MAX, v->sem_ready, VK_NULL_HANDLE, &img);
     if (ar == VK_ERROR_OUT_OF_DATE_KHR || ar == VK_SUBOPTIMAL_KHR) {
         vkDeviceWaitIdle(v->dev);
@@ -794,10 +1350,15 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
         make_framebuffers(v);
         ar = vkAcquireNextImageKHR(v->dev, v->sc, UINT64_MAX, v->sem_ready, VK_NULL_HANDLE, &img);
     }
+    v->ph_cur[VF_PH_ACQ] = (float)(now_ms() - t);
     if (ar != VK_SUCCESS) return;
     v->cur_img = img;
     vkResetFences(v->dev, 1, &v->fence);
     vkResetCommandBuffer(v->cmd, 0);
+    /* Пул наборов марчинга этого слота: его команды закрыты fence'ом (ждём
+     * выше), значит наборы свободны. */
+    if (v->dpool_mesh[slot]) vkResetDescriptorPool(v->dev, v->dpool_mesh[slot], 0);
+    v->ph_rec_start = now_ms();
 
     float *u = (float *)v->ubo_ptr;
     memcpy(u, v->vp, sizeof(v->vp));
@@ -806,6 +1367,10 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
 
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     vkBeginCommandBuffer(v->cmd, &bi);
+    if (v->ts_ok) {
+        vkCmdResetQueryPool(v->cmd, v->fq[slot], 0, 2);
+        vkCmdWriteTimestamp(v->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, v->fq[slot], 0);
+    }
     /* Физика отправляет такт асинхронно и не ждёт его: без барьера
      * вершинный шейдер может прочитать буфер тел, не увидев записи compute. */
     VkMemoryBarrier body_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -814,6 +1379,28 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
     vkCmdPipelineBarrier(v->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &body_barrier, 0,
                          NULL, 0, NULL);
+
+    /* МАРЧИНГ МЕШЕЙ: проходы, поставленные хостом (`vf_view_mesh_pass`),
+     * записываются ЗДЕСЬ — до render pass'а, в ТОТ ЖЕ command buffer, что и
+     * draw этого кадра. Поэтому «меш записан» и «меш нарисован» разводит
+     * барьер внутри одного submit'а, а не второй банк мешей (см.
+     * docs/plan-mesh-on-frame-queue.md). */
+    if (v->mesh_steps_n) {
+        vf_status mst = vf_cmd_steps(v->core, v->cmd, v->dpool_mesh[slot], v->mesh_steps,
+                                     v->mesh_steps_n);
+        if (mst.code != 0) {
+            /* Ошибка записи прохода — кадр всё равно идёт: пустые indirect-
+             * команды (их обнулил mesh_cmd, если дошёл) рисуют ноль. Молчать
+             * нельзя: это потеря геометрии. */
+            fprintf(stderr, "[view] марчинг: %s\n", mst.msg);
+        } else {
+            vf_status bs = vf_cmd_steps_to_draw(v->core, v->cmd);
+            if (bs.code != 0) fprintf(stderr, "[view] барьер марчинга: %s\n", bs.msg);
+            v->mesh_marched = 1;
+        }
+        v->mesh_steps_n = 0;
+    }
+
     VkClearValue clear[2];
     memset(clear, 0, sizeof(clear));
     clear[0].color.float32[0] = r;
@@ -837,24 +1424,121 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
     v->recording = 1;
 }
 
+/* Две очереди: семафоры ядра. tick — ждать перед кадром, frame — сигналить
+ * после (ядро по нему пускает такт писать в этот банк). NULL — выключено. */
+void vf_view_timelines(vf_view *v, void *tick_sem, void *frame_sem) {
+    if (!v) return;
+    v->tl_tick = (VkSemaphore)tick_sem;
+    v->tl_frame = (VkSemaphore)frame_sem;
+}
+
+/* Кадр читает банк, опубликованный тактом `value`: ждать его на GPU (обычно
+ * уже выполнено — такт публикует на такт раньше).
+ *
+ * Вызывать КАЖДЫЙ кадр: значение может появиться в любой момент (первый такт
+ * приходит через период физики, а окно уже рисует). Однократной защёлки быть
+ * не должно — именно она оставляла окно на значении 0, и кадр читал банк, в
+ * который ещё никто не писал. value == 0 — публикации нет: банк не читается
+ * (пустая сцена), ждать нечего. */
+void vf_view_tick_ready(vf_view *v, uint64_t value, uint32_t bank) {
+    if (!v) return;
+    if (!v->tl_tick) {
+        /* Одна очередь: кадр читает буфер физики напрямую, ждать нечего. */
+        v->tl_wait = 0;
+        v->tl_ready = 1;
+        v->bank = bank;
+        return;
+    }
+    v->tl_wait = value;
+    v->tl_ready = value > 0;
+    v->bank = bank;
+}
+
+/* --- марчинг мешей: очередь проходов на кадр ------------------------------
+ *
+ * Хост (Rust) решает, КОГДА пересобирать меши (событие состава тел, не каждый
+ * кадр), готовит самодостаточные проходы (`mesh_cmd.comp` + `marching_tets.comp`
+ * по буферам пула) и отдаёт их здесь. Окно записывает их в СВОЙ command buffer
+ * ДО render pass'а (см. vf_view_begin) — то есть меш и его draw в одном
+ * submit'е, и порядок держит барьер, а не второй банк.
+ *
+ * Вызывать МЕЖДУ кадрами (до vf_view_begin следующего кадра). Список
+ * копируется: указатель хоста живёт один вызов. */
+void vf_view_mesh_pass(vf_view *v, const void *steps, uint32_t n) {
+    if (!v) return;
+    v->mesh_steps_n = 0;
+    if (!steps || !n) return;
+    if (n > VF_MESH_STEPS_MAX) {
+        fprintf(stderr,
+                "[view] марчинг: проходов %u > %u — лишние не записаны (часть пула "
+                "останется пустой)\n",
+                n, (unsigned)VF_MESH_STEPS_MAX);
+        n = VF_MESH_STEPS_MAX;
+    }
+    memcpy(v->mesh_steps, steps, (size_t)n * sizeof(vf_step));
+    v->mesh_steps_n = n;
+}
+
+/* Значение кадрового таймлайна, которым сигналит ПОСЛЕДНИЙ отправленный кадр.
+ * По нему такт узнаёт, что кадр, прочитавший поля поколения полей, дочитал их
+ * (см. «сигнал прочитано» в docs/plan-mesh-on-frame-queue.md). 0 — одной
+ * очереди нет таймлайнов: там порядок держит очередь, ждать нечего. */
+uint64_t vf_view_frame_value(const vf_view *v) { return v ? v->tl_value : 0; }
+
+int vf_view_mesh_marched(const vf_view *v) { return v ? v->mesh_marched : 0; }
+
 void vf_view_set_bodies(vf_view *v, void *buffer, uint32_t count) {
     if (!v || !buffer) return;
     v->body_buf = (VkBuffer)buffer;
+    v->body_buf_want = (VkBuffer)buffer;
     v->body_n = count;
-    VkDescriptorBufferInfo dbi = {v->body_buf, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    wd.dstSet = v->dset;
-    wd.dstBinding = 1;
-    wd.descriptorCount = 1;
-    wd.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    wd.pBufferInfo = &dbi;
-    vf_ctx_lock(v->core);
-    vkUpdateDescriptorSets(v->dev, 1, &wd, 0, NULL);
-    vf_ctx_unlock(v->core);
+    /* Набор можно менять, только если его команды уже исполнились. Слоты, чей
+     * fence ещё не закрыт, обновим в начале ИХ кадра (см. vf_view_begin). */
+    for (int i = 0; i < VF_FIF; i++) {
+        v->body_dirty[i] = 1;
+        if (v->fence_fif[i] && vkGetFenceStatus(v->dev, v->fence_fif[i]) == VK_SUCCESS) {
+            write_body_binding(v, i);
+        }
+    }
+}
+
+/* Меш из буферов ядра: вершины/индексы/команда приходят ПАРАМЕТРАМИ каждого
+ * кадра (окно их не хранит — при росте ёмкости ядро пересоздаёт буферы, и
+ * сохранённый handle стал бы висячим; см. vf_view_draw_gpu_mesh в .h). */
+static void draw_gpu_mesh(vf_view *v, uint32_t body, float alpha, const float *tint,
+                          VkBuffer vbuf, VkBuffer ibuf, VkBuffer indirect, uint64_t cmd_off) {
+    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_mesh);
+    /* поза — в буфере тел, здесь только «какое тело» и alpha сглаживания */
+    float pick[4] = {(float)body, alpha, 0.0f, 0.0f};
+    vkCmdPushConstants(v->cmd, v->lay_mesh, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                       0, 16, tint);
+    vkCmdPushConstants(v->cmd, v->lay_mesh, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                       16, 16, pick);
+    VkDeviceSize off = 0;
+    /* вершины и команда — в памяти устройства: CPU не знает ни числа вершин,
+     * ни вершин вообще */
+    vkCmdBindDescriptorSets(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->lay_mesh, 0, 1,
+                            &v->dset, 0, NULL);
+    vkCmdBindVertexBuffers(v->cmd, 0, 1, &vbuf, &off);
+    vkCmdBindIndexBuffer(v->cmd, ibuf, 0, VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexedIndirect(v->cmd, indirect, cmd_off, 1,
+                             sizeof(VkDrawIndexedIndirectCommand));
+}
+
+void vf_view_draw_gpu_mesh(vf_view *v, uint32_t body, float alpha, const float *tint,
+                           uint64_t vbuf, uint64_t ibuf, uint64_t indirect, uint64_t cmd_off) {
+    if (!v || !v->recording) return;
+    /* Публикации ещё нет (value == 0): банк не читается — пропускаем меши.
+     * Кадр всё равно отправляется (clear + оверлей), сцена пустая до первой
+     * публикации, а не мусор из недозалитого банка. */
+    if (v->tl_tick && !v->tl_ready) return;
+    if (!vbuf || !ibuf || !indirect) return;
+    draw_gpu_mesh(v, body, alpha, tint, (VkBuffer)vbuf, (VkBuffer)ibuf,
+                  (VkBuffer)indirect, cmd_off);
 }
 
 void vf_view_draw(vf_view *v, int32_t mesh, uint32_t body, float alpha, const float *tint) {
-    if (!v->recording || mesh < 0 || mesh >= v->n_shapes) return;
+    if (!v || !v->recording || mesh < 0 || mesh >= v->n_shapes) return;
     gpu_shape *g = &v->shapes[mesh];
     if (g->is_lines) return;
     vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_mesh);
@@ -885,10 +1569,460 @@ void vf_view_draw_lines(vf_view *v, int32_t lines, const float *model, const flo
     vkCmdDraw(v->cmd, g->n_idx, 1, 0, 0);
 }
 
+// ---------------------------------------------------------------- оверлей стадий
+//
+// Текст рисуется встроенным растровым шрифтом 5x7: каждый включённый пиксель
+// знака — квад. Примитивов много, зато нет ни SDL_ttf, ни файлов шрифтов, и
+// оверлей работает везде, где работает окно.
+
+static void ui_quad(vf_view *v, float x, float y, float w, float h, const float *c) {
+    if (!v->ui_ptr || v->ui_n + 6 > v->ui_cap) return;
+    float W = (float)v->extent.width, H = (float)v->extent.height;
+    float x0 = 2.0f * x / W - 1.0f;
+    float y0 = 2.0f * y / H - 1.0f;
+    float x1 = 2.0f * (x + w) / W - 1.0f;
+    float y1 = 2.0f * (y + h) / H - 1.0f;
+    const float px[6][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y0}, {x1, y1}, {x0, y1}};
+    for (int i = 0; i < 6; i++) {
+        float *p = v->ui_ptr + (size_t)v->ui_n * 6;
+        p[0] = px[i][0];
+        p[1] = px[i][1];
+        p[2] = c[0];
+        p[3] = c[1];
+        p[4] = c[2];
+        p[5] = c[3];
+        v->ui_n++;
+    }
+}
+
+/* Строка ASCII-текста. c — цвет, scale — целое увеличение пикселя шрифта. */
+static void ui_text(vf_view *v, float x, float y, float scale, const float *c, const char *t) {
+    for (; *t; t++) {
+        unsigned char ch = (unsigned char)*t;
+        if (ch < VF_FONT_FIRST || ch > VF_FONT_LAST) ch = '?';
+        const unsigned char *g = &vf_font5x7[(ch - VF_FONT_FIRST) * 5];
+        for (int col = 0; col < 5; col++) {
+            /* Вертикальные серии бит рисуем одним квадом, а не по пикселю:
+             * вершин втрое меньше при том же виде. */
+            int row = 0;
+            while (row < 7) {
+                if ((g[col] >> row) & 1) {
+                    int run = 1;
+                    while (row + run < 7 && ((g[col] >> (row + run)) & 1)) run++;
+                    ui_quad(v, x + col * scale, y + row * scale, scale, run * scale, c);
+                    row += run;
+                } else {
+                    row++;
+                }
+            }
+        }
+        x += 6.0f * scale;
+    }
+}
+
+/* Три числа стадии одной строкой: «мин / сред / макс». При крупных значениях
+ * переходим на одну цифру после точки — иначе триплет налезает на долю. */
+static void fmt_triplet(char *buf, size_t n, float mn, float me, float mx) {
+    if (mx < 10.0f) {
+        snprintf(buf, n, "%.2f / %.2f / %.2f", (double)mn, (double)me, (double)mx);
+    } else {
+        snprintf(buf, n, "%.1f / %.1f / %.1f", (double)mn, (double)me, (double)mx);
+    }
+}
+
+/* График истории: n отсчётов на w пикселей, верх — vmax. Столбики 1-2 px без
+ * заливки: график — фон под цифрами, а не цветное пятно; новых конвейеров не
+ * нужно, всё те же квады из ui_quad. guide_ms — линия бюджета (16.7 мс кадра
+ * при 60 Гц, 50 мс такта при 20 Гц): по ней видно, сколько бюджета съедено. */
+static void ui_graph(vf_view *v, float x, float y, float w, float h,
+                     const float *s, uint32_t n, float vmax,
+                     const float *bar, const float *line_col, float guide_ms) {
+    if (n == 0 || vmax <= 0.0f) return;
+    float fr[4] = {line_col[0], line_col[1], line_col[2], 0.22f};
+    ui_quad(v, x, y, w, 1.0f, fr);
+    ui_quad(v, x, y + h - 1.0f, w, 1.0f, fr);
+    ui_quad(v, x, y, 1.0f, h, fr);
+    ui_quad(v, x + w - 1.0f, y, 1.0f, h, fr);
+    float bw = w / (float)n;
+    float bw_draw = bw > 1.6f ? bw - 0.6f : 1.0f;
+    for (uint32_t i = 0; i < n; i++) {
+        float val = s[i];
+        if (!(val > 0.0f)) continue;
+        float bh = h * val / vmax;
+        if (bh > h) bh = h;
+        if (bh < 1.0f) bh = 1.0f;
+        ui_quad(v, x + bw * (float)i, y + h - bh, bw_draw, bh, bar);
+    }
+    /* Линия бюджета — ПОВЕРХ столбиков: когда такт упирается в 500 мс, линия
+     * 50 мс проходит у самого низа и столбики её перекрывают. Рисуем последней
+     * и чуть плотнее, чтобы «сколько бюджета осталось» читалось всегда. */
+    float gl[4] = {line_col[0], line_col[1], line_col[2], 0.85f};
+    if (guide_ms > 0.0f && guide_ms < vmax)
+        ui_quad(v, x, y + h - h * guide_ms / vmax, w, 1.0f, gl);
+}
+
+/* Бюджет кадра и такта: 60 Гц и 20 Гц. Линии на графиках — про них. */
+#define VF_FRAME_BUDGET_MS 16.7f
+#define VF_TICK_BUDGET_MS 50.0f
+
+/* Верх шкалы по максимуму истории, округлённый до шага step (5 мс для кадра,
+ * 10 мс для такта), чтобы подпись была круглой, а не «0-13». */
+static float scale_top(float v, float step) {
+    float s = step;
+    while (s < v && s < 4000.0f) s += step;
+    return s;
+}
+
+/* Частота одной строкой: целые от 10 и выше, десятые ниже. На просадках
+ * «2 fps» и «0 fps» скрывали бы разницу между 0.3 и 9 — а именно там и
+ * интересно. */
+static void fmt_rate(char *buf, size_t n, float v) {
+    if (v >= 10.0f) {
+        snprintf(buf, n, "%.0f", (double)v);
+    } else {
+        snprintf(buf, n, "%.1f", (double)v);
+    }
+}
+
+static void draw_perf_overlay(vf_view *v) {
+    if (!v->pipe_ui || !v->ui_ptr || !v->perf_show || !v->recording) return;
+    v->ui_n = 0;
+
+    const float bg[4] = {0.035f, 0.05f, 0.075f, 0.88f};
+    const float title[4] = {0.78f, 0.86f, 1.0f, 1.0f};
+    const float head[4] = {0.55f, 0.62f, 0.72f, 1.0f};
+    const float text[4] = {0.90f, 0.93f, 0.97f, 1.0f};
+    static const float pal[8][3] = {
+        {0.95f, 0.42f, 0.35f}, {0.98f, 0.68f, 0.30f}, {0.92f, 0.86f, 0.35f},
+        {0.48f, 0.82f, 0.44f}, {0.36f, 0.78f, 0.80f}, {0.42f, 0.60f, 0.95f},
+        {0.70f, 0.55f, 0.95f}, {0.92f, 0.50f, 0.75f},
+    };
+
+    const float sc = 2.0f, lh = 18.0f;
+    /* Панель шире прежней: «мин / сред / макс» идут одной группой — три числа
+     * рядом читаются как разброс стадии, а не как три несвязанных колонки. */
+    const float x0 = 10.0f, y0 = 10.0f, w = 620.0f;
+    /* Верх панели: заголовок, строка работы кадра, строка работы такта,
+     * подписи и два графика (250x40 каждый). Таблица стадий идёт под ними. */
+    const float yrate1 = y0 + 30.0f;
+    const float yrate2 = y0 + 48.0f;
+    const float ycap = y0 + 72.0f;
+    const float ygraph = y0 + 88.0f;
+    const float gh = 40.0f, gw = 250.0f;
+    const float yhead = ygraph + gh + 18.0f;
+    uint32_t nrows = v->perf_n;
+    /* Блок фаз кадра: заголовок + 7 фаз + строка интервала (+ простой GPU). */
+    uint32_t ph_rows = 0;
+    int ph_on = v->ph_win_frames > 0;
+    if (ph_on) ph_rows = (uint32_t)(sizeof(ph_show) / sizeof(ph_show[0])) + 2 + (v->ts_ok ? 1 : 0);
+    /* Шапка (заголовок + две строки частот + подписи + два графика) + строки
+     * стадий + строка ИТОГО такта (+ строка тел) + строка CCD, если она есть.
+     * Пока такта не было — две строки: строка частот уже нарисована, под ней
+     * «waiting for a physics tick». */
+    float h = (yhead - y0)
+            + lh * (float)(nrows ? nrows + 2 + (v->perf_scene_ok ? 1 : 0)
+                                      + (v->perf_mesh_ok ? 1 : 0)
+                                      + (v->ccd_ok ? 1 : 0)
+                            : 2)
+            + 8.0f;
+    /* Фазы кадра рисуются только вместе с таблицей стадий: при nrows == 0
+     * панель выходит раньше, и высоту блока добавляем ровно тогда же. */
+    if (nrows && ph_on) h += lh * (float)(ph_rows + 1) + 6.0f;
+    ui_quad(v, x0, y0, w, h, bg);
+
+
+    char line[96];
+    if (v->perf_tick_max_ms > 0.0f) {
+        char tri[48];
+        if (v->perf_tick_max_ms < 10.0f) {
+            snprintf(tri, sizeof tri, "%.2f/%.2f/%.2f",
+                     (double)v->perf_tick_min_ms, (double)v->perf_tick_mean_ms,
+                     (double)v->perf_tick_max_ms);
+        } else {
+            snprintf(tri, sizeof tri, "%.1f/%.1f/%.1f",
+                     (double)v->perf_tick_min_ms, (double)v->perf_tick_mean_ms,
+                     (double)v->perf_tick_max_ms);
+        }
+        snprintf(line, sizeof line, "GPU STAGES  tick %s ms  F3 toggle", tri);
+    } else {
+        snprintf(line, sizeof line, "GPU STAGES   no tick yet   F3 toggle");
+    }
+    ui_text(v, x0 + 10, y0 + 8, sc, title, line);
+
+    /* Времена — первой строкой: чаще всего хочется знать именно это. Здесь
+     * РАБОТА кадра и такта (миллисекунды нагрузки), а не период развёртки:
+     * период при 60 fps всегда 16.7 мс и о нагрузке не говорит ничего.
+     * Сами частоты остаются числом в конце строки — они полезны. */
+    if (v->rates_ok && v->rates_frames > 0) {
+        char fe[16], te[16];
+        fmt_rate(fe, sizeof fe, v->fps_mean);
+        fmt_rate(te, sizeof te, v->tps_mean);
+        snprintf(line, sizeof line, "frame ms %.1f (min %.1f max %.1f)   fps %s",
+                 (double)v->frame_mean_ms, (double)v->frame_min_ms,
+                 (double)v->frame_max_ms, fe);
+        ui_text(v, x0 + 10, yrate1, sc, title, line);
+        if (v->tick_max_ms > 0.0f) {
+            snprintf(line, sizeof line, "tick ms %.1f (min %.1f max %.1f)   tps %s",
+                     (double)v->tick_mean_ms, (double)v->tick_min_ms,
+                     (double)v->tick_max_ms, te);
+        } else {
+            /* Такт ещё не завершался — честнее прочерк, чем ноль мс. */
+            snprintf(line, sizeof line, "tick ms -- (no tick yet)   tps %s", te);
+        }
+        ui_text(v, x0 + 10, yrate2, sc, head, line);
+    } else {
+        ui_text(v, x0 + 10, yrate1, sc, head, "frame ms -- (min -- max --)   fps --");
+        ui_text(v, x0 + 10, yrate2, sc, head, "tick ms -- (min -- max --)   tps --");
+    }
+
+    /* Два графика — работа кадра и работа такта, мс. Шкала — по максимуму
+     * истории (с запасом), но не ниже бюджета: линия 16.7 мс (60 Гц) и 50 мс
+     * (20 Гц) должна быть видна, иначе график показывает нагрузку без ответа
+     * «сколько бюджета осталось». */
+    {
+        float fmax = 0.0f, tmax = 0.0f;
+        for (uint32_t i = 0; i < v->hist_n; i++) {
+            if (v->hist_frame[i] > fmax) fmax = v->hist_frame[i];
+            if (v->hist_tick[i] > tmax) tmax = v->hist_tick[i];
+        }
+        float fs = scale_top(fmax * 1.15f, 5.0f);
+        if (fs <= VF_FRAME_BUDGET_MS) fs = scale_top(VF_FRAME_BUDGET_MS * 1.1f, 5.0f);
+        float ts = scale_top(tmax * 1.15f, 10.0f);
+        if (ts <= VF_TICK_BUDGET_MS) ts = scale_top(VF_TICK_BUDGET_MS * 1.1f, 10.0f);
+        float bar[4] = {text[0], text[1], text[2], 0.55f};
+        /* Опорные линии — янтарные: их видно и поверх столбиков, и в пустом
+         * графике, и они не путаются с самими отсчётами. */
+        float guide[4] = {0.98f, 0.68f, 0.30f, 1.0f};
+        float gx2 = x0 + 12.0f + gw + 16.0f;
+        ui_graph(v, x0 + 12.0f, ygraph, gw, gh, v->hist_frame, v->hist_n, fs,
+                 bar, guide, VF_FRAME_BUDGET_MS);
+        ui_graph(v, gx2, ygraph, gw, gh, v->hist_tick, v->hist_n, ts,
+                 bar, guide, VF_TICK_BUDGET_MS);
+        snprintf(line, sizeof line, "frame 0-%.0f ms /16.7", (double)fs);
+        ui_text(v, x0 + 12.0f, ycap, sc, head, line);
+        snprintf(line, sizeof line, "tick 0-%.0f ms /50", (double)ts);
+        ui_text(v, gx2, ycap, sc, head, line);
+    }
+
+    if (nrows == 0) {
+        /* Такт ещё не закрыт (мир спит или диагностику только включили) — это
+         * не «нет данных», а именно «такт не приходил», и так и говорим. */
+        ui_text(v, x0 + 12, yhead + lh, sc, head, "waiting for a physics tick");
+        vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
+        VkDeviceSize off0 = 0;
+        vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off0);
+        vkCmdDraw(v->cmd, v->ui_n, 1, 0, 0);
+        v->ui_n = 0;
+        return;
+    }
+    ui_text(v, x0 + 12, yhead, sc, head, "stage");
+    ui_text(v, x0 + 210, yhead, sc, head, "min / mean / max");
+    ui_text(v, x0 + 470, yhead, sc, head, "share");
+
+    for (uint32_t i = 0; i < v->perf_n; i++) {
+        const vf_perf_row *r = &v->perf_rows[i];
+        float y = yhead + lh * (float)(i + 1);
+        float share = r->share;
+        if (share < 0.0f) share = 0.0f;
+        if (share > 100.0f) share = 100.0f;
+        /* Цвет — по имени стадии (сумма букв): у solve_contacts и solve_apply
+         * общий префикс, но полосы должны различаться. */
+        unsigned hsh = 0;
+        for (const char *p = r->name; *p; p++) hsh = hsh * 31u + (unsigned char)*p;
+        float bar[4] = {pal[hsh % 8][0], pal[hsh % 8][1], pal[hsh % 8][2], 0.30f};
+        float bw = (w - 24.0f) * share / 100.0f;
+        if (bw > 1.0f) ui_quad(v, x0 + 12, y, bw, lh - 5.0f, bar);
+
+        char name[24];
+        snprintf(name, sizeof name, "%.18s", r->name);
+        ui_text(v, x0 + 12, y + 4, sc, text, name);
+        fmt_triplet(line, sizeof line, r->min_ms, r->mean_ms, r->max_ms);
+        ui_text(v, x0 + 210, y + 4, sc, text, line);
+        snprintf(line, sizeof line, "%5.1f%%", (double)share);
+        ui_text(v, x0 + 470, y + 4, sc, text, line);
+    }
+
+    /* ИТОГО такта: та же тройка чисел, что в консоли. По ней видно, сколько
+     * такт стоит целиком и насколько он неровный — стадии её не заменяют. */
+    {
+        float y = yhead + lh * (float)(nrows + 1);
+        ui_text(v, x0 + 12, y + 4, sc, title, "total tick");
+        fmt_triplet(line, sizeof line, v->perf_tick_min_ms, v->perf_tick_mean_ms,
+                    v->perf_tick_max_ms);
+        ui_text(v, x0 + 210, y + 4, sc, title, line);
+        ui_text(v, x0 + 470, y + 4, sc, head, "100.0%");
+    }
+
+    /* Объём работы: просадка стадии без числа тел ничего не объясняет —
+     * 30 мс на 13 телах и на 60 телах это разные вещи. Спящие считаются как
+     * всего минус бодрствующие (отдельного счётчика для них нет). */
+    if (v->perf_scene_ok) {
+        float y = yhead + lh * (float)(nrows + 2);
+        uint32_t tot = v->perf_scene.total;
+        uint32_t aw = v->perf_scene.awake > tot ? tot : v->perf_scene.awake;
+        snprintf(line, sizeof line, "bodies %u  awake %u  asleep %u  contacts %u",
+                 (unsigned)tot, (unsigned)aw, (unsigned)(tot - aw),
+                 (unsigned)v->perf_scene.contacts);
+        ui_text(v, x0 + 12, y + 4, sc, head, line);
+    }
+
+    /* Мигание мешей: живых тел в кадре против нарисованных форм. Процент —
+     * доля кадров окна, где форм меньше, чем тел; лаг — через сколько кадров
+     * после рождения осколка его меш попал в кадр в худшем случае. */
+    if (v->perf_mesh_ok) {
+        float y = yhead + lh * (float)(nrows + 2 + (v->perf_scene_ok ? 1 : 0));
+        if (v->perf_mesh.frames == 0) {
+            ui_text(v, x0 + 12, y + 4, sc, head, "mesh -- (no frames yet)");
+        } else {
+            snprintf(line, sizeof line, "mesh %u/%u  miss %.1f%% (%u/%u)  lag %u f/%.0f ms",
+                     (unsigned)v->perf_mesh.drawn, (unsigned)v->perf_mesh.alive,
+                     (double)v->perf_mesh.miss_share, (unsigned)v->perf_mesh.miss_frames,
+                     (unsigned)v->perf_mesh.frames, (unsigned)v->perf_mesh.lag_max_frames,
+                     (double)v->perf_mesh.lag_max_ms);
+            ui_text(v, x0 + 12, y + 4, sc, head, line);
+        }
+    }
+
+    /* CCD на CPU: отдельной строкой — в стадии GPU он не попадает. Строка идёт
+     * сразу под объёмом работы, до фаз кадра: это тоже про такт, а не про
+     * главный поток. */
+    float y_after_body = yhead
+            + lh * (float)(nrows + 2 + (v->perf_scene_ok ? 1 : 0)
+                                      + (v->perf_mesh_ok ? 1 : 0));
+    if (v->ccd_ok) {
+        char cl[160];
+        snprintf(cl, sizeof cl, "%.120s", v->ccd_line);
+        ui_text(v, x0 + 12, y_after_body + 4, sc, text, cl);
+        y_after_body += lh;
+    }
+
+    /* Фазы кадра на CPU: где стоит главный поток. Строка interval — фактический
+     * ритм кадров; gpu idle — сколько GPU простаивал между кадрами (метки
+     * таймстемпов), то есть ждал CPU или развёртку. */
+    if (ph_on) {
+        float y = y_after_body + 6.0f;
+        ui_text(v, x0 + 12, y + 4, sc, title, "FRAME (CPU, ms)");
+        y += lh;
+        ui_text(v, x0 + 12, y + 4, sc, head, "phase");
+        ui_text(v, x0 + 210, y + 4, sc, head, "min / mean / max");
+        ui_text(v, x0 + 470, y + 4, sc, head, "p99");
+        for (unsigned k = 0; k < sizeof(ph_show) / sizeof(ph_show[0]); k++) {
+            int p = ph_show[k];
+            const float *st = v->ph_stat[p];
+            y += lh;
+            ui_text(v, x0 + 12, y + 4, sc, text, ph_names[p]);
+            fmt_triplet(line, sizeof line, st[0], st[1], st[2]);
+            ui_text(v, x0 + 210, y + 4, sc, text, line);
+            snprintf(line, sizeof line, "%6.2f", (double)st[3]);
+            ui_text(v, x0 + 470, y + 4, sc, text, line);
+        }
+        y += lh;
+        {
+            const float *st = v->ph_stat[VF_PH_IVL];
+            ui_text(v, x0 + 12, y + 4, sc, title, "interval");
+            fmt_triplet(line, sizeof line, st[0], st[1], st[2]);
+            ui_text(v, x0 + 210, y + 4, sc, title, line);
+            snprintf(line, sizeof line, "%6.2f", (double)st[3]);
+            ui_text(v, x0 + 470, y + 4, sc, title, line);
+        }
+        if (v->ts_ok) {
+            const float *g = v->ph_gap_stat;
+            y += lh;
+            ui_text(v, x0 + 12, y + 4, sc, head, "gpu idle");
+            fmt_triplet(line, sizeof line, g[0], g[1], g[2]);
+            ui_text(v, x0 + 210, y + 4, sc, head, line);
+            snprintf(line, sizeof line, "%6.2f", (double)g[3]);
+            ui_text(v, x0 + 470, y + 4, sc, head, line);
+        }
+    }
+
+    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off);
+    vkCmdDraw(v->cmd, v->ui_n, 1, 0, 0);
+    v->ui_n = 0;
+}
+
+void vf_view_perf(vf_view *v, const vf_perf_row *rows, uint32_t n,
+                  float tick_min_ms, float tick_mean_ms, float tick_max_ms,
+                  const vf_scene_counts *scene, const vf_rates *rates) {
+    if (!v) return;
+    /* rows == NULL — оверлей выключен; непустой указатель при n == 0 — включён,
+     * но такта ещё не было (панель так и скажет). */
+    v->perf_show = rows != NULL;
+    v->perf_n = 0;
+    v->perf_tick_min_ms = tick_min_ms;
+    v->perf_tick_mean_ms = tick_mean_ms;
+    v->perf_tick_max_ms = tick_max_ms;
+    v->perf_scene_ok = scene != NULL;
+    if (scene) v->perf_scene = *scene;
+    /* Времена и история копируются внутрь окна: указатели истории живут только
+     * на время вызова, а рисуем мы их в vf_view_end. */
+    v->rates_ok = rates != NULL;
+    v->hist_n = 0;
+    if (rates) {
+        v->fps_mean = rates->fps_mean;
+        v->fps_min = rates->fps_min;
+        v->fps_max = rates->fps_max;
+        v->tps_mean = rates->tps_mean;
+        v->tps_min = rates->tps_min;
+        v->tps_max = rates->tps_max;
+        v->frame_mean_ms = rates->frame_mean_ms;
+        v->frame_min_ms = rates->frame_min_ms;
+        v->frame_max_ms = rates->frame_max_ms;
+        v->tick_mean_ms = rates->tick_mean_ms;
+        v->tick_min_ms = rates->tick_min_ms;
+        v->tick_max_ms = rates->tick_max_ms;
+        v->rates_frames = rates->frames;
+        uint32_t nf = rates->frame_hist_n;
+        if (nf > VF_HIST_MAX) nf = VF_HIST_MAX;
+        if (rates->frame_hist && nf) {
+            memcpy(v->hist_frame, rates->frame_hist, (size_t)nf * sizeof(float));
+        }
+        uint32_t nt = rates->tick_hist_n;
+        if (nt > VF_HIST_MAX) nt = VF_HIST_MAX;
+        if (rates->tick_hist && nt) {
+            memcpy(v->hist_tick, rates->tick_hist, (size_t)nt * sizeof(float));
+        }
+        v->hist_n = nf < nt ? nf : nt;
+    }
+    if (!rows || n == 0) return;
+    if (n > VF_PERF_MAX_ROWS) n = VF_PERF_MAX_ROWS;
+    memcpy(v->perf_rows, rows, (size_t)n * sizeof(*rows));
+    v->perf_n = n;
+}
+
+void vf_view_ccd(vf_view *v, const char *line) {
+    if (!v) return;
+    v->ccd_ok = line != NULL;
+    if (!line) {
+        v->ccd_line[0] = '\0';
+        return;
+    }
+    snprintf(v->ccd_line, sizeof(v->ccd_line), "%s", line);
+}
+
+/* Мигание мешей: счётчики кадра от главного потока. Копируются внутрь окна —
+ * указатель живёт только на время вызова. s == NULL — строку не рисовать. */
+void vf_view_mesh_stats(vf_view *v, const vf_mesh_stats *s) {
+    if (!v) return;
+    v->perf_mesh_ok = s != NULL;
+    if (s) v->perf_mesh = *s;
+}
+
 void vf_view_end(vf_view *v) {
     if (!v->recording) return;
+    int slot = v->fif;
+    draw_perf_overlay(v);
     vkCmdEndRenderPass(v->cmd);
+    if (v->ts_ok) {
+        vkCmdWriteTimestamp(v->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, v->fq[slot], 1);
+        vkCmdCopyQueryPoolResults(v->cmd, v->fq[slot], 0, 2, v->fts[slot], 0,
+                                  sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+    }
     vkEndCommandBuffer(v->cmd);
+    v->ph_cur[VF_PH_REC] = (float)(now_ms() - v->ph_rec_start);
+
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.waitSemaphoreCount = 1;
@@ -897,24 +2031,86 @@ void vf_view_end(vf_view *v) {
     si.commandBufferCount = 1;
     si.pCommandBuffers = &v->cmd;
     si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &v->sem_done;
-    /* Очередь общая с физикой: submit и present — под замком ядра.
-     * Fence ждём вне замка (см. vf_view_begin). */
-    vf_ctx_lock(v->core);
+    VkSemaphore done = v->sem_done_img[v->cur_img];
+    si.pSignalSemaphores = &done;
+
+    /* Две очереди: (1) ждём тактовый таймлайн на значение опубликованного
+     * банка, (2) сигналим свой кадровый таймлайн, чтобы такт не начал писать
+     * в этот банк, пока кадр его читает.
+     *
+     * Ждать надо ДО первого чтения буфера тел, то есть на стадии vertex
+     * shader; ALL_COMMANDS — верхняя граница, лишнего не ломает. */
+    VkSemaphore tl_ws[2] = {v->sem_ready, v->tl_tick};
+    VkPipelineStageFlags tl_wss[2] = {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+    VkSemaphore tl_ss[2] = {done, v->tl_frame};
+    uint64_t tl_wv[2] = {0, v->tl_wait}; /* у бинарного значение игнорируется */
+    uint64_t tl_sv[2] = {0, 0};
+    VkTimelineSemaphoreSubmitInfo tsi = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    int tl_on = v->tl_tick != NULL && v->tl_frame != NULL;
+    /* Номер кадра растёт ВСЕГДА, даже без таймлайнов: по нему такт понимает,
+     * что кадр, записавший марчинг, уже отправлен (см. vf_view_frame_value). */
+    v->tl_value++;
+    if (tl_on) {
+        /* Сигналим ровно то значение, которым отмечаем прочтение банка
+         * (vf_note_bank_read ниже): такт ждёт его, и разойтись они не должны. */
+        tl_sv[1] = v->tl_value;
+        tsi.signalSemaphoreValueCount = 2;
+        tsi.pSignalSemaphoreValues = tl_sv;
+        si.pNext = &tsi;
+        if (v->tl_wait) {
+            si.waitSemaphoreCount = 2;
+            si.pWaitSemaphores = tl_ws;
+            si.pWaitDstStageMask = tl_wss;
+        }
+        /* Значений ровно столько, сколько семафоров в ожидании: с публикацией
+         * (tl_wait != 0) — два, без неё — один бинарный. Лишнее значение в
+         * pWaitSemaphoreValues — нарушение VUID-…-waitSemaphoreValueCount-03240. */
+        tsi.waitSemaphoreValueCount = si.waitSemaphoreCount;
+        tsi.pWaitSemaphoreValues = tl_wv;
+        si.signalSemaphoreCount = 2;
+        si.pSignalSemaphores = tl_ss;
+    }
+    /* Замок ОЧЕРЕДИ кадра: при двух очередях он свой (тактовый submit его не
+     * ждёт), при одной — общий. Fence ждём вне замка (см. vf_view_begin). */
+    double t = now_ms();
+    vf_queue_lock(v->core, VF_STREAM_FRAME);
+    v->ph_cur[VF_PH_LOCK] = (float)(now_ms() - t);
+    t = now_ms();
     VkResult sres = vkQueueSubmit(v->queue, 1, &si, v->fence);
-    vf_ctx_unlock(v->core);
+    v->ph_cur[VF_PH_SUB] = (float)(now_ms() - t);
+    vf_queue_unlock(v->core, VF_STREAM_FRAME);
+    /* Работа кадра: запись команд + замок очереди + submit — сумма фаз, уже
+     * измеренных выше/в begin. Замер кончается ЗДЕСЬ, до present, по той же
+     * причине, по которой в него не входят ожидание fence и acquire:
+     * present — это отдача кадра показу, и на FIFO он блокируется развёрткой
+     * или кадровым callback'ом композитора (в headless-прогоне на lavapipe
+     * видели и 17 мс, и секунды). Это ожидание, а не работа: на 60 Гц оно
+     * всегда равно периоду, и именно оно раньше попадало в график. */
+    v->frame_work_ms = v->ph_cur[VF_PH_REC] + v->ph_cur[VF_PH_LOCK] + v->ph_cur[VF_PH_SUB];
     if (sres != VK_SUCCESS) return;
+    if (tl_on) {
+        /* Кадр читает этот банк на значении tl_value: такт ждёт его, прежде
+         * чем писать в этот банк снова. Пока публикации нет, банк НЕ читался
+         * (меши пропущены) — отмечать прочтение нельзя: такт тогда решил бы,
+         * что перезаписывает свободный банк. */
+        if (v->tl_ready) vf_note_bank_read(v->core, v->bank, v->tl_value);
+    }
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &v->sem_done;
+    pi.pWaitSemaphores = &done;
     pi.swapchainCount = 1;
     pi.pSwapchains = &v->sc;
     // pImageIndices обязателен: без него драйвер разыменовывает NULL и падает
     // в wsi_common_queue_present.
     pi.pImageIndices = &v->cur_img;
-    vf_ctx_lock(v->core);
+    t = now_ms();
+    vf_queue_lock(v->core, VF_STREAM_FRAME);
+    v->ph_cur[VF_PH_PLOCK] = (float)(now_ms() - t);
+    t = now_ms();
     VkResult pr = vkQueuePresentKHR(v->queue, &pi);
-    vf_ctx_unlock(v->core);
+    v->ph_cur[VF_PH_PRES] = (float)(now_ms() - t);
+    vf_queue_unlock(v->core, VF_STREAM_FRAME);
     if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
         vkDeviceWaitIdle(v->dev);
         drop_swapchain(v);
@@ -922,5 +2118,24 @@ void vf_view_end(vf_view *v) {
         make_depth(v);
         make_framebuffers(v);
     }
+    /* Простой GPU между кадрами: начало этого кадра минус конец прошлого
+     * (один и тот же домен часов — обе метки пишет одна очередь). Больше нуля
+     * — GPU ждал CPU или развёртку; ноль — очередь была занята. */
+    push_frame_phases(v);
+    v->fif = (v->fif + 1) % (v->n_fif > 0 ? v->n_fif : 1);
     v->recording = 0;
+}
+
+/* Работа последнего кадра, мс: сумма фаз record + lock sub + submit — то же,
+ * что видно в блоке «фазы кадра» оверлея. Считается из уже измеренных фаз, а
+ * не вторым таймером, поэтому график «frame ms» и таблица фаз не расходятся. */
+float vf_view_frame_work_ms(const vf_view *v) {
+    return v ? v->frame_work_ms : 0.0f;
+}
+
+/* GPU-время последнего кадра ЭТОГО слота кольца, мс (см. frame_gpu_ms).
+ * Снимок отстаёт на VF_FIF кадров — это выборка из того же ряда, а не
+ * «задержка такта»: окно нагрузки усредняет её за секунду. */
+float vf_view_frame_gpu_ms(const vf_view *v) {
+    return v ? v->frame_gpu_ms : 0.0f;
 }

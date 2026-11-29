@@ -62,7 +62,9 @@ void main() {
     /* Число пар берём ИЗ БУФЕРА, а не из push-константы: при пары-на-GPU их
      * количество известно только устройству, и чтение его на CPU было бы
      * лишней точкой синхронизации в каждом такте. */
-    if (pid >= pcnt[0]) return;
+    /* Не больше, чем влезло в буфер пар (может быть меньше — тогда пар
+     * просто нет). Потолок — размер буфера пар (sim::MAX_PAIRS). */
+    if (pid >= min(pcnt[0], 262144u)) return;
 
     uvec2 pr = pairs[pid];
     if (pr.x == EMPTY || pr.y == EMPTY) return;
@@ -78,6 +80,8 @@ void main() {
     uint ia = span[ba].x + ta;
     uint ib = span[bb].x + tb;
     if (ta >= span[ba].y || tb >= span[bb].y) return;
+    /* Кламп на чтение: тет обязан лежать в пуле (см. TET_POOL_TETS). */
+    if (ia >= TET_POOL_TETS || ib >= TET_POOL_TETS) return;
 
     vec3 a[4];
     vec3 b[4];

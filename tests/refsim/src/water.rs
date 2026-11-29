@@ -229,7 +229,13 @@ impl WaterSim {
                 push: &push_keep[i] as *const WPush as *const c_void,
                 push_bytes: 48,
                 groups: s.groups,
-            })
+                stage: s.pipe as u32,
+                buf_off: std::ptr::null(),
+                buf_range: std::ptr::null(),
+                /* Вода — прямой диспатч, индирект не нужен. */
+                indirect: std::ptr::null_mut(),
+                indirect_off: 0,
+})
             .collect();
         unsafe {
             check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "vf_run");

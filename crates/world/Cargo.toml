@@ -17,3 +17,48 @@ cpu-solver = []
 name = "voxelforge-live"
 path = "src/bin/voxelforge_live.rs"
 required-features = ["live"]
+
+# Замер двух очередей: такт на compute (приоритет 0.0), кадр на graphics (1.0).
+[[bin]]
+name = "vf-two-queues"
+path = "src/bin/vf_two_queues.rs"
+required-features = ["live"]
+
+# Замер дрожания «туда-обратно»: поза кадра из того же банка, что читает
+# шейдер, реверсы, склейка пары prev/cur. Без окна.
+[[bin]]
+name = "vf-jitter"
+path = "src/bin/vf_jitter.rs"
+required-features = ["live"]
+
+# Замер цепочки пар тетов на живой сцене — без окна.
+[[bin]]
+name = "vf-bench"
+path = "src/bin/vf_bench.rs"
+required-features = ["live"]
+
+# Замер памяти под спам-сценарием: бюджет/использование heap от драйвера
+# (VK_EXT_memory_budget) + наш учёт по ёмкости и журнал роста — без окна.
+[[bin]]
+name = "vf-mem-probe"
+path = "src/bin/vf_mem.rs"
+required-features = ["live"]
+
+# Аудит банков кадра (две очереди): покрывает ли ожидание кадра последнюю
+# запись в банк, который он читает. Сценарий — спам выстрелами в пустоту.
+[[bin]]
+name = "vf-bank-audit"
+path = "src/bin/vf_bank_audit.rs"
+required-features = ["live"]
+
+# Замер стоимости марчинга на событии состава (1/10/50 тел) и VRAM пула
+# мешей: что теперь платит такт, что кадр, и что платил такт до переноса.
+[[bin]]
+name = "vf-mesh-cost"
+path = "src/bin/vf_mesh_cost.rs"
+
+# Проверка покрытия классов чётности: толстые поля (плита/шары) обязаны
+# марчиться бит-в-бит, тонкие (толщина 1–3 узла) — без дыр; здесь же цена.
+[[bin]]
+name = "vf-mesh-parity"
+path = "src/bin/vf_mesh_parity.rs"

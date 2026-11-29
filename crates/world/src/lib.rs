@@ -8,11 +8,32 @@
 //!
 //! Кубических вокселей здесь нет: ячейка — ячейка Вороного решётки BCC.
 
+pub mod bank_audit;
 pub mod bcc;
+pub mod capacity;
+pub mod ccd;
 pub mod field;
+pub mod convex;
+pub mod parts;
+pub mod perf;
+pub mod sdf_contact;
+pub mod slots;
 pub mod collide;
 pub mod live;
+pub mod loadlog;
+pub mod memlog;
 pub mod sim;
+pub mod splitlog;
+pub mod t1;
+pub mod t1root;
 pub mod tet;
+pub mod tet_pack;
 pub mod types;
 pub mod vfw;
+
+#[cfg(test)]
+mod mesh_rebuild_tests;
+#[cfg(test)]
+mod mesh_coverage_tests;
+#[cfg(test)]
+mod mesh_pool_scale_tests;

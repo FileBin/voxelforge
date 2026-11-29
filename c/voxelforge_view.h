@@ -18,14 +18,97 @@ typedef struct vf_input {
     float wheel;    // прокрутка за кадр
     int lmb, rmb;   // кнопки сейчас
     int lmb_pressed;    // нажатие в этом кадре
-    int key_space, key_r, key_t, key_f;
+    int key_space, key_r, key_t, key_f, key_f3;
     int key_w, key_a, key_s, key_d, key_q, key_e;
     int shift, ctrl;
 } vf_input;
 
+/* Счётчики сцены для строки под таблицей стадий: сколько тел реально
+ * просчитывается в такте и сколько в нём точек контакта. Без них просадку
+ * нельзя сопоставить с объёмом работы. */
+typedef struct {
+    uint32_t total;    /* всего тел в сцене (вместе со спящими) */
+    uint32_t awake;    /* бодрствующих: только они входят в расчёт такта */
+    uint32_t contacts; /* точек контакта в последнем такте окна */
+} vf_scene_counts;
+
+/* Мигание мешей: сколько тел было в снимке кадра и для скольких из них реально
+ * вызван draw. Считает главный поток (только он знает, что попало в кадр);
+ * окно копирует числа к себе и рисует одной строкой под строкой тел.
+ * miss_share — процент кадров окна, где visible < alive: именно это число
+ * отвечает на «мигают ли меши» без глаз. lag_* — через сколько кадров/мс после
+ * рождения осколка его форма впервые попала в кадр. */
+typedef struct {
+    uint32_t alive;       /* живых тел в снимке кадра */
+    uint32_t drawn;       /* сколько из них нарисовано */
+    uint32_t frames;      /* кадров в окне; 0 — окна ещё нет */
+    uint32_t miss_frames; /* кадров окна, где drawn < alive */
+    uint32_t born;        /* тел, чья форма появилась за окно */
+    uint32_t lag_max_frames; /* худшая задержка появления, кадров */
+    float lag_mean_ms;    /* средняя задержка появления, мс */
+    float lag_max_ms;     /* худшая задержка появления, мс */
+    float miss_share;     /* 100 * miss_frames / frames */
+} vf_mesh_stats;
+
+/* Строка оверлея диагностики: имя стадии и её время за последнюю секунду —
+ * минимум, среднее и максимум по тактам окна. Строки копируются внутрь окна,
+ * поэтому указатель нужен только на время вызова vf_view_perf. name — ASCII
+ * (встроенный шрифт 5x7), с нулём. */
+typedef struct {
+    char name[24];
+    float min_ms;
+    float mean_ms;
+    float max_ms;
+    float share;
+} vf_perf_row;
+
+/* Времена кадра и такта за последнее окно (1 с) — строка над таблицей стадий
+ * и два графика под ней. Считает главный поток: кадры он видит сам, работу
+ * такта присылает физика.
+ *
+ * frame_ms — РАБОТА кадра (запись команд + submit), а не период: период при
+ * 60 fps всегда 16.7 мс, его задаёт развёртка, и на графике он показывал бы
+ * бюджет, а не нагрузку. tick_ms — «ИТОГО такт» (работа стадий), а не интервал
+ * между тактами (50 мс при 20 Гц). fps/tps остались числом над графиками:
+ * частота полезна, но её график — это график развёртки.
+ * История — покадрово, старые отсчёты первыми; указатели живут только на время
+ * вызова vf_view_perf (окно копирует данные внутрь себя). */
+typedef struct {
+    float fps_mean, fps_min, fps_max;
+    float tps_mean, tps_min, tps_max;
+    float frame_mean_ms, frame_min_ms, frame_max_ms; /* работа кадра, мс */
+    float tick_mean_ms, tick_min_ms, tick_max_ms;    /* работа такта, мс */
+    uint32_t frames;       /* кадров и тактов в окне; frames == 0 — окна ещё нет */
+    uint32_t ticks;
+    const float *frame_hist; /* работа кадра по кадрам окна, старые первыми */
+    uint32_t frame_hist_n;
+    const float *tick_hist;  /* работа последнего такта на каждый кадр */
+    uint32_t tick_hist_n;
+} vf_rates;
+
 vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *title,
                       const char *shader_dir);
 void vf_view_free(vf_view *v);
+
+/* Оверлей диагностики стадий: rows == NULL или n == 0 — скрыть. Вызывать каждый
+ * кадр между vf_view_begin и vf_view_end; числа дублируются в консоль, здесь
+ * они для глаза. tick_* — строка ИТОГО такта: мин/сред/макс за то же окно.
+ * scene — счётчики тел и контактов, отдельной строкой под таблицей (NULL —
+ * строку не рисовать). rates — частоты кадра и физики: строка над стадиями и
+ * два графика под ней (NULL — строку и графики не рисовать). */
+void vf_view_perf(vf_view *v, const vf_perf_row *rows, uint32_t n,
+                  float tick_min_ms, float tick_mean_ms, float tick_max_ms,
+                  const vf_scene_counts *scene, const vf_rates *rates);
+
+/* Строка CCD под таблицей стадий: «ccd: probes N trace X ms bisect Y ms
+ * total Z ms». Отдельной строкой, потому что это CPU-время и в стадии GPU оно
+ * не попадает. line == NULL — строку не рисовать. Копируется внутрь окна. */
+void vf_view_ccd(vf_view *v, const char *line);
+
+/* Строка мигания мешей под строкой тел: «mesh 10/12 miss 3.3% (4/120)
+ * lag 2 f/33 ms». s == NULL — строку не рисовать; frames == 0 — прочерк
+ * («окна ещё нет»). Копируется внутрь окна. */
+void vf_view_mesh_stats(vf_view *v, const vf_mesh_stats *s);
 
 // Опросить события. Возвращает 0, если окно закрыто.
 int vf_view_poll(vf_view *v, vf_input *in);
@@ -38,8 +121,52 @@ int32_t vf_view_add_mesh(vf_view *v, const float *pos, const float *nrm, uint32_
                          const uint32_t *idx, uint32_t ni);
 int32_t vf_view_add_lines(vf_view *v, const float *pts, uint32_t n_lines);
 
+/* Меш целиком лежит в буферах ядра (вершины и индексы пишет compute на том же
+ * девайсе): рисуется vkCmdDrawIndexedIndirect, счётчик индексов приходит из
+ * indirect-команды. CPU вершин не видит.
+ *
+ * ХЭНДЛЫ ПРИХОДЯТ НА КАЖДЫЙ КАДР и НЕ ХРАНЯТСЯ окном: при росте ёмкости ядро
+ * пересоздаёт буферы, и запомненный handle стал бы висячим — валидация ловит
+ * это как VUID-vkCmdBindVertexBuffers-pBuffers-parameter («Invalid VkBuffer
+ * Object»), а драйвер падает. cmd_off — смещение команды в буфере (5 uint). */
+void vf_view_draw_gpu_mesh(vf_view *v, uint32_t body, float alpha, const float *tint,
+                           uint64_t vbuf, uint64_t ibuf, uint64_t indirect, uint64_t cmd_off);
+
 // Буфер тел физики: поза читается шейдером прямо оттуда (тот же девайс).
 void vf_view_set_bodies(vf_view *v, void *buffer, uint32_t count);
+
+/* МАРЧИНГ МЕШЕЙ НА КАДРОВОЙ ОЧЕРЕДИ.
+ *
+ * `steps`/`n` — проходы `vf_step` (см. voxelforge_core.h: mesh_cmd.comp и
+ * marching_tets.comp по буферам пула мешей), подготовленные хостом на событие
+ * состава тел. Окно записывает их в СВОЙ command buffer перед render pass'ом
+ * (`vf_view_begin`), то есть меш и его draw идут одним submit'ом: порядок
+ * держит барьер, второй банк мешей не нужен.
+ *
+ * Звать МЕЖДУ кадрами (до vf_view_begin), не больше одного раза на кадр;
+ * список копируется внутрь окна (указатель живёт один вызов). NULL/0 —
+ * марчинга в этом кадре нет. */
+void vf_view_mesh_pass(vf_view *v, const void *steps, uint32_t n);
+
+/* Номер последнего отправленного кадра; при двух очередях им же сигналит
+ * кадровый таймлайн (`vf_view_end`). Такт по нему ждёт, пока кадр дочитает
+ * поля поколения, которое марчил, прежде чем писать поля следующего. В одной
+ * очереди ждать нечего (порядок держит очередь), но номер есть и там. */
+uint64_t vf_view_frame_value(const vf_view *v);
+/* Записан ли марчинг в ПОСЛЕДНИЙ кадр (0 — нет: нечего было марчить или кадр
+ * не начался, например acquire не дал образ). Пока проходы не записаны, такт не
+ * должен считать поколение прочитанным. */
+int vf_view_mesh_marched(const vf_view *v);
+
+/* Две очереди (VF_SPLIT=1). tick_sem — таймлайн такта: кадр ждёт его значение
+ * перед рисованием; frame_sem — таймлайн кадров: кадр сигналит его сам, чтобы
+ * такт знал, когда банк прочитан. NULL/NULL — прежний путь (одна очередь). */
+void vf_view_timelines(vf_view *v, void *tick_sem, void *frame_sem);
+/* Перед vf_view_begin, КАЖДЫЙ кадр: банк `bank` опубликован тактом `value` —
+ * ждать его. value == 0 — публикации ещё нет: кадр банк не читает (меши
+ * пропускаются), ждать нечего. Однократной защёлки нет: значение появляется
+ * асинхронно, и окно обязано увидеть его в любом кадре. */
+void vf_view_tick_ready(vf_view *v, uint64_t value, uint32_t bank);
 
 // Кадр. Поза не передаётся: body — номер тела в буфере, alpha — сглаживание
 // между прошлым тактом и текущим.
@@ -49,3 +176,13 @@ void vf_view_draw(vf_view *v, int32_t mesh, uint32_t body, float alpha, const fl
 int vf_view_present_mode(vf_view *v);
 void vf_view_draw_lines(vf_view *v, int32_t lines, const float *model, const float *tint);
 void vf_view_end(vf_view *v);
+/* Реальная работа последнего кадра, мс: запись команд и submit (CPU-часть
+ * кадра). Ожидание fence/acquire, пауза развёртки и сам present не входят —
+ * на 60 Гц они всегда равны периоду 16.7 мс и о нагрузке не говорят ничего.
+ * 0 — кадр ещё не измерен. */
+float vf_view_frame_work_ms(const vf_view *v);
+/* GPU-время кадра, мс — из тех же меток, что «простой GPU»: от начала кадра до
+ * его конца на устройстве. Снимок отстаёт на VF_FIF кадров (окно нагрузки
+ * усредняет ряд за секунду, сдвиг на два кадра на числа не влияет). 0 — меток
+ * нет или кадр ещё не измерен. */
+float vf_view_frame_gpu_ms(const vf_view *v);

@@ -1,0 +1,911 @@
+#version 450
+#include "common.glsl"
+
+/* Контакты SDF↔SDF — перенос CPU-оракула crates/world/src/sdf_contact.rs.
+ *
+ * Что считается (и почему так):
+ *   1. ЗАТРАВКИ — узлы сетки тела с БОЛЕЕ МЕЛКИМ шагом поля, рядом с чужим
+ *      AABB. Годен узел, где `fs + ft < marg`: сумма ЗНАКОВЫХ расстояний до
+ *      двух поверхностей — это зазор между телами в этой точке (минус внутри
+ *      пересечения). Прежнее условие «оба поля < 0» требовало, чтобы узел лежал
+ *      ВНУТРИ обоих тел: у шара r=0.14 внутри ровно один узел (центр), он
+ *      попадал внутрь партнёра только при перекрытии на радиус — на 20 м/с
+ *      (0.125 м за подшаг) аппарат пролетал это окно за один подшаг, пар 3,
+ *      контактов 0, реакции нет («тела проходят сквозь друга»).
+ *   2. МАРЖА `marg = шаг узла + относительный путь за подшаг`. Путь нужен,
+ *      чтобы пара находилась ДО удара; шаг — потому что затравки дискретны.
+ *   3. СПУСК 4 итерации `p -= 0.5*(f_a*n_a + f_b*n_b)` — к паре ближайших
+ *      точек поверхностей. Шаг ограничен половиной шага узла.
+ *   4. ГЛУБИНА — ПЕРЕКРЫТИЕ ОПОРНЫХ ПЛОСКОСТЕЙ ВДОЛЬ НОРМАЛИ ПАРЫ, а не
+ *      экстремум поля. Из центра пятна луч по +n выходит в опору A, по −n — в
+ *      опору B (шар-трейсинг + бисекция), глубина = (pa − pb)·n; знак
+ *      сохраняется, минус (зазор) — законный СПЕКУЛЯТИВНЫЙ контакт, солвер по
+ *      нему разрешает сближение ровно на зазор. Раньше бралась `-(va + vb)` в
+ *      самом «глубоком» узле — у параллельных граней экстремум сидит в толще
+ *      плиты под верхней гранью тела, и перекрытие 0.09 мерилось как 0.21.
+ *   5. МАНИФЕСТ: ОДНА нормаль на пару (градиенты обоих полей В ЦЕНТРЕ пятна:
+ *      у края градиент смешан с соседней гранью) и ОДНА глубина, точек
+ *      приложения — до 4, разнесённых по пятну («самая далёкая от выбранных»:
+ *      на плоском пятне так выходят углы, и куб стоит, а не качается). Иначе у
+ *      шара, утопленного в плиту, два десятка точек «шапки» дают каждая свою
+ *      наклонную нормаль, моменты не сокращаются, и шар раскручивается от
+ *      вертикального удара (измерено: спин −11.8 рад/с). SAT по той же причине
+ *      берёт ОДНУ ось на пару.
+ *   5a. ТОЧКИ МАНИФЕСТА — ИЗ РЕАЛЬНЫХ УЗЛОВ, а не из средних по куску сетки.
+ *      Средние (по одной точке на поток) менялись от того, как строки
+ *      разложены по потокам: на одной геометрии число контактов плясало
+ *      −5.3 %/−0.5 %/−2.2 %, а «ровная» раскладка по 16 строк давала +21 %.
+ *      Физика не имеет права зависеть от раскладки работы. Теперь поток
+ *      кладёт в общую таблицу САМ УЗЕЛ-кандидат (ключ от геометрии узла, не
+ *      от потока), и выбор 4 точек читает таблицу — см. cand_push.
+ *   6. ЧАСТИ. Пара ссылается на ЧАСТЬ тела (`part_pack`): перебор идёт по
+ *      пересечению габаритов ДВУХ ЧАСТЕЙ, а не двух полей. Габарит части — по
+ *      занятым узлам (его публикует `convex.comp`), поэтому у осколка, чьё поле
+ *      покрывает пустоту родителя, перебор режется в разы. Пара «вся часть»
+ *      (PART_WHOLE) — прежний путь по телам: габарит поля. Кусок сетки
+ *      ограничен габаритом ЧАСТИ-затравки, а чужой бокс для пересечения
+ *      берётся из габарита чужой ЧАСТИ.
+ *
+ * Раскладка буферов — как раньше (sim.rs GpuSim::upload_sdf): тела,
+ * дескрипторы полей, значения полей, пары тел, список контактов, счётчики,
+ * плюс таблица частей и счётчик частей.
+ * Контакты пишутся в ТОТ ЖЕ список, что заполняет sat.comp, поэтому
+ * contact_select / impact / depenetrate / солвер не меняются.
+ */
+layout(local_size_x = 64) in;
+
+/* Слов на слот в пуле значений (sim::SDF_STRIDE). */
+const uint SDF_STRIDE = 65024u;
+/* Затравок на пару: одна рабочая группа, каждому потоку — свой кусок сетки. */
+const uint SEEDS = 64u;
+
+layout(std430, set = 0, binding = 0) buffer Bodies { Body b[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Descs { SdfDesc descs[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Values { float vals[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Pairs { uvec2 pairs[]; };
+layout(std430, set = 0, binding = 4) buffer Lists { C list[]; };
+layout(std430, set = 0, binding = 5) buffer ListCount { uint lc[]; };
+layout(std430, set = 0, binding = 6) readonly buffer PairCount { uint pcnt[]; };
+/* Постоянная таблица частей (её публикует `convex.comp`, режим PUBLISH) и
+ * счётчик частей по слоту. Строка части — (слот*64 + часть)*4 vec4:
+ * габарит в УЗЛАХ поля (абсолютные индексы), радиус, центроид, метки. */
+layout(std430, set = 0, binding = 7) readonly buffer PartsT { vec4 ptab[]; };
+layout(std430, set = 0, binding = 8) readonly buffer PartCnt { uint pcnts[]; };
+
+/* Общая память пары: кандидат каждого потока + признак «контакт есть».
+ * Дальше пара живёт МАНИФЕСТОМ: одна нормаль, одна глубина, до 4 точек. */
+shared vec4 s_cp[SEEDS];   /* xyz — среднее куска сетки, w — зазор (1e30 — пусто) */
+shared vec4 s_cw[SEEDS];   /* x — узлов перекрытия, y — спекулятивных пар */
+
+/* ---------- ТАБЛИЦА КАНДИДАТОВ ПАРЫ (общая память) ----------
+ *
+ * Зачем не «append по atomicAdd»: порядок atomicAdd между потоками не
+ * определён, и при переполнении ёмкости в список попали бы случайные узлы,
+ * то есть раскладка снова решала бы, какие точки выбрать. Поэтому слот
+ * выбирается ХЕШЕМ УЗЛА, а в слоте остаётся кандидат с максимальным ключом
+ * (atomicMax): множество зависит только от геометрии, переполнения нет по
+ * построению, ёмкость ограничена числом слотов.
+ *
+ * Ключ — (метка «внутри» << 31) | (ранг << 16) | линейный индекс узла в поле
+ * затравки. Индекс влезает в 16 бит: SDF_STRIDE = 65024 < 65536 (совпадает с
+ * Rust, см. sim::SDF_STRIDE). Ранг — старшие биты хеша: в слоте остаётся
+ * случайный узел пятна, поэтому выборка равномерна и «самая далёкая» точка
+ * садится на КРАЙ пятна, а не на первую строку перебора. При равном ранге
+ * atomicMax оставляет больший индекс — полный порядок, от порядка операций
+ * результат не зависит.
+ */
+const uint CAND_CAP = 128u;            /* степень двойки */
+const uint CAND_IN = 0x80000000u;      /* узел перекрытия, не спекулятивный */
+
+shared uint s_cand[CAND_CAP];
+
+vec3 qrot(vec4 q, vec3 v) {
+    vec3 u = q.yzw;
+    float w = q.x;
+    vec3 t = 2.0 * cross(u, v);
+    return v + w * t + cross(u, t);
+}
+
+vec3 qinv_rot(vec4 q, vec3 v) { return qrot(vec4(q.x, -q.yzw), v); }
+
+ivec3 dims_of(SdfDesc d) { return sdf_dims(d); }
+
+/* Шаг узла для маржи: сетка затравок — по более мелкому полю. */
+float ds_step(SdfDesc da, SdfDesc db) { return min(da.step_pad.x, db.step_pad.x); }
+
+/* узел (в координатах узлов) → мир */
+vec3 node_to_world(Body bd, SdfDesc d, vec3 n) {
+    return qrot(bd.quat, d.shift.xyz + n * d.step_pad.x) + bd.pos_r.xyz;
+}
+
+/* ---------- таблица кандидатов: запись и чтение (см. s_cand выше) ---------- */
+
+void cand_push(SdfDesc d, ivec3 local, bool inside) {
+    ivec3 dm = dims_of(d);
+    uint idx = (uint(local.z) * uint(dm.y) + uint(local.y)) * uint(dm.x) + uint(local.x);
+    uint h = (uint(local.x) * 73856093u) ^ (uint(local.y) * 19349663u)
+           ^ (uint(local.z) * 83492791u);
+    uint key = (inside ? CAND_IN : 0u) | (((h >> 16) & 0x7FFFu) << 16) | (idx & 0xFFFFu);
+    atomicMax(s_cand[h & (CAND_CAP - 1u)], key);
+}
+
+/* ключ таблицы → узел поля затравки (координаты узла, не мира) */
+ivec3 cand_local(uint key, SdfDesc d) {
+    ivec3 dm = dims_of(d);
+    uint idx = key & 0xFFFFu;
+    ivec3 local;
+    local.x = int(idx % uint(dm.x));
+    local.y = int((idx / uint(dm.x)) % uint(dm.y));
+    local.z = int(idx / (uint(dm.x) * uint(dm.y)));
+    return local;
+}
+
+/* мир → узел (дробный, для трилинейной выборки) */
+vec3 world_to_node(Body bd, SdfDesc d, vec3 w) {
+    return (qinv_rot(bd.quat, w - bd.pos_r.xyz) - d.shift.xyz) / d.step_pad.x;
+}
+
+/* значение в узле: индексы локальные (n - lo), край — зажим, как в
+ * NodeField::at на CPU */
+float at_node(SdfDesc d, uint base, ivec3 n) {
+    ivec3 dm = dims_of(d);
+    ivec3 c = clamp(n, ivec3(0), dm - 1);
+    uint i = (uint(c.z) * uint(dm.y) + uint(c.y)) * uint(dm.x) + uint(c.x);
+    return vals[base + i];
+}
+
+/* трилинейная выборка в координатах узлов (абсолютных, с lo) */
+float sample_node(SdfDesc d, uint base, vec3 n) {
+    vec3 p = n - vec3(d.lo_dims.xyz);
+    vec3 f = floor(p);
+    vec3 t = p - f;
+    ivec3 i = ivec3(f);
+    float v000 = at_node(d, base, i + ivec3(0, 0, 0));
+    float v100 = at_node(d, base, i + ivec3(1, 0, 0));
+    float v010 = at_node(d, base, i + ivec3(0, 1, 0));
+    float v110 = at_node(d, base, i + ivec3(1, 1, 0));
+    float v001 = at_node(d, base, i + ivec3(0, 0, 1));
+    float v101 = at_node(d, base, i + ivec3(1, 0, 1));
+    float v011 = at_node(d, base, i + ivec3(0, 1, 1));
+    float v111 = at_node(d, base, i + ivec3(1, 1, 1));
+    float a = mix(mix(v000, v100, t.x), mix(v010, v110, t.x), t.y);
+    float c = mix(mix(v001, v101, t.x), mix(v011, v111, t.x), t.y);
+    return mix(a, c, t.z);
+}
+
+/* градиент в координатах узлов — нормаль изоповерхности в системе тела */
+vec3 gradient_node(SdfDesc d, uint base, vec3 p) {
+    const float h = 0.5;
+    float gx = sample_node(d, base, p + vec3(h, 0, 0)) - sample_node(d, base, p - vec3(h, 0, 0));
+    float gy = sample_node(d, base, p + vec3(0, h, 0)) - sample_node(d, base, p - vec3(0, h, 0));
+    float gz = sample_node(d, base, p + vec3(0, 0, h)) - sample_node(d, base, p - vec3(0, 0, h));
+    return normalize(vec3(gx, gy, gz) + vec3(1e-9));
+}
+
+/* ЗНАЧЕНИЕ И ГРАДИЕНТ ИЗ ОДНИХ ВОСЬМИ УЗЛОВ ЯЧЕЙКИ.
+ *
+ * Градиент нужен РОВНО для знака `opp = −dot(n_a, n_b)` (поверхности
+ * смотрят навстречу): нормаль и глубина контакта считаются заново в центре
+ * пятна манифестом. Но брать его отдельным стехилом из 6 трилинейных выборок
+ * (48 чтений на поле) значит читать ТЕ ЖЕ узлы второй раз: у трилинейной
+ * интерполяции градиент в ячейке выражается через её же 8 углов. Замер
+ * probe_sdf_work (78 тел, 223 пары): градиенты кандидатов съедали 4.8 из
+ * 9.9 млн выборок стадии при 5% узлов. Здесь значение и нормаль стоят 8
+ * чтений вместо 8 + 48.
+ *
+ * Стехил — по центрам разностей градиента: тот же трилинейный градиент, что
+ * считал `gradient_node` через h=0.5, только точка сдвинута на полшага (ячейка
+ * `floor(p)`, а не `p±0.5`). Знак проекции от этого не меняется. */
+void sample_grad(SdfDesc d, uint base, vec3 n, out float v, out vec3 g) {
+    vec3 p = n - vec3(d.lo_dims.xyz);
+    vec3 f = floor(p);
+    vec3 t = p - f;
+    ivec3 i = ivec3(f);
+    float c000 = at_node(d, base, i + ivec3(0, 0, 0));
+    float c100 = at_node(d, base, i + ivec3(1, 0, 0));
+    float c010 = at_node(d, base, i + ivec3(0, 1, 0));
+    float c110 = at_node(d, base, i + ivec3(1, 1, 0));
+    float c001 = at_node(d, base, i + ivec3(0, 0, 1));
+    float c101 = at_node(d, base, i + ivec3(1, 0, 1));
+    float c011 = at_node(d, base, i + ivec3(0, 1, 1));
+    float c111 = at_node(d, base, i + ivec3(1, 1, 1));
+    float w00 = mix(c000, c100, t.x);
+    float w10 = mix(c010, c110, t.x);
+    float w01 = mix(c001, c101, t.x);
+    float w11 = mix(c011, c111, t.x);
+    float w0 = mix(w00, w10, t.y);
+    float w1 = mix(w01, w11, t.y);
+    v = mix(w0, w1, t.z);
+    g = vec3(
+        mix(mix(c100 - c000, c110 - c010, t.y), mix(c101 - c001, c111 - c011, t.y), t.z),
+        mix(w10 - w00, w11 - w01, t.z),
+        w1 - w0
+    );
+}
+
+void push_contact(uint self, uint other, vec3 p, vec3 n, float depth) {
+    C c;
+    c.meta = ivec4(int(other), 0, 0, 0);
+    c.n_pen = vec4(n, depth);
+    c.point = vec4(p, 1.0);
+    uint slot = atomicAdd(lc[self], 1u);
+    if (slot < uint(CAP)) list[self * uint(CAP) + slot] = c;
+}
+
+/* ---------- перекрытие ВДОЛЬ НОРМАЛИ (support/projection) ---------- */
+
+/* Значение поля в МИРОВОЙ точке, метры. */
+float field_m(SdfDesc d, uint base, Body bd, vec3 w) {
+    return sample_node(d, base, world_to_node(bd, d, w)) * d.step_pad.x;
+}
+
+/* Точка внутри сетки поля (с запасом в 1e-3 узла)?
+ *
+ * ВАЖНО: `sample_node` за краем ЗАЖИМАЕТ индексы (так же, как `NodeField::at`
+ * на CPU). У поля без толстого паддинга крайние узлы лежат НА поверхности, то
+ * есть их значения около нуля и легко отрицательны; тогда проба в метре от
+ * тела «внутри» него, и перекрытие мерещится там, где тел рядом нет (куб,
+ * провисевший 10 см над плитой, давал «проникновение» 0.12 по точкам в 30 см
+ * сбоку). Поэтому выборки за сеткой отбрасываем, а не зажимаем. */
+bool in_grid(SdfDesc d, vec3 n) {
+    vec3 lo = vec3(d.lo_dims.xyz) - vec3(1e-3);
+    vec3 hi = vec3(d.lo_dims.xyz + dims_of(d) - ivec3(1)) + vec3(1e-3);
+    return all(greaterThanEqual(n, lo)) && all(lessThanEqual(n, hi));
+}
+
+/* Градиент поля в мировой точке — нормаль изоповерхности в мире.
+ * За сеткой градиент не считается: там выборка зажата и направление врёт. */
+vec3 grad_m(SdfDesc d, uint base, Body bd, vec3 w) {
+    vec3 n = world_to_node(bd, d, w);
+    if (!in_grid(d, n)) return vec3(0.0);
+    return qrot(bd.quat, gradient_node(d, base, n));
+}
+
+/* ---------- ЧАСТИ: габарит и центр в узлах поля ----------
+ * У «всей» части (PART_WHOLE) габарит — габарит ПОЛЯ: ровно то, что перебирал
+ * прежний контакт по телам, поэтому путь по телам и путь по частям — один код
+ * с разными боксами. */
+void part_box(uint slot, uint part, out vec3 plo, out vec3 phi, out vec3 ctr) {
+    SdfDesc d = descs[slot];
+    if (part == PART_WHOLE) {
+        plo = vec3(d.lo_dims.xyz);
+        phi = plo + vec3(dims_of(d) - ivec3(1));
+        ctr = 0.5 * (plo + phi);
+        return;
+    }
+    uint base = (slot * PARTS_PER_BODY + part) * 4u;
+    plo = ptab[base + 0u].xyz;
+    phi = ptab[base + 1u].xyz;
+    ctr = ptab[base + 2u].xyz;
+}
+
+/* Расстояние ВДОЛЬ dir от p до поверхности поля, со знаком: >0 — поверхность
+ * впереди по dir, <0 — позади. Шар-трейсинг в ту сторону, где знак поля
+ * меняется (изнутри — наружу), затем бисекция. Это и есть ОПОРА: у плоской
+ * грани результат не зависит от того, где вдоль грани взята точка.
+ *
+ * Раньше глубина бралась как самый глубокий узел (`-min(f_a + f_b)`): он
+ * сидит в ТОЛЩЕ плиты под верхней гранью тела, и перекрытие 0.09 мерилось
+ * как 0.21. */
+bool surface_along(SdfDesc d, uint base, Body bd, vec3 p, vec3 dir, out float t) {
+    t = 0.0;
+    float f0 = field_m(d, base, bd, p);
+    if (isnan(f0) || isinf(f0)) return false;
+    if (!in_grid(d, world_to_node(bd, d, p))) return false;
+    if (abs(f0) < 1e-5) return true;
+    /* предел хода — диагональ сетки: дальше выборка упирается в край */
+    float ext = d.step_pad.x * length(vec3(dims_of(d)));
+    float sgn = f0 < 0.0 ? 1.0 : -1.0;
+    float tt = 0.0, prev = 0.0, v = f0;
+    bool crossed = false;
+    for (int it = 0; it < 128; it++) {
+        /* шаг — |f| (расстояние до ближайшей поверхности), но не меньше
+         * четверти шага узла: иначе у плоской грани шаг вырождается */
+        float stp = max(abs(v), 0.25 * d.step_pad.x);
+        prev = tt;
+        tt += sgn * stp;
+        if (abs(tt) > ext) return false;
+        if (!in_grid(d, world_to_node(bd, d, p + dir * tt))) return false;
+        v = field_m(d, base, bd, p + dir * tt);
+        if (v * f0 <= 0.0) { crossed = true; break; }
+    }
+    if (!crossed) return false;
+    /* бисекция до долей миллиметра */
+    float a = prev, b = tt;
+    for (int it = 0; it < 16; it++) {
+        float m = 0.5 * (a + b);
+        float vm = field_m(d, base, bd, p + dir * m);
+        if (vm * f0 > 0.0) a = m; else b = m;
+    }
+    /* ВОЗВРАТ — ПЕРЕМЕЩЕНИЕ ВДОЛЬ dir, а не «расстояние». Знак направляет
+     * вызывающий: pa = p + dir*t. При старте ВНЕ тела (f0 > 0) поверхность
+     * позади, ход tt отрицателен, и множитель sgn из старого кода (как в CPU)
+     * переворачивал значение — опора уезжала на ту же величину в ДРУГУЮ
+     * сторону (куб в 2 мм над плитой давал «глубину» +11 мм). */
+    t = 0.5 * (a + b);
+    return true;
+}
+
+/* Самый глубокий (наименьший зазор) контакт ЭТОГО потока. */
+struct Best {
+    float gap;
+    vec3 p;
+    vec3 n;
+    float cnt_in;  /* сколько узлов ПЕРЕКРЫТИЯ в куске сетки (вес центра) */
+    float cnt_sp;  /* сколько спекулятивных пар */
+    bool inside;
+    bool ok;
+};
+
+Best scan(
+    uint is, uint it,
+    SdfDesc ds, SdfDesc dt,
+    Body Bs, Body Bt,
+    uint base_s, uint base_t,
+    vec3 plo_s, vec3 phi_s,
+    vec3 plo_t, vec3 phi_t,
+    vec3 ax, vec3 ay, vec3 az, vec3 ab,
+    uint lane, float marg
+) {
+    Best best;
+    best.gap = 1e30; best.p = vec3(0.0); best.n = vec3(0.0);
+    best.cnt_in = 0.0; best.cnt_sp = 0.0; best.inside = false; best.ok = false;
+    /* Средние по куску сетки: положение и число узлов ПЕРЕКРЫТИЯ (внутри
+     * обоих тел) и отдельно — спекулятивных пар ближайших точек. Поток отдаёт
+     * СРЕДНЕЕ своего куска, а не первую глубокую точку: первая — вход в
+     * перекрытие, то есть КРАЙ пятна, и среднее по краям уводит центр пятна
+     * вбок на полпятна (куб 0.28 на плите: центр уезжал на один узел от грани,
+     * нормаль там смешана и выходила на 11-41° от вертикали). */
+    vec3 psum = vec3(0.0), ssum = vec3(0.0);
+    float pcnt = 0.0, scnt = 0.0, pgap = 1e30, sgap = 1e30;
+
+    /* AABB партнёра в мире — по 8 углам габарита его ЧАСТИ (у «всей» части это
+     * габарит поля, как было в проходе по телам) */
+    vec3 tlo = vec3(1e30);
+    vec3 thi = vec3(-1e30);
+    for (int c = 0; c < 8; c++) {
+        vec3 n = vec3((c & 1) != 0 ? phi_t.x : plo_t.x,
+                      (c & 2) != 0 ? phi_t.y : plo_t.y,
+                      (c & 4) != 0 ? phi_t.z : plo_t.z);
+        vec3 w = node_to_world(Bt, dt, n);
+        tlo = min(tlo, w);
+        thi = max(thi, w);
+    }
+    /* …и в систему узлов тела-затравки, пересекая с её сеткой */
+    vec3 slo = vec3(1e30);
+    vec3 shi = vec3(-1e30);
+    for (int c = 0; c < 8; c++) {
+        vec3 w = vec3((c & 1) != 0 ? thi.x : tlo.x,
+                      (c & 2) != 0 ? thi.y : tlo.y,
+                      (c & 4) != 0 ? thi.z : tlo.z);
+        vec3 n = world_to_node(Bs, ds, w);
+        slo = min(slo, n);
+        shi = max(shi, n);
+    }
+    vec3 flo = max(vec3(ds.lo_dims.xyz), plo_s);
+    vec3 fhi = min(vec3(ds.lo_dims.xyz) + vec3(dims_of(ds) - ivec3(1)), phi_s);
+    /* пересечение РАСШИРЯЕМ на маржу: у грубых полей боксы могут не
+     * пересечься даже когда поверхности уже почти касаются (два шара r=0.14 с
+     * зазором 2 см: боксы полей расходятся на 4 мм — и контактов не было). */
+    float mp = marg / ds.step_pad.x;
+    ivec3 lo_i = ivec3(ceil(max(slo - vec3(mp), flo) - vec3(1e-3)));
+    ivec3 hi_i = ivec3(floor(min(shi + vec3(mp), fhi) + vec3(1e-3)));
+    if (any(greaterThan(lo_i, hi_i))) return best;
+
+    ivec3 span = hi_i - lo_i + ivec3(1);
+
+    /* ПОЛОСА ПАРТНЁРСКОЙ СЕТКИ В КООРДИНАТАХ ЗАТРАВКИ.
+     * Отображение узла затравки в узел партнёра — аффинное (см. main), поэтому
+     * при ФИКСИРОВАННЫХ y и z условие «точка внутри сетки партнёра» даёт по
+     * каждой оси ПРОСТО ИНТЕРВАЛ по x. Пересечение трёх интервалов — то, что
+     * перебор и так проверял на каждом узле (`in_grid`).
+     *
+     * Зачем: AABB повёрнутого бокса партнёра в системе затравки шире самого
+     * бокса, и 52-69% узлов пересечения отбрасывались первым же тестом (замер
+     * probe_sdf_work: у 105 тел 69% из 3.55 млн узлов). Клип строки убирает
+     * эти узлы ВОВСЕ — цена 3 интервала на строку (одна строка — это десятки
+     * узлов), поведение не меняется: узлы вне полосы и не могли дать вклад. */
+    int y0 = lo_i.y;
+    int z0 = lo_i.z;
+    uint sy = uint(span.y);
+    uint rows = uint(span.y) * uint(span.z);
+    /* РАСКЛАДКА СТРОК ПО ПОТОКАМ. Результат обязан быть ОДИН: точки контакта
+     * теперь берутся из таблицы реальных узлов (cand_push), а не из средних
+     * по кускам. Вариант BLK16 (блоки по 16 строк вразбивку, ровнее по
+     * нагрузке) существует ТОЛЬКО чтобы проверять это равенство замером:
+     * probe_manifest гоняет одну сцену обоими вариантами. */
+#ifdef SEED_LAYOUT_BLK16
+    const uint SEG = 16u;
+    uint rbeg = min(rows, lane * SEG);
+    uint rend = min(rows, rbeg + SEG);
+#else
+    uint rper = max(1u, (rows + SEEDS - 1u) / SEEDS);
+    uint rbeg = lane * rper;
+    uint rend = min(rows, rbeg + rper);
+#endif
+    /* границы сетки партнёра в координатах узлов (с тем же допуском 1e-3,
+     * что у `in_grid`, плюс запас: лишний узел безвреден, потеря — нет) */
+    vec3 glim_lo = vec3(dt.lo_dims.xyz) - vec3(2e-3);
+    vec3 glim_hi = vec3(dt.lo_dims.xyz + dims_of(dt) - ivec3(1)) + vec3(2e-3);
+
+    for (;;) {
+    for (uint r = rbeg; r < rend; r++) {
+        int y = y0 + int(r % sy);
+        int z = z0 + int(r / sy);
+        float xlo = float(lo_i.x);
+        float xhi = float(hi_i.x);
+        bool ok = true;
+        /* три полосы: nb_k = ax_k*x + (ay_k*y + az_k*z + ab_k) ∈ [lo_k, hi_k] */
+        float c0 = ay.x * float(y) + az.x * float(z) + ab.x;
+        float c1 = ay.y * float(y) + az.y * float(z) + ab.y;
+        float c2 = ay.z * float(y) + az.z * float(z) + ab.z;
+        if (abs(ax.x) < 1e-9) {
+            ok = c0 >= glim_lo.x && c0 <= glim_hi.x;
+        } else {
+            float b0 = (glim_lo.x - c0) / ax.x;
+            float b1 = (glim_hi.x - c0) / ax.x;
+            if (ax.x < 0.0) { float t = b0; b0 = b1; b1 = t; }
+            xlo = max(xlo, b0);
+            xhi = min(xhi, b1);
+        }
+        if (ok && abs(ax.y) < 1e-9) {
+            ok = c1 >= glim_lo.y && c1 <= glim_hi.y;
+        } else if (ok) {
+            float b0 = (glim_lo.y - c1) / ax.y;
+            float b1 = (glim_hi.y - c1) / ax.y;
+            if (ax.y < 0.0) { float t = b0; b0 = b1; b1 = t; }
+            xlo = max(xlo, b0);
+            xhi = min(xhi, b1);
+        }
+        if (ok && abs(ax.z) < 1e-9) {
+            ok = c2 >= glim_lo.z && c2 <= glim_hi.z;
+        } else if (ok) {
+            float b0 = (glim_lo.z - c2) / ax.z;
+            float b1 = (glim_hi.z - c2) / ax.z;
+            if (ax.z < 0.0) { float t = b0; b0 = b1; b1 = t; }
+            xlo = max(xlo, b0);
+            xhi = min(xhi, b1);
+        }
+        if (!ok || xlo > xhi) continue;
+        int xa = int(ceil(xlo));
+        int xb = int(floor(xhi));
+
+        for (int x = xa; x <= xb; x++) {
+            ivec3 node = ivec3(x, y, z);
+            vec3 nf = vec3(node);
+
+            /* В МЕТРАХ: у двух тел РАЗНЫЕ шаги узла, и складывать значения в
+             * узловых единицах нельзя — это была ошибка (марж сравнивался с
+             * суммой разных масштабов). */
+            float fs = at_node(ds, base_s, node - ds.lo_dims.xyz) * ds.step_pad.x;
+            /* узел партнёра — АФФИННЫМ переходом пары (считается один раз в main):
+             * две четверть-поворота и три деления на каждый узел стоили дороже
+             * самих выборок поля при 1 млн узлов на такт. */
+            vec3 nb0 = ax * nf.x + ay * nf.y + az * nf.z + ab;
+            /* за сеткой партнёра значение ЗАЖАТО: это не зазор, а край */
+            if (!in_grid(dt, nb0)) continue;
+            /* ОТСЕВ «ЗАВЕДОМО ДАЛЕКО» ОДНИМ ЧТЕНИЕМ.
+             * 45% узлов бокса отбрасывается по `зазор >= маржи`, и каждый платил
+             * 8 чтений за трилинейную выборку чужого поля (замер: 4.0 из 9.9 млн
+             * выборок стадии). Значение в ближайшем узле отличается от
+             * трилинейного не больше чем на 0.87 шага узла (поле — расстояние,
+             * |∇|≈1); отступ в 2 шага оставляет запас, поэтому отброшенный узел
+             * заведомо вне маржи и поведение не меняется. */
+            float ftn = at_node(dt, base_t, ivec3(round(nb0)) - dt.lo_dims.xyz) * dt.step_pad.x;
+            if (fs + ftn - 2.0 * dt.step_pad.x >= marg) continue;
+            float ft;
+            vec3 gtb;
+            sample_grad(dt, base_t, nb0, ft, gtb);
+            ft *= dt.step_pad.x;
+            float gap0 = fs + ft;
+            if (gap0 >= marg) continue;
+            vec3 w = node_to_world(Bs, ds, nf);
+            /* ГЛУБОКИЙ узел (зазор глубже шага сетки): спуск и градиенты не нужны —
+             * он идёт только в центр пятна. Это и есть ограничитель цены: без
+             * него проход по толще перекрытия стоит десятки миллисекунд на пару.
+             * Точка обязана быть ВНУТРИ ОБОИХ тел: центр шара «глубокий» тоже,
+             * но к пятну контакта он отношения не имеет. */
+            if (gap0 <= -ds.step_pad.x) {
+                if (fs < 0.0 && ft < 0.0) {
+                    psum += w;
+                    pcnt += 1.0;
+                    if (gap0 < pgap) pgap = gap0;
+                    /* в таблицу — и глубокие узлы: при большом перекрытии
+                     * поверхностных кандидатов нет вовсе, и пятно держится на
+                     * узлах внутри пересечения (их же усреднял старый код) */
+                    cand_push(ds, node - ds.lo_dims.xyz, true);
+                }
+                continue;
+            }
+
+            /* КАНДИДАТ — САМ УЗЕЛ, без спуска к паре ближайших точек.
+             *
+             * Здесь было 4 итерации спуска: на каждой два градиента (по 6
+             * трилинейных выборок) и два значения — то есть ~500 выборок поля на
+             * узел. Замер на сцене «плита + осколки»: отключение спуска снимает
+             * стадию с 210 до 30 мс, это и было 85% её времени.
+             *
+             * Нормаль и глубина от узла НЕ зависят: их считает МАНИФЕСТ ниже (центр
+             * пятна → 3 итерации опорных плоскостей), а узел нужен лишь как точка
+             * пятна — и он лежит на поверхности с точностью полушага сетки. Тот же
+             * кандидат (`w`) уже был запасным путём при несходящемся спуске, так
+             * что поведение не новое; на CPU-оракуле затравочный узел тоже
+             * годится как точка пары. */
+            vec3 cp = w;
+            float cva = fs, cvb = ft, cgap = gap0;
+            if (isnan(cgap) || isinf(cgap)) continue;
+            /* ПОВЕРХНОСТИ ОБЯЗАНЫ СМОТРЕТЬ НАВСТРЕЧУ (`opp = −n_A·n_B > 0`), как на
+             * CPU. Без этого тест «зазор < маржи» ловит пару, у которой поверхности
+             * направлены в ОДНУ сторону: куб, провисевший над плитой на 10 см, и
+             * точка рядом с ним дают оба градиента вверх, и шейдер выдавал
+             * «проникновение» 0.23 м по наклонной нормали — тело подбрасывало. */
+            float sv;
+            vec3 gsa;
+            sample_grad(ds, base_s, nf, sv, gsa);
+            vec3 cga = qrot(Bs.quat, gsa);
+            vec3 cgb = qrot(Bt.quat, gtb);
+            float opp = -dot(cga, cgb);
+            if (isnan(opp) || isinf(opp) || opp <= 0.0) continue;
+            if (cva < 0.0 && cvb < 0.0) {
+                psum += cp;
+                pcnt += 1.0;
+                if (cgap < pgap) pgap = cgap;
+                /* в таблицу кандидатов — сам узел (см. cand_push) */
+                cand_push(ds, node - ds.lo_dims.xyz, true);
+            } else {
+                /* Спекулятивный (зазор): пересечения нет, берём пару ближайших
+                 * точек — она между поверхностями. НО только тех, кто в ШАГЕ от
+                 * поверхности, как на CPU: маржа тут 3 шага (чтобы пара нашлась до
+                 * удара), и если среднее брать по всей её ширине, центр пятна
+                 * уезжает на 10 см в сторону, а по нему считаются опоры (куб в
+                 * 0.6 мм над плитой давал «глубину» 45 мм). */
+                /* …и точка обязана быть МЕЖДУ поверхностями: у обеих полей
+                 * величина не больше шага. Узел в толще плиты СБОКУ от куба имеет
+                 * зазор < 0 (сумма signed distance отрицательна, ведь до куба 6 см,
+                 * а до верха плиты 10 см), и без этого теста он тянул центр пятна
+                 * на свою сторону. */
+                if (abs(cva) <= ds.step_pad.x && abs(cvb) <= ds.step_pad.x
+                    && cgap < ds.step_pad.x) {
+                    ssum += cp;
+                    scnt += 1.0;
+                    if (cgap < sgap) sgap = cgap;
+                    cand_push(ds, node - ds.lo_dims.xyz, false);
+                }
+            }
+            }
+        }
+#ifdef SEED_LAYOUT_BLK16
+        rbeg += SEEDS * SEG;
+        if (rbeg >= rows) break;
+        rend = min(rows, rbeg + SEG);
+#else
+        break;
+#endif
+    }
+    best.cnt_in = pcnt;
+    best.cnt_sp = scnt;
+    if (pcnt > 0.5) {
+        best.p = psum / pcnt;
+        best.gap = pgap;
+        best.inside = true;
+        best.ok = true;
+    } else if (scnt > 0.5) {
+        best.p = ssum / scnt;
+        best.gap = sgap;
+        best.inside = false;
+        best.ok = true;
+    }
+    return best;
+}
+
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint pair = id / SEEDS;
+    uint lane = id % SEEDS;
+
+    /* ВСЕ потоки группы обязаны дойти до barrier() — выход только через флаг
+     * (условия ниже одинаковы для всей группы). */
+    bool live = true;
+    if (pair >= pcnt[0] || lane >= SEEDS) live = false;
+
+    uint ia = 0u, ib = 0u, nbody = uint(pc.grid.w);
+    uint qa = PART_WHOLE, qb = PART_WHOLE;
+    if (live) {
+        uvec2 pr = pairs[pair];
+        /* Пара ссылается на ЧАСТИ: (слот << PART_BITS) | номер части. Путь по
+         * телам пишет PART_WHOLE — тогда габарит части равен габариту поля. */
+        ia = part_slot_of(pr.x);
+        ib = part_slot_of(pr.y);
+        qa = part_idx_of(pr.x);
+        qb = part_idx_of(pr.y);
+        if (ia >= nbody || ib >= nbody || ia == ib) live = false;
+    }
+
+    SdfDesc da, db;
+    Body A, B;
+    bool sleep_a = false, sleep_b = false;
+    float marg = 0.0;
+    bool a_seed = true;
+    /* Габариты ЧАСТЕЙ в узлах своих полей: по ним ограничен перебор. */
+    vec3 alo_p = vec3(0.0), ahi_p = vec3(0.0), actr = vec3(0.0);
+    vec3 blo_p = vec3(0.0), bhi_p = vec3(0.0), bctr = vec3(0.0);
+    if (live) {
+        da = descs[ia];
+        db = descs[ib];
+        if (!sdf_has_field(da) || !sdf_has_field(db)) live = false;
+    }
+    if (live) {
+        part_box(ia, qa, alo_p, ahi_p, actr);
+        part_box(ib, qb, blo_p, bhi_p, bctr);
+        /* Части вне своих полей не бывает, но пусть будет: пустой перебор
+         * дешевле чтения мусора из таблицы после сброса слотов. */
+        if (any(greaterThan(alo_p, ahi_p)) || any(greaterThan(blo_p, bhi_p))) live = false;
+    }
+    if (live) {
+        A = b[ia];
+        B = b[ib];
+        sleep_a = A.misc.y > 0.5;
+        sleep_b = B.misc.y > 0.5;
+        if (sleep_a && sleep_b) live = false;
+    }
+    /* Маржа: шаг узла (затравки дискретны) + относительный путь за подшаг
+     * (пара обязана найтись ДО удара). */
+    /* Маржа: 3 шага узла (затравки дискретны, и «нуль поля» лежит между узлами)
+     * + относительный путь за подшаг. Большая маржа безопасна: контакт с
+     * pen<0 солвер трактует как «сближаться можно ровно на зазор», а не как
+     * «стоп» — поэтому лишние спекулятивные контакты не подвешивают тело,
+     * зато покоящийся контакт НЕ ПРОПАДАЕТ через такт (без этого шар дрожал
+     * на месте: контакт есть через такт, скорость гуляет 0.1–0.5 м/с). */
+    if (live) marg = 3.0 * ds_step(da, db) + length(A.vel_m.xyz - B.vel_m.xyz) * pc.prm0.x;
+    if (live) a_seed = da.step_pad.x <= db.step_pad.x;   /* затравки — по мелкому полю */
+
+    /* Таблицу кандидатов пары чистит ВСЯ группа (barrier обязателен: поток
+     * пишет в неё atomicMax-ом уже во время перебора). */
+    for (uint k = lane; k < CAND_CAP; k += SEEDS) s_cand[k] = 0u;
+    barrier();
+
+    Best best;
+    best.gap = 1e30; best.p = vec3(0.0); best.n = vec3(0.0);
+    best.cnt_in = 0.0; best.cnt_sp = 0.0; best.inside = false; best.ok = false;
+    if (live) {
+        uint is = a_seed ? ia : ib;
+        uint it = a_seed ? ib : ia;
+        SdfDesc ds = a_seed ? da : db;
+        SdfDesc dt = a_seed ? db : da;
+        Body Bs = a_seed ? A : B;
+        Body Bt = a_seed ? B : A;
+        vec3 plo_s = a_seed ? alo_p : blo_p;
+        vec3 phi_s = a_seed ? ahi_p : bhi_p;
+        vec3 plo_t = a_seed ? blo_p : alo_p;
+        vec3 phi_t = a_seed ? bhi_p : ahi_p;
+        /* ПЕРЕХОД «узел затравки → узел партнёра» ОДНОЙ АФФИННОЙ ФОРМОЙ.
+         * Прямое преобразование узла — поворот позы затравки, сдвиг тела,
+         * обратный поворот партнёра и деление на его шаг. По узлам это две
+         * четверть-поворота и три деления НА КАЖДЫЙ узел (0.97 млн узлов на
+         * такт в замере probe_sdf_work) — больше арифметики, чем в выборках
+         * поля. Повороты линейны, поэтому композиция — 3x3 и сдвиг, и
+         * считаются они один раз на пару: nb = ax*n.x + ay*n.y + az*n.z + ab.
+         * Формула — ровно то же, что `world_to_node(Bt, dt, node_to_world(Bs, ds, n))`. */
+        vec3 r0 = qinv_rot(Bt.quat, qrot(Bs.quat, vec3(1.0, 0.0, 0.0)));
+        vec3 r1 = qinv_rot(Bt.quat, qrot(Bs.quat, vec3(0.0, 1.0, 0.0)));
+        vec3 r2 = qinv_rot(Bt.quat, qrot(Bs.quat, vec3(0.0, 0.0, 1.0)));
+        float sc = ds.step_pad.x / dt.step_pad.x;
+        vec3 ax = r0 * sc;
+        vec3 ay = r1 * sc;
+        vec3 az = r2 * sc;
+        vec3 v = qinv_rot(Bt.quat, Bs.pos_r.xyz - Bt.pos_r.xyz);
+        vec3 ab = (r0 * ds.shift.x + r1 * ds.shift.y + r2 * ds.shift.z + v - dt.shift.xyz)
+                / dt.step_pad.x;
+        best = scan(is, it, ds, dt, Bs, Bt, is * SDF_STRIDE, it * SDF_STRIDE,
+                    plo_s, phi_s, plo_t, phi_t, ax, ay, az, ab, lane, marg);
+    }
+
+    /* Кусок сетки потока — в общую память: дальше пара собирается МАНИФЕСТОМ. */
+    s_cp[lane] = vec4(best.p, best.ok ? best.gap : 1e30);
+    s_cw[lane] = vec4(best.cnt_in, best.cnt_sp, 0.0, 0.0);
+    barrier();
+
+    /* Контакта нет ни у одного потока — пары нет. */
+    bool any_hit = false;
+    for (uint k = 0u; k < SEEDS; k++) {
+        if (s_cp[k].w < 1e29) { any_hit = true; break; }
+    }
+    if (!live || !any_hit) return;
+    /* Манифест собирает ОДИН поток: нормаль и опоры — по пятну целиком, а не
+     * по куску сетки каждого потока. */
+    if (lane != 0u) return;
+
+    /* ЦЕНТР ПЯТНА — взвешенное среднее по узлам ПЕРЕКРЫТИЯ из всех кусков
+     * сетки (вес — число узлов). Так центр не зависит от того, как сетка
+     * нарезана на куски, и садится в середину пятна, а не на его край. */
+    vec3 c_in = vec3(0.0), c_sp = vec3(0.0);
+    float w_in = 0.0, w_sp = 0.0, g0 = 1e30;
+    for (uint k = 0u; k < SEEDS; k++) {
+        if (s_cp[k].w >= 1e29) continue;
+        c_in += s_cp[k].xyz * s_cw[k].x;
+        w_in += s_cw[k].x;
+        c_sp += s_cp[k].xyz * s_cw[k].y;
+        w_sp += s_cw[k].y;
+        g0 = min(g0, s_cp[k].w);
+    }
+    if (w_in + w_sp < 0.5) return;
+    bool use_in = w_in > 0.5;
+    vec3 p0 = use_in ? c_in / w_in : c_sp / w_sp;
+    /* УТОЧНЕНИЕ ЦЕНТРА ПЯТНА — спуском к паре ближайших точек (4 шага).
+     *
+     * Среднее по УЗЛАМ смещено в толщу тела-затравки на полшага сетки: узлы
+     * лежат по одну сторону поверхности, а пара ближайших точек — на ней. На
+     * наклонной грани это искажает опорные плоскости (замер: глубина осколка
+     * 0.0592 вместо 0.0462, как на CPU-оракуле). Поэтому спуск делается ОДИН
+     * раз на пару, по центру пятна, а не по каждому узлу, как раньше: цена
+     * падает с ~500 выборок НА УЗЕЛ до ~500 на пару, точность восстанавливается. */
+    {
+        vec3 p = p0;
+        for (int it2 = 0; it2 < 4; it2++) {
+            vec3 na_s = world_to_node(A, da, p);
+            vec3 nb_t = world_to_node(B, db, p);
+            if (!in_grid(da, na_s) || !in_grid(db, nb_t)) break;
+            vec3 ga = qrot(A.quat, gradient_node(da, ia * SDF_STRIDE, na_s));
+            vec3 gb = qrot(B.quat, gradient_node(db, ib * SDF_STRIDE, nb_t));
+            float va = sample_node(da, ia * SDF_STRIDE, na_s) * da.step_pad.x;
+            float vb = sample_node(db, ib * SDF_STRIDE, nb_t) * db.step_pad.x;
+            vec3 d = 0.5 * (va * ga + vb * gb);
+            float lim = 0.5 * ds_step(da, db);
+            float len = length(d);
+            if (len > lim) d *= lim / len;
+            p -= d;
+            if (any(isnan(p)) || any(isinf(p))) break;
+        }
+        p0 = p;
+    }
+
+    /* ИТЕРАЦИЯ «НОРМАЛЬ В СЕРЕДИНЕ ПЕРЕКРЫТИЯ»: нормаль в центре пятна →
+     * опоры по ней → середина перекрытия → нормаль там. В толще пятна
+     * градиенты — нормали самих граней (у края смешаны с соседней гранью),
+     * поэтому за 2-3 шага нормаль садится на нормаль грани, а опоры — на её
+     * плоскости. Это и есть ОДНА НОРМАЛЬ НА ПАРУ. */
+    vec3 pa = p0, pb = p0, n_ab = vec3(0.0, 1.0, 0.0);
+    float ta = 0.0, tb = 0.0;
+    bool fin = false;
+    for (int it = 0; it < 3; it++) {
+        vec3 gA = grad_m(da, ia * SDF_STRIDE, A, p0);
+        vec3 gB = grad_m(db, ib * SDF_STRIDE, B, p0);
+        vec3 n = gA - gB;
+        float nl = length(n);
+        if (!(nl > 1e-6) || isnan(nl) || isinf(nl)) break;
+        n_ab = n / nl;
+        if (!surface_along(da, ia * SDF_STRIDE, A, p0, n_ab, ta)) break;
+        if (!surface_along(db, ib * SDF_STRIDE, B, p0, -n_ab, tb)) break;
+        pa = p0 + n_ab * ta;
+        pb = p0 - n_ab * tb;
+        fin = true;
+        vec3 mid2 = 0.5 * (pa + pb);
+        float mv = distance(mid2, p0);
+        p0 = mid2;
+        if (mv < 5e-4) break;
+    }
+    if (!fin) {
+        /* градиенты в центре сонаправлены (точка в толще одного тела) — нормаль
+         * по ЦЕНТРАМ ЧАСТЕЙ: у пары частей это честнее центра тела (у Г-образной
+         * части и у осколка с полем больше себя центроид не совпадает с позой),
+         * у «всей» части — центр габарита поля. Глубина — по зазору полей. */
+        vec3 ca = node_to_world(A, da, actr);
+        vec3 cb = node_to_world(B, db, bctr);
+        vec3 n = normalize(cb - ca + vec3(1e-9));
+        push_contact(ia, ib, p0, n, -g0);
+        push_contact(ib, ia, p0, -n, -g0);
+        return;
+    }
+    vec3 mid = 0.5 * (pa + pb);
+    float depth = dot(pa - pb, n_ab);
+    if (isnan(depth) || isinf(depth)) {
+        push_contact(ia, ib, p0, n_ab, -g0);
+        push_contact(ib, ia, p0, -n_ab, -g0);
+        return;
+    }
+    /* Плоскость приложения — середина перекрытия: импульс работает от центра
+     * пятна, а не от чьей-то поверхности. */
+    float plane = dot(mid, n_ab);
+    /* МАНИФЕСТ: 1-я точка — центр пятна, дальше «самая далёкая от уже
+     * выбранных»: на плоском пятне так выходят его углы, и куб стоит, а не
+     * качается. Все точки — при ОДНОЙ нормали и ОДНОЙ глубине.
+     *
+     * Точки берутся из ТАБЛИЦЫ РЕАЛЬНЫХ УЗЛОВ (s_cand), а не из средних по
+     * куску сетки: средние зависели от раскладки строк по потокам, и число
+     * контактов менялось от раскладки. Ветка «перекрытие/спекулятивные»
+     * выбирается по тому, что вообще есть в таблице (use_in — тот же признак,
+     * что и для центра пятна).
+     *
+     * Сравнения — в ЦЕЛЫХ узловых координатах (см. ниже): только они не
+     * зависят ни от порядка обхода, ни от последних разрядов позы. */
+    vec3 pick_p[4];
+    vec3 pick_ln[4];
+    uint npick = 1u;
+    pick_p[0] = mid;
+
+    uint setbit = use_in ? CAND_IN : 0u;
+    /* Таблица писалась из поля ЗАТРАВКИ (более мелкого), и выбор идёт в ЕГО
+     * УЗЛАХ: координаты узлов — целые, расстояния между ними точны, поэтому
+     * результат не зависит ни от порядка обхода, ни от последних разрядов
+     * позы. В мире это было бы сравнение расстояний, собранных из повёрнутых
+     * поз: разница в 1e-6 м переворачивала выбор «самой далёкой» точки между
+     * двумя почти равными кандидатами (замер: 4-я точка уезжала на 20-70 мм
+     * между раскладками при той же глубине). Шаг узла одинаков по осям, так
+     * что сравнение в узлах эквивалентно метрам с точностью до множителя. */
+    SdfDesc dmf = a_seed ? da : db;
+    Body Bmf = a_seed ? A : B;
+    vec3 vsum = vec3(0.0);
+    uint nval = 0u;
+    for (uint k = 0u; k < CAND_CAP; k++) {
+        uint key = s_cand[k];
+        if (key == 0u || (key & CAND_IN) != setbit) continue;
+        vsum += vec3(cand_local(key, dmf));
+        nval++;
+    }
+    /* Центр отсчёта — СРЕДНЕЕ узлов выборки. Сумма целых узловых координат
+     * точна в float (128 · 65024 < 2^24), поэтому порядок обхода на неё не
+     * влияет, в отличие от mid: тот собран из средних по кускам сетки и шумит
+     * в последнем разряде. */
+    vec3 ref = nval > 0u ? vsum / float(nval) : vec3(0.0);
+    const float R2N = 1.5 * 1.5;   /* 1.5 шага узла в узловых единицах */
+    for (uint j = 1u; j < 4u && nval > 0u; j++) {
+        float bd = R2N;
+        uint bidx = 0xFFFFFFFFu;
+        vec3 bl = vec3(0.0);
+        bool found = false;
+        for (uint k = 0u; k < CAND_CAP; k++) {
+            uint key = s_cand[k];
+            if (key == 0u || (key & CAND_IN) != setbit) continue;
+            uint idx = key & 0xFFFFu;
+            vec3 ln = vec3(cand_local(key, dmf));
+            /* точку ближе 1.5 шага к центру пятна не берём — она дублирует
+             * центральную опору (тот же порог, что раньше) */
+            vec3 rw = ln - ref;
+            if (dot(rw, rw) <= R2N) continue;
+            float d2;
+            if (j == 1u) {
+                d2 = dot(rw, rw);
+            } else {
+                d2 = 1e30;
+                for (uint l = 1u; l < j; l++) {
+                    vec3 dw = ln - pick_ln[l];
+                    d2 = min(d2, dot(dw, dw));
+                }
+            }
+            /* равенство разрешается индексом узла — полный порядок, поэтому
+             * итог не зависит от порядка обхода таблицы */
+            if (d2 > bd || (d2 == bd && idx < bidx)) { bd = d2; bidx = idx; bl = ln; found = true; }
+        }
+        if (!found) break;
+        pick_ln[j] = bl;
+        /* в мир — только на выдачу (позиции на плоскости контакта) */
+        vec3 bw = node_to_world(Bmf, dmf, bl + vec3(dmf.lo_dims.xyz));
+        pick_p[j] = bw + n_ab * (plane - dot(bw, n_ab));
+        npick++;
+    }
+
+
+    for (uint j = 0u; j < npick; j++) {
+        push_contact(ia, ib, pick_p[j], n_ab, depth);
+        push_contact(ib, ia, pick_p[j], -n_ab, depth);
+    }
+
+    /* Пробуждение на месте — как в sat.comp (запись идемпотентна). */
+    if (sleep_a && length(B.vel_m.xyz) > 0.35) {
+        A.misc.y = 0.0;
+        A.misc.x = 0.0;
+        A.vel_m.w = A.misc.z;
+        A.ang_i.w = A.misc.w;
+        A.anchor = vec4(A.pos_r.xyz, 0.0);
+        b[ia] = A;
+    }
+    if (sleep_b && length(A.vel_m.xyz) > 0.35) {
+        B.misc.y = 0.0;
+        B.misc.x = 0.0;
+        B.vel_m.w = B.misc.z;
+        B.ang_i.w = B.misc.w;
+        B.anchor = vec4(B.pos_r.xyz, 0.0);
+        b[ib] = B;
+    }
+}

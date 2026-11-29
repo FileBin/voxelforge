@@ -23,7 +23,10 @@ pub struct NodeField {
     /// Размер блока в узлах.
     pub dims: [usize; 3],
     /// Значения по индексу `((z * dims[1]) + y) * dims[0] + x`.
+    /// В МЕТРАХ: это запечённые расстояния для физики (минус внутри).
     pub val: Vec<f32>,
+    /// Сколько метров в одном шаге узла (для градиента и перевода координат).
+    pub step: f32,
 }
 
 impl NodeField {
@@ -71,6 +74,12 @@ impl NodeField {
         }
     }
 
+    /// Значение поля в МЕТРАХ — то, что читает физика: |v| это глубина
+    /// проникновения, градиент — нормаль контакта.
+    pub fn sample_m(&self, p: [f32; 3]) -> f32 {
+        self.sample(p) * self.step
+    }
+
     /// Трилинейная выборка поля в произвольной точке (в координатах узлов).
     pub fn sample(&self, p: [f32; 3]) -> f32 {
         let x0 = p[0].floor();
@@ -108,6 +117,63 @@ impl NodeField {
     /// Ближайший к нулю узел — проверка «поверхность есть».
     pub fn min_abs(&self) -> f32 {
         self.val.iter().fold(f32::MAX, |m, v| m.min(v.abs()))
+    }
+
+    /// Даст ли это поле ХОТЬ ОДИН треугольник.
+    ///
+    /// Марчер идёт ЯЧЕЙКАМИ: основание по чётности, 8 углов через узел плюс
+    /// центр. Значит узлы СМЕШАННОЙ чётности (`x` чётный, `y` нечётный, …) не
+    /// попадают ни в одну ячейку и в поверхности не участвуют. Поле, у которого
+    /// нутро целиком лежит на таких узлах, даёт ноль треугольников: тело живое,
+    /// поле на устройстве есть, а на экране его нет. У обычного тела (толще
+    /// пары узлов) это не встречается; у осколка-щепки — да, поэтому такие поля
+    /// надо распознавать и заменять полем из занятости тетов.
+    ///
+    /// Сетка здесь ровно та же, что у `extract_marching` и `marching_tets.comp`:
+    /// ответ совпадает с кадром.
+    pub fn has_marchable_surface(&self) -> bool {
+        let even_up = |v: i32| if v & 1 != 0 { v + 1 } else { v };
+        let even_dn = |v: i32| if v & 1 != 0 { v - 1 } else { v };
+        if self.dims.iter().any(|d| *d < 2) {
+            return false;
+        }
+        let end = [
+            self.lo[0] + self.dims[0] as i32 - 1,
+            self.lo[1] + self.dims[1] as i32 - 1,
+            self.lo[2] + self.dims[2] as i32 - 1,
+        ];
+        let lo = [even_up(self.lo[0]), even_up(self.lo[1]), even_up(self.lo[2])];
+        let hi = [even_dn(end[0]), even_dn(end[1]), even_dn(end[2])];
+        let mut bz = lo[2];
+        while bz <= hi[2] {
+            let mut by = lo[1];
+            while by <= hi[1] {
+                let mut bx = lo[0];
+                while bx <= hi[0] {
+                    /* 9 узлов ячейки: 8 углов + центр. */
+                    let (mut neg, mut pos) = (false, false);
+                    for i in 0..9 {
+                        let n = if i == 8 {
+                            [bx + 1, by + 1, bz + 1]
+                        } else {
+                            [bx + 2 * (i & 1), by + 2 * ((i >> 1) & 1), bz + 2 * ((i >> 2) & 1)]
+                        };
+                        if self.at(n) < 0.0 {
+                            neg = true;
+                        } else {
+                            pos = true;
+                        }
+                        if neg && pos {
+                            return true;
+                        }
+                    }
+                    bx += 2;
+                }
+                by += 2;
+            }
+            bz += 2;
+        }
+        false
     }
 }
 
@@ -254,7 +320,7 @@ fn build_from_solid(solid: &[bool], lo: [i32; 3], dims: [usize; 3]) -> NodeField
     bfs(&mut d_out, &mut queue, dims);
     /* 3. Знаковое расстояние: внутри минус, снаружи плюс. Поверхность — между
      * занятым и пустым узлом, поэтому ноль приходится на середину шага. */
-    let mut f = NodeField { lo, dims, val: vec![0.0; n] };
+    let mut f = NodeField { lo, dims, val: vec![0.0; n], step: 1.0 };
     for i in 0..n {
         let v = if solid[i] { -(d_out[i] - 0.5) } else { d_in[i] - 0.5 };
         f.set(i, v);
@@ -576,5 +642,236 @@ pub fn from_tets_exact(tets: &[[Node; 4]], pad: i32) -> NodeField {
         let d = if val[i] == f32::MAX { far } else { val[i] };
         val[i] = if solid[i] { -(d + 0.5) } else { d + 0.5 };
     }
-    NodeField { lo, dims, val }
+    NodeField { lo, dims, val, step: 1.0 }
+}
+
+/// Поле расстояний, построенное ТОЛЬКО по занятости узлов.
+///
+/// Тетраэдры здесь — лишь способ расставить узлы (какие узлы внутри тела).
+/// Грани тетов в расстоянии НЕ участвуют: иначе поверхность повторяет
+/// ступеньки тетраэдров. Расстояние считается по 26 соседям с метрическими
+/// шагами (1, √2, √3) от границы занятости, затем поле сглаживается.
+pub fn from_occupancy_metric(tets: &[[Node; 4]], pad: i32, smooth_iters: usize, step_m: f32) -> NodeField {
+    assert!(!tets.is_empty(), "поле без тетов");
+    let (lo, dims) = bounds_of(tets.iter().flat_map(|t| t.iter()), pad);
+    let n = dims[0] * dims[1] * dims[2];
+    let idx = |x: i32, y: i32, z: i32| -> usize {
+        (((z - lo[2]) as usize) * dims[1] + ((y - lo[1]) as usize)) * dims[0]
+            + ((x - lo[0]) as usize)
+    };
+    /* 1. Занятость по объёму тетов. */
+    let mut solid = vec![false; n];
+    for t in tets {
+        let pts: [[f32; 3]; 4] =
+            std::array::from_fn(|i| [t[i].0 as f32, t[i].1 as f32, t[i].2 as f32]);
+        let s0 = tet_vol(pts[0], pts[1], pts[2], pts[3]);
+        let (mut tlo, mut thi) = ([i32::MAX; 3], [i32::MIN; 3]);
+        for q in &pts {
+            for k in 0..3 {
+                tlo[k] = tlo[k].min(q[k].floor() as i32);
+                thi[k] = thi[k].max(q[k].ceil() as i32);
+            }
+        }
+        for z in tlo[2]..=thi[2] {
+            for y in tlo[1]..=thi[1] {
+                for x in tlo[0]..=thi[0] {
+                    let p = [x as f32, y as f32, z as f32];
+                    let d1 = tet_vol(p, pts[1], pts[2], pts[3]) * s0;
+                    let d2 = tet_vol(pts[0], p, pts[2], pts[3]) * s0;
+                    let d3 = tet_vol(pts[0], pts[1], p, pts[3]) * s0;
+                    let d4 = tet_vol(pts[0], pts[1], pts[2], p) * s0;
+                    if (d1 >= 0.0 && d2 >= 0.0 && d3 >= 0.0 && d4 >= 0.0)
+                        || (d1 <= 0.0 && d2 <= 0.0 && d3 <= 0.0 && d4 <= 0.0)
+                    {
+                        solid[idx(x, y, z)] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Расстояние до ГРАНИЦЫ ЗАНЯТОСТИ: от узлов, у которых есть сосед
+     * с другим знаком. Обход по 26 направлениям с метрической длиной шага. */
+    let mut dirs: Vec<(i32, i32, i32, f32)> = Vec::with_capacity(26);
+    for dx in -1i32..=1 {
+        for dy in -1i32..=1 {
+            for dz in -1i32..=1 {
+                if dx == 0 && dy == 0 && dz == 0 {
+                    continue;
+                }
+                dirs.push((dx, dy, dz, ((dx * dx + dy * dy + dz * dz) as f32).sqrt()));
+            }
+        }
+    }
+    let dirs = dirs;
+    let (nx, ny, nz) = (dims[0], dims[1], dims[2]);
+    let mut dist = vec![f32::MAX; n];
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let i = (z * ny + y) * nx + x;
+                let mut border = false;
+                for (dx, dy, dz, _) in dirs.iter() {
+                    let (xx, yy, zz) = (x as i32 + dx, y as i32 + dy, z as i32 + dz);
+                    if xx < 0 || yy < 0 || zz < 0 || xx >= nx as i32 || yy >= ny as i32 || zz >= nz as i32 {
+                        continue;
+                    }
+                    let j = ((zz as usize) * ny + yy as usize) * nx + xx as usize;
+                    if solid[j] != solid[i] {
+                        border = true;
+                        break;
+                    }
+                }
+                if border {
+                    dist[i] = 0.0;
+                    queue.push_back(i);
+                }
+            }
+        }
+    }
+    /* волна: Dijkstra по малой сетке (шаги 1, √2, √3) */
+    while let Some(i) = queue.pop_front() {
+        let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+        let d0 = dist[i];
+        for (dx, dy, dz, w) in dirs.iter() {
+            let (xx, yy, zz) = (x as i32 + dx, y as i32 + dy, z as i32 + dz);
+            if xx < 0 || yy < 0 || zz < 0 || xx >= nx as i32 || yy >= ny as i32 || zz >= nz as i32 {
+                continue;
+            }
+            let j = ((zz as usize) * ny + yy as usize) * nx + xx as usize;
+            let nd = d0 + w;
+            if nd < dist[j] - 1e-6 {
+                dist[j] = nd;
+                queue.push_back(j);
+            }
+        }
+    }
+
+    let mut f = NodeField { lo, dims, val: vec![0.0; n], step: 1.0 };
+    for i in 0..n {
+        let d = if dist[i] == f32::MAX { 0.0 } else { dist[i] };
+        f.val[i] = if solid[i] { -(d + 0.5) } else { d + 0.5 };
+    }
+    /* Значения — в шагах узла, поэтому шаг обязан доехать до поля: от него
+     * зависят sample_m, intersect_plane и перевод узлов в мир в физике.
+     * Раньше здесь оставалась единица (параметр не использовался), и поле
+     * осколка оказывалось в 14 раз крупнее самого осколка. */
+    f.step = step_m;
+    f.smooth(smooth_iters, 0.6);
+    f
+}
+
+/// Отсечь полупространством: CSG-пересечение поля с плоскостью `n·p <= d`.
+///
+/// Это и есть «дробление в любом соотношении»: режем НЕ по границам тетов, а
+/// само поле, поэтому скол идёт по произвольной плоскости, а новая поверхность
+/// получается гладкой и точной — вершины марчинга лягут ровно на плоскость.
+///
+/// Знак `max` даёт верный, а величину — нет: у ребра среза он берёт ДАЛЬНЮЮ из
+/// двух поверхностей. Проверено (см. тест `shard_teeth_are_mesher_not_field`):
+/// на форме меша это не сказывается — у узлов, между которыми проходит ноль,
+/// значение и так равно расстоянию до ближней поверхности, а зубцы вдоль ребра
+/// среза даёт марчинг (ячейка в два узла), а не формула пересечения: поле,
+/// посчитанное как ТОЧНОЕ расстояние до геометрии осколка, даёт ровно те же
+/// зубцы и то же отклонение вершин.
+pub fn intersect_plane(f: &NodeField, n: [f32; 3], d: f32) -> NodeField {
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+    let n = [n[0] / len, n[1] / len, n[2] / len];
+    let d = d / len;
+    let mut out = f.clone();
+    let (nx, ny, nz) = (f.dims[0], f.dims[1], f.dims[2]);
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let i = (z * ny + y) * nx + x;
+                let p = [
+                    (f.lo[0] + x as i32) as f32,
+                    (f.lo[1] + y as i32) as f32,
+                    (f.lo[2] + z as i32) as f32,
+                ];
+                /* расстояние до плоскости — В ЕДИНИЦАХ УЗЛА, как и значения поля:
+                 * раньше здесь ещё умножалось на шаг, и для полей в узловых
+                 * единицах срез уезжал в 14 раз глубже (шаг 0.07 м) */
+                let plane = n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - d;
+                out.val[i] = f.val[i].max(plane);
+            }
+        }
+    }
+    out
+}
+
+/// Обрезать поле до блока узлов `lo..lo+dims` (пересечение с исходным блоком).
+///
+/// Нужно осколкам: каждый несёт ТОЛЬКО свой кусок поля родителя, а не весь его
+/// бокс. Иначе поле осколка — сотни тысяч узлов (не влезает в слот SDF на
+/// устройстве), а марчинг перебирает всю сетку родителя на каждый осколок.
+pub fn crop(f: &NodeField, lo: [i32; 3], dims: [usize; 3]) -> NodeField {
+    let mut out_lo = [0i32; 3];
+    let mut out_dims = [0usize; 3];
+    for k in 0..3 {
+        let a = lo[k].max(f.lo[k]);
+        let hi_src = f.lo[k] + f.dims[k] as i32 - 1;
+        let b = (lo[k] + dims[k] as i32 - 1).min(hi_src);
+        assert!(b >= a, "crop: пустое пересечение по оси {k} ({a}..{b})");
+        out_lo[k] = a;
+        out_dims[k] = (b - a + 1) as usize;
+    }
+    let n = out_dims[0] * out_dims[1] * out_dims[2];
+    let mut val = Vec::with_capacity(n);
+    for z in 0..out_dims[2] {
+        for y in 0..out_dims[1] {
+            for x in 0..out_dims[0] {
+                let sx = (out_lo[0] + x as i32 - f.lo[0]) as usize;
+                let sy = (out_lo[1] + y as i32 - f.lo[1]) as usize;
+                let sz = (out_lo[2] + z as i32 - f.lo[2]) as usize;
+                val.push(f.val[(sz * f.dims[1] + sy) * f.dims[0] + sx]);
+            }
+        }
+    }
+    NodeField {
+        lo: out_lo,
+        dims: out_dims,
+        val,
+        step: f.step,
+    }
+}
+
+/// Добавить `layers` узлов ПУСТОТЫ вокруг блока.
+///
+/// Нужно для мелких осколков: у них занятая область почти вплотную подходит к
+/// границе блока, и марчингу не хватает внешних узлов для интерполяции — срез
+/// получается «впуклым». Лишние слои дают ему с чем работать.
+pub fn expand(f: &NodeField, layers: i32) -> NodeField {
+    if layers <= 0 {
+        return f.clone();
+    }
+    let dims = [
+        f.dims[0] + 2 * layers as usize,
+        f.dims[1] + 2 * layers as usize,
+        f.dims[2] + 2 * layers as usize,
+    ];
+    /* Значения поля — в шагах узла, поэтому и «далеко снаружи» тоже: раньше
+     * здесь стояли метры, и у полей в узловых единицах подложка оказывалась
+     * меньше типичных значений — марчинг строил поверхность на её границе. */
+    let far = f.dims[0].max(f.dims[1]).max(f.dims[2]) as f32 * 2.0;
+    let mut out = NodeField {
+        lo: [f.lo[0] - layers, f.lo[1] - layers, f.lo[2] - layers],
+        dims,
+        val: vec![far; dims[0] * dims[1] * dims[2]],
+        step: f.step,
+    };
+    for z in 0..f.dims[2] {
+        for y in 0..f.dims[1] {
+            for x in 0..f.dims[0] {
+                let src = (z * f.dims[1] + y) * f.dims[0] + x;
+                let dz = z + layers as usize;
+                let dy = y + layers as usize;
+                let dx = x + layers as usize;
+                let dst = (dz * dims[1] + dy) * dims[0] + dx;
+                out.val[dst] = f.val[src];
+            }
+        }
+    }
+    out
 }

@@ -1,0 +1,431 @@
+#version 450
+/* ВЫПУКЛОЕ разложение поля тела — целиком на устройстве.
+ *
+ * Вход: поле (f32, внутри минус, единицы шага узла) на регулярной сетке.
+ * Выход: номер ЧАСТИ на каждый узел + описание частей (счётчик, центр, габарит,
+ * дефект выпуклости). Хост читает только описания (десятки чисел) — сами
+ * воксели остаются на устройстве. CPU-оракул того же алгоритма —
+ * `crates/world/src/convex.rs`; тесты сверяют с ним число частей и объём.
+ *
+ * Зачем: тор/рамка — СВЯЗНЫЕ, но невыпуклые. Контакт «тело целиком» считает
+ * глубину и нормаль от поля всего тора; у пары выпуклых ЧАСТЕЙ каждая часть
+ * почти выпукла, и её опорная плоскость честная.
+ *
+ * АЛГОРИТМ (параллельный, без рекурсии в глубину):
+ *   MODE_CLEAR  — обнулить описания частей, k = 1.
+ *   MODE_RESET  — перед раундом: только счётчики/суммы/дефект/ребёнок в ноль,
+ *                 номера частей остаются.
+ *   MODE_INIT   — part[i] = 0 у занятых узлов, EMPTY у пустых.
+ *   раунд (до MAX_ROUNDS):
+ *     MODE_MEAS_POS — на каждый ЗАНЯТЫЙ узел: atomicAdd счётчика и сумм
+ *                     координат (целые — сумма точная и детерминированная),
+ *                     atomicMin/atomicMax габарита.
+ *     MODE_MEAS_DEF — на каждый ПОВЕРХНОСТНЫЙ узел (val<0, |val|<=1.5 шага):
+ *                     нормаль = СУММА центральных разностей по окрестности
+ *                     3×3×3 (на ступеньке цифровой поверхности одна разность
+ *                     гуляет на десятки градусов), затем максимум `n·(p−x)` по
+ *                     узлам СВОЕЙ части с шагом `par.z`. Узел лежит на глубине
+ *                     |val|, поэтому `viol = best + val` — нарушение ОПОРНОЙ
+ *                     плоскости, проходящей через поверхность. Считаем долю
+ *                     узлов с `viol > 4% габарита`.
+ *     MODE_DECIDE   — на часть: доля > 5% ⇒ часть невыпуклая, режем. Ребёнок
+ *                     получает номер atomicAdd(glob.k). Плоскость — через
+ *                     ЦЕНТР габарита, перпендикулярно самой длинной оси.
+ *     MODE_SPLIT    — узел части с ребёнком: по какую сторону плоскости он
+ *                     лежит, туда и уходит (одна итерация, без рекурсии).
+ *
+ * Сумма объёмов частей равна объёму родителя ТОЧНО: каждый узел получает
+ * ровно один номер, теты делятся по центроиду.
+ */
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Val { float val[]; };   // поле (минус внутри)
+layout(std430, binding = 1) buffer Part { uint part[]; };  // номер части на узел
+layout(std430, binding = 2) buffer Meta { uint meta[]; };  // 16 слов на часть
+layout(std430, binding = 3) buffer Glob { uint glob[]; };  // [0] k, [1] раундов, [2] резов
+layout(std430, binding = 4) buffer Stage { uint stage[]; }; // обмен с хостом (заливка и выгрузка)
+layout(std430, binding = 5) buffer List { uint list[]; };   // выборка поверхностных узлов
+/* ТАБЛИЦА ЧАСТЕЙ для контактов (постоянная, на устройстве). Запись части —
+ * 4 vec4: габарит, счётчик, центр, служебное (см. `parts_record` в
+ * sdf_contact.comp). Строка на часть: (слот * MAX_PARTS + часть) * 4. */
+layout(std430, binding = 6) buffer PartsT { vec4 ptab[]; };
+/* Число частей тела по слоту: 0 — разложения нет, тело считается ОДНОЙ
+ * частью во весь свой габарит (см. `sdf_pairs_parts.comp`). */
+layout(std430, binding = 7) buffer PartCnt { uint pcnt[]; };
+
+layout(push_constant) uniform PC {
+    uvec4 grid;    // nx, ny, nz, всего узлов
+    uvec4 par;     // режим, k (частей), шаг выборки, запас
+    uvec4 lo_slot; // lo поля (xyz, индексы узлов АБСОЛЮТНЫЕ) и слот тела (w)
+} pc;
+
+const uint EMPTY = 0xFFFFFFFFu;
+const uint MAX_PARTS = 64u;
+/* Смещения слов описания части. */
+const uint M_COUNT = 0u;
+const uint M_SURF = 1u;
+const uint M_DEFECT = 2u;
+const uint M_BAD = 3u;
+const uint M_SUM = 4u;   /* 4..6: x, y, z (целые суммы индексов узлов) */
+const uint M_CHILD = 7u;
+const uint M_LO = 8u;    /* 8..10 */
+const uint M_HI = 11u;   /* 11..13 */
+const uint M_PLANE = 14u;
+const uint M_AXIS = 15u;
+
+/* Пороги — те же, что у CPU-оракула: `convex::TOL_FRAC`, `TOL_ABS_STEPS`,
+ * `DEFECT_FRAC`, `SURFACE_BAND`, `MIN_SURF`. Пары чисел проверяет тест
+ * `convex_tols_match_shader` (crates/world/src/convex.rs), поэтому здесь —
+ * ТОЛЬКО литералы, без выражений: тест парсит эту строку. */
+const float TOL_FRAC = 0.04;
+const float TOL_ABS_STEPS = 2.0;
+const float DEFECT_FRAC = 0.05;
+const float SURFACE_BAND = 1.5;
+/* Сколько поверхностных узлов обязано попасть в выборку части: меньше —
+ * статистики нет, часть дробится по одной ступеньке сетки (см. `convex::MIN_SURF`). */
+const uint MIN_SURF = 8u;
+
+uint nx() { return pc.grid.x; }
+uint ny() { return pc.grid.y; }
+uint nz() { return pc.grid.z; }
+uint total() { return pc.grid.w; }
+uint kparts() { return pc.par.y; }
+uint stride_n() { return max(pc.par.z, 1u); }
+
+uint midx(uint p, uint slot) { return p * 16u + slot; }
+
+/* Значение поля по локальным координатам с зажимом на границе блока. */
+float at3(int x, int y, int z) {
+    int a = int(nx()) - 1;
+    int b = int(ny()) - 1;
+    int c = int(nz()) - 1;
+    x = clamp(x, 0, a);
+    y = clamp(y, 0, b);
+    z = clamp(z, 0, c);
+    return val[(uint(z) * ny() + uint(y)) * nx() + uint(x)];
+}
+
+void main() {
+    uint mode = pc.par.x;
+    uint gid = gl_GlobalInvocationID.x;
+
+    if (mode == 0u) {
+        /* CLEAR: описания и счётчики в ноль, частей — одна. */
+        if (gid < MAX_PARTS * 16u) {
+            meta[gid] = 0u;
+        }
+        if (gid == 0u) {
+            glob[0] = 1u;
+            glob[1] = 0u;
+            glob[2] = 0u;
+            /* Длина списка выборки поверхности: строится один раз (mode 10),
+             * RESET её НЕ обнуляет — иначе после первого раунда замерять
+             * нечего. */
+            glob[6] = 0u;
+            /* Пустые габариты: lo = максимум, hi = 0 — годно для atomicMin/Max. */
+            for (uint p = 0u; p < MAX_PARTS; ++p) {
+                for (uint a = 0u; a < 3u; ++a) {
+                    meta[midx(p, M_LO + a)] = 0xFFFFFFFFu;
+                    meta[midx(p, M_HI + a)] = 0u;
+                }
+                meta[midx(p, M_CHILD)] = EMPTY;
+            }
+        }
+        return;
+    }
+
+    if (mode == 6u) {
+        /* RESET: замеры раунда в ноль, номера частей — как есть. */
+        if (gid < MAX_PARTS) {
+            meta[midx(gid, M_COUNT)] = 0u;
+            meta[midx(gid, M_SURF)] = 0u;
+            meta[midx(gid, M_DEFECT)] = 0u;
+            meta[midx(gid, M_BAD)] = 0u;
+            meta[midx(gid, M_SUM + 0u)] = 0u;
+            meta[midx(gid, M_SUM + 1u)] = 0u;
+            meta[midx(gid, M_SUM + 2u)] = 0u;
+            meta[midx(gid, M_CHILD)] = EMPTY;
+            for (uint a = 0u; a < 3u; ++a) {
+                meta[midx(gid, M_LO + a)] = 0xFFFFFFFFu;
+                meta[midx(gid, M_HI + a)] = 0u;
+            }
+        }
+        return;
+    }
+
+    if (mode == 1u) {
+        /* INIT: у занятого узла часть 0, у пустого EMPTY. */
+        if (gid < total()) {
+            part[gid] = val[gid] < 0.0 ? 0u : EMPTY;
+        }
+        return;
+    }
+
+    uint x = gid % nx();
+    uint y = (gid / nx()) % ny();
+    uint z = gid / (nx() * ny());
+
+    if (mode == 2u) {
+        /* MEAS_POS: счётчик, суммы координат и габарит части. */
+        if (gid >= total()) {
+            return;
+        }
+        uint p = part[gid];
+        if (p == EMPTY || p >= MAX_PARTS) {
+            return;
+        }
+        atomicAdd(meta[midx(p, M_COUNT)], 1u);
+        atomicAdd(meta[midx(p, M_SUM + 0u)], x);
+        atomicAdd(meta[midx(p, M_SUM + 1u)], y);
+        atomicAdd(meta[midx(p, M_SUM + 2u)], z);
+        atomicMin(meta[midx(p, M_LO + 0u)], x);
+        atomicMin(meta[midx(p, M_LO + 1u)], y);
+        atomicMin(meta[midx(p, M_LO + 2u)], z);
+        atomicMax(meta[midx(p, M_HI + 0u)], x);
+        atomicMax(meta[midx(p, M_HI + 1u)], y);
+        atomicMax(meta[midx(p, M_HI + 2u)], z);
+        return;
+    }
+
+    if (mode == 3u) {
+        /* MEAS_DEF: нарушение опорной плоскости для поверхностных узлов. */
+        if (gid >= total()) {
+            return;
+        }
+        float v = val[gid];
+        if (v >= 0.0 || v < -SURFACE_BAND) {
+            return;
+        }
+        /* Замеряются только узлы из списка выборки (`mode 10`). */
+        {
+            uint st8 = max(pc.par.z, 1u);
+            if (((x / st8) + 3u * (y / st8) + 7u * (z / st8)) % 32u != 0u) {
+                return;
+            }
+        }
+        uint p = part[gid];
+        if (p == EMPTY || p >= MAX_PARTS) {
+            return;
+        }
+        int xi = int(x);
+        int yi = int(y);
+        int zi = int(z);
+        /* Нормаль — сумма центральных разностей по окрестности 3×3×3. */
+        vec3 g = vec3(0.0);
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int px = xi + dx, py = yi + dy, pz = zi + dz;
+                    g.x += at3(px + 1, py, pz) - at3(px - 1, py, pz);
+                    g.y += at3(px, py + 1, pz) - at3(px, py - 1, pz);
+                    g.z += at3(px, py, pz + 1) - at3(px, py, pz - 1);
+                }
+            }
+        }
+        float glen = length(g);
+        if (glen < 1e-6) {
+            return;
+        }
+        vec3 n = g / glen;
+        /* Порог — 4% габарита СВОЕЙ части (по уже замеренному боксу). */
+        vec3 lo = vec3(float(meta[midx(p, M_LO + 0u)]), float(meta[midx(p, M_LO + 1u)]),
+                       float(meta[midx(p, M_LO + 2u)]));
+        vec3 hi = vec3(float(meta[midx(p, M_HI + 0u)]), float(meta[midx(p, M_HI + 1u)]),
+                       float(meta[midx(p, M_HI + 2u)]));
+        float diag = max(max(hi.x - lo.x, hi.y - lo.y), hi.z - lo.z);
+        /* Допуск — ОДНА формула с CPU-оракулом (`convex::tol_steps`):
+         * `max(4 % габарита части, 2 шага поля)`. Прежний вариант
+         * `TOL_FRAC * max(diag, 1.0)` был чисто относительным: на мелкой части
+         * (10 узлов) он давал 0.4 узла — ступеньку сетки, и GPU резал там, где
+         * CPU-оракул уже нет; наборы частей на контактах расходились. */
+        float tol = max(TOL_FRAC * diag, TOL_ABS_STEPS);
+        float best = 0.0;
+        /* Кандидаты — ТОЛЬКО узлы выборки поверхности своей части: максимум
+         * линейной функции по телу достигается на границе, поэтому внутренние
+         * узлы не нужны вовсе. */
+        uint ln = min(glob[6], total());
+        for (uint t = 0u; t < ln; ++t) {
+            uint j = list[t];
+            if (part[j] != p) {
+                continue;
+            }
+            float jx = float(j % nx());
+            float jy = float((j / nx()) % ny());
+            float jz = float(j / (nx() * ny()));
+            float d = n.x * (jx - float(x)) + n.y * (jy - float(y)) + n.z * (jz - float(z));
+            best = max(best, d);
+        }
+        /* Узел на глубине |v|: опорная плоскость проходит через поверхность. */
+        float viol = max(0.0, best + v);
+        atomicAdd(meta[midx(p, M_SURF)], 1u);
+        atomicMax(meta[midx(p, M_DEFECT)], floatBitsToUint(viol));
+        if (viol > tol) {
+            atomicAdd(meta[midx(p, M_BAD)], 1u);
+        }
+        return;
+    }
+
+    if (mode == 4u) {
+        /* DECIDE: одна нить на часть. Доля нарушителей > 5% ⇒ режем. */
+        if (gid >= MAX_PARTS) {
+            return;
+        }
+        uint cnt = meta[midx(gid, M_COUNT)];
+        uint surf = meta[midx(gid, M_SURF)];
+        /* Выборка меньше MIN_SURF узлов — статистики нет (одна ступенька сетки
+         * даёт 100 % «нарушителей»); то же условие у `convex::MIN_SURF`. */
+        if (cnt == 0u || surf < MIN_SURF) {
+            return;
+        }
+        float frac = float(meta[midx(gid, M_BAD)]) / float(surf);
+        if (frac <= DEFECT_FRAC) {
+            return;
+        }
+        /* Ребёнок — следующий свободный номер; потолок частей держим здесь. */
+        uint child = atomicAdd(glob[0], 1u);
+        if (child >= MAX_PARTS) {
+            glob[0] = MAX_PARTS; /* откатить «лишний» номер */
+            return;
+        }
+        meta[midx(gid, M_CHILD)] = child;
+        /* Ось резки — самая длинная ось габарита, плоскость — через центр. */
+        uint axis = 0u;
+        float ext = float(meta[midx(gid, M_HI)]) - float(meta[midx(gid, M_LO)]);
+        for (uint a = 1u; a < 3u; ++a) {
+            float e = float(meta[midx(gid, M_HI + a)]) - float(meta[midx(gid, M_LO + a)]);
+            if (e > ext) {
+                ext = e;
+                axis = a;
+            }
+        }
+        float plane = 0.5 * (float(meta[midx(gid, M_LO + axis)]) + float(meta[midx(gid, M_HI + axis)]));
+        meta[midx(gid, M_PLANE)] = floatBitsToUint(plane);
+        meta[midx(gid, M_AXIS)] = axis;
+        atomicAdd(glob[2], 1u);
+        return;
+    }
+
+    if (mode == 10u) {
+        /* BUILD_LIST: выборка ПОВЕРХНОСТНЫХ узлов в компактный список. Без
+         * него проход дефекта читает всё поле на каждый замеренный узел —
+         * O(поверхность × объём), и разложение стоит десятки мс. */
+        if (gid >= total()) {
+            return;
+        }
+        float v = val[gid];
+        if (v >= 0.0 || v < -SURFACE_BAND) {
+            return;
+        }
+        uint st8 = max(pc.par.z, 1u);
+        if (((x / st8) + 3u * (y / st8) + 7u * (z / st8)) % 32u != 0u) {
+            return;
+        }
+        uint at = atomicAdd(glob[6], 1u);
+        if (at < total()) {
+            list[at] = gid;
+        }
+        return;
+    }
+
+    if (mode == 8u) {
+        /* UPLOAD: поле из staging (host-visible) в device-local. Читать поле
+         * прямо из host-visible памяти нельзя: на дискретной карте каждый
+         * такой доступ идёт через PCIe, и проход дефекта растягивается. */
+        if (gid < total()) {
+            val[gid] = uintBitsToFloat(stage[gid]);
+        }
+        return;
+    }
+
+    if (mode == 9u) {
+        /* DOWNLOAD_PART: метки узлов — в staging (только по запросу хоста). */
+        if (gid < total()) {
+            stage[gid] = part[gid];
+        }
+        return;
+    }
+
+    if (mode == 7u) {
+        /* COPY: описания частей — в host-visible буфер. Атомики по host-visible
+         * памяти на дискретной карте идут через PCIe: на 64³ это 79 мс вместо
+         * единиц, поэтому описание части живёт в device-local. */
+        if (gid < MAX_PARTS * 16u) {
+            stage[gid] = meta[gid];
+        }
+        return;
+    }
+
+    if (mode == 11u) {
+        /* PUBLISH: описание части — в постоянную таблицу частей тела (слот
+         * `pc.lo_slot.w`). Одна нить на часть, без атомиков: таблицу читает
+         * широкий проход пар и контакт.
+         *
+         * Координаты — в УЗЛАХ и АБСОЛЮТНЫЕ (локальный индекс + lo поля): так
+         * контакт сразу пересекает габарит части с сеткой поля, а в метры
+         * переводит по шагу своего дескриптора. Габарит части — по ЗАНЯТЫМ
+         * узлам, поэтому он уже сетки поля: у осколка, чьё поле покрывает
+         * пустоту родителя, перебор контакта режется в разы. */
+        if (gid >= MAX_PARTS) {
+            return;
+        }
+        uint cnt = meta[midx(gid, M_COUNT)];
+        if (cnt == 0u) {
+            return;
+        }
+        /* lo — ЗНАКОВЫЕ индексы (могут быть отрицательными), поэтому читаем
+         * как int, а не как float от битов. */
+        vec3 lo_i = vec3(float(int(pc.lo_slot.x)), float(int(pc.lo_slot.y)),
+                         float(int(pc.lo_slot.z)));
+        vec3 bl = vec3(float(meta[midx(gid, M_LO + 0u)]), float(meta[midx(gid, M_LO + 1u)]),
+                       float(meta[midx(gid, M_LO + 2u)])) + lo_i;
+        vec3 bh = vec3(float(meta[midx(gid, M_HI + 0u)]), float(meta[midx(gid, M_HI + 1u)]),
+                       float(meta[midx(gid, M_HI + 2u)])) + lo_i;
+        /* Центр — ЦЕНТРОИД узлов части (суммы целые, деление точное), а не
+         * центр габарита: у Г-образной части они разные, и нормаль «от центра»
+         * в вырожденном случае берётся по центроиду. */
+        vec3 ctr = vec3(float(meta[midx(gid, M_SUM + 0u)]), float(meta[midx(gid, M_SUM + 1u)]),
+                        float(meta[midx(gid, M_SUM + 2u)])) / float(cnt) + lo_i;
+        /* Радиус описанной сферы вокруг центроида — по габариту (запас в один
+         * узел: поверхность лежит на полушаге от узла). */
+        float rad = 0.5 * length(bh - bl + vec3(1.0));
+        uint slot = pc.lo_slot.w;
+        uint base = (slot * MAX_PARTS + gid) * 4u;
+        ptab[base + 0u] = vec4(bl, rad);
+        ptab[base + 1u] = vec4(bh, float(cnt));
+        ptab[base + 2u] = vec4(ctr, 0.0);
+        ptab[base + 3u] = vec4(float(slot), float(gid), 0.0, 0.0);
+        return;
+    }
+
+    if (mode == 12u) {
+        /* PUBLISH_COUNT: число частей тела — в счётчик по слоту. 0 не ставим:
+         * счётчик обнуляет хост при заливке нового поля (сброс частичного
+         * разложения иначе оставил бы старые габариты у новых узлов). */
+        if (gid == 0u) {
+            pcnt[pc.lo_slot.w] = min(glob[0], MAX_PARTS);
+        }
+        return;
+    }
+
+    if (mode == 5u) {
+        /* SPLIT: узел невыпуклой части уходит ребёнку по сторону плоскости. */
+        if (gid >= total()) {
+            return;
+        }
+        uint p = part[gid];
+        if (p == EMPTY || p >= MAX_PARTS) {
+            return;
+        }
+        uint child = meta[midx(p, M_CHILD)];
+        if (child == EMPTY) {
+            return;
+        }
+        uint axis = meta[midx(p, M_AXIS)];
+        float plane = uintBitsToFloat(meta[midx(p, M_PLANE)]);
+        float coord = axis == 0u ? float(x) : (axis == 1u ? float(y) : float(z));
+        if (coord > plane) {
+            part[gid] = child;
+        }
+        return;
+    }
+}

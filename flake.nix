@@ -75,13 +75,42 @@
             name = "voxelforge-live";
             runtimeInputs = [ pkgs.vulkan-loader pkgs.sdl3 ];
             text = ''
-              # Физика и пары — на устройстве: это быстрый путь, из такта уходят
-              # все чтения (см. docs/plan-sync.md). Переопределяется переменной.
-              export VF_COLLIDE="''${VF_COLLIDE:-gpu}"
-              export VF_PAIRS="''${VF_PAIRS:-gpu}"
+              # Кэш шейдеров Mesa — в отдельную папку: иначе наш процесс пишет
+              # в общий ~/.cache/mesa_shader_cache, которым пользуются KWin и
+              # Electron, и битая запись ломает отрисовку у всего рабочего стола
+              # (квады композитора начинают выводиться обрезанными).
+              export MESA_SHADER_CACHE_DIR="''${MESA_SHADER_CACHE_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/voxelforge-mesa}"
+              # Шейдеры принадлежат рапперу: он их и передаёт (и аргументом, и в
+              # окружение), так что запуск никогда не зависит от того, что лежит
+              # в репозитории или в чужом каталоге сборки.
+              export VF_SHADERS=${self.packages.${system}.spirv}
+              # Путь контактов НЕ фиксируем: по умолчанию SDF-поля (VF_COLLIDE=sdf),
+              # старый тет-путь — VF_COLLIDE=gpu. Пусть решает код, а не обёртка.
               exec ${self.packages.${system}.live}/bin/voxelforge-live \
                 --shaders ${self.packages.${system}.spirv} "$@"
             '' + ''
+            '';
+          };
+
+          # То же живое окно, но со слоем валидации. Слой подключается ТОЛЬКО
+          # через VK_LAYER_PATH: LD_LIBRARY_PATH здесь был бы ошибкой — он
+          # подсовывает загрузчик и Mesa из замыкания слоя, и в одной сессии
+          # оказываются две разные RADV (в логах это давало mesa-26.2.2 рядом
+          # с системной). Драйвер и загрузчик должны быть системными.
+          #   nix run .#validation                  — ядро + sync
+          #   VF_VALIDATION_SYNC=0 nix run .#validation — только ядро
+          validation = pkgs.writeShellApplication {
+            name = "voxelforge-live-validation";
+            runtimeInputs = [ pkgs.vulkan-loader pkgs.sdl3 ];
+            text = ''
+              export MESA_SHADER_CACHE_DIR="''${MESA_SHADER_CACHE_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/voxelforge-mesa}"
+              export VK_LAYER_PATH="${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d"
+              export VF_VALIDATION="''${VF_VALIDATION:-1}"
+              export VF_VALIDATION_SYNC="''${VF_VALIDATION_SYNC:-1}"
+              echo "[validation] слой: $VK_LAYER_PATH"
+              echo "[validation] загрузчик и драйвер — системные (LD_LIBRARY_PATH не задан)"
+              exec ${self.packages.${system}.live}/bin/voxelforge-live \
+                --shaders ${self.packages.${system}.spirv} "$@"
             '';
           };
 
@@ -116,6 +145,7 @@
               # То же, что в окне: коллизия и пары на устройстве.
               export VF_COLLIDE="''${VF_COLLIDE:-gpu}"
               export VF_PAIRS="''${VF_PAIRS:-gpu}"
+              export MESA_SHADER_CACHE_DIR="''${MESA_SHADER_CACHE_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/voxelforge-mesa}"
               export SWAY_BIN=${pkgs.sway-unwrapped}/bin/sway
               if [ -z "''${VK_ICD_FILENAMES:-}" ]; then
                 for lvp in ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.*.json; do
@@ -153,6 +183,7 @@
           world = { type = "app"; program = "${world}/bin/voxelforge-world"; };
           viewer = { type = "app"; program = "${viewer}/bin/voxelforge-viewer"; };
           live = { type = "app"; program = "${live}/bin/voxelforge-live"; };
+          validation = { type = "app"; program = "${validation}/bin/voxelforge-live-validation"; };
           headless = { type = "app"; program = "${headless}/bin/voxelforge-headless"; };
           probe = { type = "app"; program = "${probe}/bin/voxelforge-probe"; };
           ref = { type = "app"; program = "${engine}/bin/vf-ref"; };
@@ -163,6 +194,7 @@
         spirv = pkgs.runCommand "voxelforge-spv" {
           nativeBuildInputs = [ pkgs.shaderc ];
         } ''
+          set -eu
           mkdir -p "$out"
           cd ${./shaders}
           for f in *.comp; do
@@ -171,6 +203,18 @@
           for f in view_*.vert view_*.frag; do
             glslc -O -o "$out/''${f%.*}.''${f##*.}.spv" "$f"
           done
+          # Пустой или недописанный .spv не должен попасть в store: такой путь потом
+          # не отличить от исправного (существует, зарегистрирован), а приложение
+          # падает на старте с VUID-VkShaderModuleCreateInfo-codeSize-01085
+          # (codeSize = 0) и без внятной причины. Лучше упасть здесь.
+          n=0
+          for f in "$out"/*.spv; do
+            [ -s "$f" ] || { echo "пустой шейдер: $f" >&2; exit 1; }
+            [ "$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')" = "03022307" ] || {
+              echo "не SPIR-V (нет magic): $f" >&2; exit 1; }
+            n=$((n + 1))
+          done
+          echo "шейдеров собрано: $n"
         '';
 
         default = pkgs.rustPlatform.buildRustPackage {
@@ -193,6 +237,9 @@
         # Живое окно: тот же движок плюс SDL3-слой и графические конвейеры.
         live = pkgs.rustPlatform.buildRustPackage {
           pname = "voxelforge-live";
+          /* Отпечаток сборки: в песочнице .git нет, поэтому хеш передаём
+           * отсюда — иначе окно печатает «commit unknown». */
+          VF_BUILD_COMMIT = self.dirtyShortRev or self.shortRev or "unknown";
           version = "0.0.0";
           src = pkgs.lib.cleanSourceWith {
             src = ./.; 
@@ -246,6 +293,42 @@
           preCheck = ''
             export VF_SHADERS=${self.packages.${system}.spirv}
             export VK_ICD_FILENAMES="$(ls ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.*.json | head -n1)"
+          '';
+        });
+
+        # Живые тесты refsim — С SPIR-V и без права «пропустить».
+        #
+        # `find_shaders` знает только `shaders/spv`, а `nix build .#spirv`
+        # кладёт результат в `shaders/spv-out`. Из-за этого все GPU-тесты
+        # уходили в `return`, `cargo test` печатал `ok`, и прогон был зелёным,
+        # ничего не проверив. Здесь VF_SHADERS задаётся явно, гоняются ровно
+        # четыре набора с SPIR-V (`live`, `gpu`, `water`, `contact_point`),
+        # а любая строка `SKIP:` валит проверку — пропуск больше не прячется.
+        tests-spirv = self.packages.${system}.default.overrideAttrs (prev: {
+          pname = "voxelforge-tests-spirv";
+          doCheck = true;
+          preCheck = ''
+            export VF_SHADERS=${self.packages.${system}.spirv}
+            export VK_ICD_FILENAMES="$(ls ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.*.json | head -n1)"
+            # nix-фолбэк внутри теста не нужен: SPIR-V уже дан путём.
+            export VF_NO_NIX=1
+          '';
+          checkPhase = ''
+            runHook preCheck
+            cargo test -p voxelforge-refsim \
+              --test live --test gpu --test water --test contact_point \
+              -- --nocapture 2>&1 | tee "$TMPDIR/refsim-tests.log"
+
+            if grep -q '^SKIP:' "$TMPDIR/refsim-tests.log"; then
+              echo " ПРОПУЩЕННЫЕ ТЕСТЫ (должны были выполниться):" >&2
+              grep '^SKIP:' "$TMPDIR/refsim-tests.log" >&2
+              exit 1
+            fi
+            if ! grep -q 'test result: ok' "$TMPDIR/refsim-tests.log"; then
+              echo "ни один набор тестов не отработал — проверить прогон" >&2
+              exit 1
+            fi
+            runHook postCheck
           '';
         });
 

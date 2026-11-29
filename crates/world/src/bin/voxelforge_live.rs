@@ -7,7 +7,23 @@
 use std::ffi::{c_char, c_void, CString};
 
 use voxelforge_world::live::{model_matrix, Live};
+use voxelforge_world::perf::{Rates, RatesOut, VfPerfRow, VfRatesView, VfSceneCounts};
 use voxelforge_world::sim::find_shaders;
+
+/// VF_SPLIT_LOG: Ctrl+C обязан довести прогон до СВОДКИ журнала раскола, а не
+/// убить процесс без неё. Обработчик ставится ТОЛЬКО под флагом; без него
+/// SIGINT, как и раньше, просто завершает процесс — обычный прогон не меняется.
+static SPLIT_LOG_INT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn split_log_on_sigint(_sig: i32) {
+    SPLIT_LOG_INT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+unsafe extern "C" {
+    /// SIGINT = 2 (Linux): libc-символ, без внешних зависимостей.
+    fn signal(signum: i32, handler: usize) -> usize;
+}
 
 #[repr(C)]
 struct VfStatus {
@@ -34,6 +50,7 @@ struct VfInput {
     key_r: i32,
     key_t: i32,
     key_f: i32,
+    key_f3: i32,
     key_w: i32,
     key_a: i32,
     key_s: i32,
@@ -55,24 +72,60 @@ unsafe extern "C" {
         shader_dir: *const c_char,
     ) -> VfStatus;
     fn vf_view_free(v: *mut c_void);
+    /* Две очереди: кадр ждёт тактовый таймлайн и сигналит свой. */
+    fn vf_view_timelines(v: *mut c_void, tick_sem: *mut c_void, frame_sem: *mut c_void);
+    fn vf_view_tick_ready(v: *mut c_void, value: u64, bank: u32);
     fn vf_view_poll(v: *mut c_void, input: *mut VfInput) -> i32;
     fn vf_view_camera(v: *mut c_void, vp: *const f32, eye: *const f32, near_m: f32, far_m: f32);
-    fn vf_view_add_mesh(
-        v: *mut c_void,
-        pos: *const f32,
-        nrm: *const f32,
-        nv: u32,
-        idx: *const u32,
-        ni: u32,
-    ) -> i32;
     fn vf_view_add_lines(v: *mut c_void, pts: *const f32, n_lines: u32) -> i32;
+    /// GPU-меш: хэндлы буферов банка приходят на КАЖДЫЙ кадр (окно их не
+    /// хранит — при росте ёмкости они меняются).
+    fn vf_view_draw_gpu_mesh(
+        v: *mut c_void,
+        body: u32,
+        alpha: f32,
+        tint: *const f32,
+        vbuf: u64,
+        ibuf: u64,
+        indirect: u64,
+        cmd_off: u64,
+    );
     fn vf_view_begin(v: *mut c_void, r: f32, g: f32, b: f32);
+    /// МАРЧИНГ НА КАДРОВОЙ ОЧЕРЕДИ: проходы (`VfStep`) окно записывает в СВОЙ
+    /// command buffer перед render pass'ом — меш и его draw одним submit'ом.
+    fn vf_view_mesh_pass(v: *mut c_void, steps: *const c_void, n: u32);
+    /// Номер последнего отправленного кадра (= значение кадрового таймлайна
+    /// при двух очередях). Такт ждёт по нему окончания марчинга.
+    fn vf_view_frame_value(v: *const c_void) -> u64;
+    /// Был ли марчинг записан в последний кадр (0 — нет: проходы остались в
+    /// очереди окна до следующего кадра, поколение НЕ прочитано).
+    fn vf_view_mesh_marched(v: *const c_void) -> i32;
     fn vf_view_set_bodies(v: *mut c_void, buffer: *mut c_void, count: u32);
-    /// Поза не передаётся: body — номер тела в буфере, alpha — сглаживание.
-    fn vf_view_draw(v: *mut c_void, mesh: i32, body: u32, alpha: f32, tint: *const f32);
     fn vf_view_present_mode(v: *mut c_void) -> i32;
     fn vf_view_draw_lines(v: *mut c_void, lines: i32, model: *const f32, tint: *const f32);
     fn vf_view_end(v: *mut c_void);
+    /// Реальная работа последнего кадра, мс: запись команд + submit, без
+    /// ожидания fence/acquire и без паузы развёртки в present.
+    fn vf_view_frame_work_ms(v: *const c_void) -> f32;
+    /// GPU-время кадра, мс — из тех же меток, что «простой GPU» окна (0 —
+    /// меток нет). Второе слагаемое занятости в строке `[load]`.
+    fn vf_view_frame_gpu_ms(v: *const c_void) -> f32;
+    /// Оверлей стадий (F3 / VF_PERF=1): строки копируются внутрь окна.
+    fn vf_view_perf(
+        v: *mut c_void,
+        rows: *const VfPerfRow,
+        n: u32,
+        tick_min_ms: f32,
+        tick_mean_ms: f32,
+        tick_max_ms: f32,
+        scene: *const VfSceneCounts,
+        rates: *const VfRatesView,
+    );
+    /// Строка CCD под таблицей стадий (CPU-время прохода, не стадия GPU).
+    fn vf_view_ccd(v: *mut c_void, line: *const c_char);
+    /// Мигание мешей: сколько тел в кадре и сколько нарисовано (F3). NULL —
+    /// строку не рисовать. Числа за прошедшее окно, копируются внутрь окна.
+    fn vf_view_mesh_stats(v: *mut c_void, s: *const VfMeshStats);
 }
 
 // ---------------------------------------------------------------- матрицы
@@ -212,19 +265,213 @@ struct BSnap {
     prev: [f64; 3],
     quat: [f64; 4],
     prevq: [f64; 4],
+    /// Меш в ДВУХ банках: для банка b — `[b*4 .. b*4+4]` = (вершины, индексы,
+    /// indirect-команда, смещение команды). Нули — меша нет (тело без
+    /// геометрии). Хэндлы берутся из актуальных буферов при КАЖДОМ снимке:
+    /// при росте ёмкости ядро пересоздаёт буферы, и запомненные — висячие.
+    mesh: [u64; 8],
 }
 
 struct MeshData {
-    pos: Vec<f32>,
-    nrm: Vec<f32>,
-    idx: Vec<u32>,
+    /// Каркас тетов (отладка T): вершины CPU-owned, окно их хранит. Сам меш
+    /// целиком в буферах ядра — хэндлы окну приходят на КАЖДЫЙ кадр, поэтому
+    /// здесь их нет (см. `vf_view_draw_gpu_mesh`).
     edges: Vec<f32>,
+}
+
+/// Мигание мешей: сколько тел в снимке кадра и сколько из них реально
+/// нарисовано. Считает главный поток — только он знает, что попало в кадр.
+/// Числа идут в строку F3 (и печатаются под `VF_PERF=1`): по ним видно,
+/// теряется ли меш НА CPU (тело живое, а формы в окне нет) или кадр его
+/// рисует, а пропадает он уже на устройстве.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct VfMeshStats {
+    alive: u32,          // живых тел в снимке этого кадра
+    drawn: u32,          // из них нарисовано (форма уже залита в окно)
+    frames: u32,         // кадров в окне наблюдения
+    miss_frames: u32,    // кадров, где drawn < alive
+    born: u32,           // тел, у которых меш появился за окно
+    lag_max_frames: u32, // худшая задержка появления меша, кадров
+    lag_mean_ms: f32,    // средняя задержка появления меша, мс
+    lag_max_ms: f32,     // худшая задержка, мс
+    miss_share: f32,     // 100 * miss_frames / frames за окно
+}
+
+/// Накопитель того же самого: рождение тела и первый кадр, где его меш
+/// нарисован. Задержка между ними — прямой ответ на «мигнул один кадр или
+/// два», и её можно сверить с тактом физики.
+#[derive(Default)]
+struct MeshWatch {
+    frames: u32,
+    miss_frames: u32,
+    drawn_sum: u64,
+    alive_sum: u64,
+    /// Задержка появления меша, кадров: 0 / 1 / 2 / 3+.
+    lag_hist: [u32; 4],
+    lag_n: u32,
+    lag_sum_ms: f32,
+    lag_max_frames: u32,
+    lag_max_ms: f32,
+    /// id -> (кадр рождения, момент рождения на часах кадра).
+    birth: std::collections::HashMap<u64, (u64, std::time::Instant)>,
+    /// Кто уже был нарисован хоть раз: задержку считаем один раз на тело.
+    shown: std::collections::HashSet<u64>,
+    /// За весь прогон (окна не сбрасывают): процент пропажи по всей сессии.
+    all_frames: u32,
+    all_miss: u32,
+    all_lag_hist: [u32; 4],
+    all_lag_n: u32,
+    /// Минимум готовности банка за окно и за прогон: сколько мешей реально
+    /// собрано на ГПУ в читаемом банке (`stat`, а не CPU-догадка).
+    gpu_min: u32,
+    all_gpu_min: u32,
+}
+
+impl MeshWatch {
+    /// Один кадр: alive — id тел из снимка, drawn — id тел, для которых в этом
+    /// кадре вызван vf_view_draw. Возвращает числа для строки F3.
+    fn sample(
+        &mut self,
+        frame_no: u64,
+        now: std::time::Instant,
+        alive: &[u64],
+        drawn: &[u64],
+        gpu_ready: u32,
+    ) -> VfMeshStats {
+        self.frames += 1;
+        self.all_frames += 1;
+        let a = alive.len() as u32;
+        let d = drawn.len() as u32;
+        self.alive_sum += a as u64;
+        self.drawn_sum += d as u64;
+        self.gpu_min = self.gpu_min.min(gpu_ready);
+        self.all_gpu_min = self.all_gpu_min.min(gpu_ready);
+        /* Пропажа кадра — по CPU-потере: тело в снимке есть, а команду рисовать
+         * не выдали (`d < a`).
+         *
+         * Счётчик устройства (`gpu_ready`) пока НЕ участвует в вердикте: на
+         * приёмке он давал «мин 1» при 47 телах и 52% ложных пропаж — то есть
+         * читается не оттуда или обнуляется не в тот банк. Пока счётчик не
+         * доказан сверкой `count_mesh_ready_dbg`, он идёт только как
+         * информационная цифра в строке «ГПУ собрал», а не как приговор. */
+        if d < a {
+            if std::env::var("VF_MESH_DBG").is_ok() && frame_no < 40 {
+                eprintln!(
+                    "[meshd] кадр {frame_no}: alive {a} drawn {d} гпу {gpu_ready} ids {:?} нарис {:?}",
+                    alive, drawn
+                );
+            }
+            self.miss_frames += 1;
+            self.all_miss += 1;
+        }
+        for &id in alive {
+            self.birth.entry(id).or_insert((frame_no, now));
+        }
+        for &id in drawn {
+            if self.shown.insert(id) {
+                if let Some(&(bf, bt)) = self.birth.get(&id) {
+                    let lagf = frame_no.saturating_sub(bf) as u32;
+                    let lagms = now.duration_since(bt).as_secs_f32() * 1000.0;
+                    self.lag_hist[lagf.min(3) as usize] += 1;
+                    self.all_lag_hist[lagf.min(3) as usize] += 1;
+                    self.all_lag_n += 1;
+                    self.lag_n += 1;
+                    self.lag_sum_ms += lagms;
+                    self.lag_max_frames = self.lag_max_frames.max(lagf);
+                    self.lag_max_ms = self.lag_max_ms.max(lagms);
+                }
+            }
+        }
+        /* Мёртвые тела из карт убираем: слот не воскресает, а карта иначе
+         * растёт с каждым осколком за всю сессию. */
+        self.birth.retain(|id, _| alive.contains(id));
+        self.shown.retain(|id| alive.contains(id));
+        VfMeshStats {
+            alive: a,
+            drawn: d,
+            frames: self.frames,
+            miss_frames: self.miss_frames,
+            born: self.lag_n,
+            lag_max_frames: self.lag_max_frames,
+            lag_mean_ms: if self.lag_n > 0 {
+                self.lag_sum_ms / self.lag_n as f32
+            } else {
+                0.0
+            },
+            lag_max_ms: self.lag_max_ms,
+            miss_share: if self.frames > 0 {
+                100.0 * self.miss_frames as f32 / self.frames as f32
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// Итог окна для консоли и сброс счётчиков окна (карты рождений живут
+    /// дальше — иначе каждое окно начинало бы счёт лага заново).
+    fn take_window(&mut self) -> (u32, u32, f64, f64, [u32; 4], u32, f32, f32, u32) {
+        let (fr, miss) = (self.frames, self.miss_frames);
+        let drawn_avg = if fr > 0 { self.drawn_sum as f64 / fr as f64 } else { 0.0 };
+        let alive_avg = if fr > 0 { self.alive_sum as f64 / fr as f64 } else { 0.0 };
+        let out = (
+            fr,
+            miss,
+            drawn_avg,
+            alive_avg,
+            self.lag_hist,
+            self.lag_max_frames,
+            if self.lag_n > 0 { self.lag_sum_ms / self.lag_n as f32 } else { 0.0 },
+            self.lag_max_ms,
+            self.gpu_min,
+        );
+        self.frames = 0;
+        self.miss_frames = 0;
+        self.drawn_sum = 0;
+        self.alive_sum = 0;
+        self.lag_hist = [0; 4];
+        self.lag_max_frames = 0;
+        self.lag_max_ms = 0.0;
+        self.lag_n = 0;
+        self.lag_sum_ms = 0.0;
+        self.gpu_min = u32::MAX;
+        out
+    }
+
+    /// Итог за весь прогон: кадров, из них с пропажей, разбивка лага 0/1/2/3+,
+    /// сколько тел вообще получило меш и минимум готовности ГПУ. Окна это не
+    /// сбрасывает.
+    fn totals(&self) -> (u32, u32, [u32; 4], u32, u32) {
+        (
+            self.all_frames,
+            self.all_miss,
+            self.all_lag_hist,
+            self.all_lag_n,
+            self.all_gpu_min,
+        )
+    }
 }
 
 struct Shared {
     /// VkBuffer буфера тел, как число: сброс мира создаёт новый буфер, и окну
     /// нужно перепривязать дескриптор.
     body_buf: u64,
+    /// Две очереди: какой такт опубликован в этот банк (кадр ждёт его значение).
+    pub_tick: u64,
+    /// Значение таймлайна, которым сигналит submit, записавший банк: его и
+    /// ждёт кадр. Не равно `pub_tick` — CCD/спавн добавляют submit'ы в поток.
+    pub_value: u64,
+    pub_bank: u32,
+    /// Сколько слотов меша ГПУ собрал в читаемом банке (из `stat` такта).
+    mesh_ready: u32,
+    /// Поколение геометрии, которого ещё не марчил кадр, и проходы для него.
+    /// Такт кладёт их сюда на событии состава; кадр забирает
+    /// (`Sim::frame` → `SnapOut::mesh_steps`) и записывает в свой command buffer.
+    mesh_gen: u64,
+    mesh_steps: Vec<voxelforge_world::sim::VfStep>,
+    /// Замок рукопожатия «поля поколения прочитаны» (см. `MeshSync`): кадр
+    /// держит его от «взял проход» до submit'а, такт — пока пишет поля.
+    mesh_sync: std::sync::Arc<voxelforge_world::sim::MeshSync>,
     bodies: Vec<BSnap>,
     pending: Vec<(u64, MeshData)>,
     tick: f32,
@@ -234,6 +481,9 @@ struct Shared {
     /// полёте, позы в буфере меняются, и alpha от опубликованного снимка
     /// уже не соответствует паре prev→cur на устройстве.
     in_tick: bool,
+    /// Две очереди: кадр НЕ ждёт закрытия такта — он читает банк, который
+    /// опубликован прошлым тактом.
+    split: bool,
     /// Измеренный интервал между публикациями (для alpha).
     interval: f32,
     last_pub_at: Option<std::time::Instant>,
@@ -242,18 +492,66 @@ struct Shared {
     shards: usize,
     alive: usize,
     lines_on: bool,
+    /// Диагностика стадий включена (F3 / VF_PERF=1): показывать оверлей.
+    perf_on: bool,
+    /// Строки последнего окна диагностики и мин/сред/макс такта.
+    perf_rows: Vec<VfPerfRow>,
+    perf_tick: (f32, f32, f32),
+    /// Работа последнего завершённого такта, мс («ИТОГО такт») — для графика
+    /// работы такта: интервал 50 мс при 20 Гц о нагрузке не говорит.
+    last_tick_ms: f32,
+    /// Счётчики сцены: всего тел, бодрствующих, точек контакта.
+    perf_scene: VfSceneCounts,
+    /// Итог окна частот (кадры/такты) от главного потока: кадры видит только
+    /// он, а печатает таблицу такт — строка fps/tps передаётся сюда и уходит в
+    /// `Perf`, чтобы печать осталась одним заходом, а не из двух потоков.
+    rates: RatesOut,
+    /// Сколько тактов завершилось с включения сбора (монотонно): по дельте
+    /// главный поток считает настоящий TPS.
+    tick_no: u64,
+    /// Строка CCD (CPU-фазы прохода) для панели диагностики.
+    ccd_line: String,
     log: String,
+    /// Нагрузка GPU нашими двумя потоками и ограничитель такта
+    /// (`VF_LOAD`, `VF_TICK_BUDGET_MS`, `VF_TICK_MIN_GAP_MS`). Один на оба
+    /// потока: кадры приносит главный, такты — поток физики, окно закрывает
+    /// тот, кто первым перешёл границу. Флаги выключены — метр молчит и паузы
+    /// не выдаёт (поведение по умолчанию прежнее).
+    load: voxelforge_world::loadlog::LoadMeter,
 }
 
 enum Cmd {
     Shoot([f64; 3], [f64; 3], f64),
     Reset,
     SetLines(bool),
+    /// F3: включить/выключить диагностику стадий (таблица + оверлей).
+    TogglePerf,
+    /// Остановить такт и подтвердить остановку. Пока такт стоит, он не трогает
+    /// Vulkan: окно можно освобождать, не гоняя `vkDeviceWaitIdle` против его
+    /// submit'а (валидатор: UNASSIGNED-Threading-MultipleThreads-Write).
+    Pause,
+    /// Кадр отправил марчинг поколения: прогнать диагностику готовности мешей
+    /// (только такт трогает девайс).
+    MeshMarched(u64, u64),
+    /// Выйти из потока. `Live` уничтожается в нём — девайс умирает ПОСЛЕ окна.
+    Quit,
 }
 
 struct SnapOut {
     body_buf: u64,
+    /// Две очереди: значение такта и банк, из которого читает кадр.
+    pub_tick: u64,
+    pub_value: u64,
+    pub_bank: u32,
+    /// Сколько слотов меша ГПУ собрал в читаемом банке (из `stat` такта):
+    /// по нему метрика пропажи судит о результате УСТРОЙСТВА, а не о догадке.
+    mesh_ready: u32,
+    /// Поколение геометрии, которое нужно смарчить в ЭТОМ кадре (0 — нечего), и
+    /// готовые проходы (`VfStep`) для него. Пусто — марчинга в кадре нет.
+    mesh_gen: u64,
+    mesh_steps: Vec<voxelforge_world::sim::VfStep>,
     bodies: Vec<BSnap>,
+    interval: f32,
     pending: Vec<(u64, MeshData)>,
     tick: f32,
     alpha: f32,
@@ -262,16 +560,31 @@ struct SnapOut {
     shards: usize,
     alive: usize,
     lines_on: bool,
+    perf_on: bool,
+    perf_rows: Vec<VfPerfRow>,
+    perf_tick: (f32, f32, f32),
+    last_tick_ms: f32,
+    perf_scene: VfSceneCounts,
+    /// Сколько тактов физики завершилось к этому кадру (для TPS).
+    tick_no: u64,
+    ccd_line: String,
     log: String,
     near: f32,
     far: f32,
 }
 
 enum Sim {
-    Direct(Box<Live>),
+    /// Скриптовый прогон: `held` — снимок прошлого такта. Две очереди читают
+    /// банк прошлой публикации, поэтому и тела для кадра берутся оттуда же:
+    /// иначе в кадр попадали бы осколки, чьего слота в банке ещё нет.
+    Direct(Box<Live>, Option<Vec<BSnap>>),
     Thread {
         shared: std::sync::Arc<std::sync::Mutex<Shared>>,
         tx: std::sync::mpsc::Sender<Cmd>,
+        /// Подтверждение остановки такта (см. `Sim::pause`).
+        ack: std::sync::mpsc::Receiver<()>,
+        /// Поток такта: `Live` (и девайс Vulkan) умирает В НЁМ, после окна.
+        join: Option<std::thread::JoinHandle<()>>,
     },
 }
 
@@ -279,6 +592,16 @@ enum Sim {
 /// физическому потоку, поэтому передача владения потоком безопасна.
 struct LiveSend(Live);
 unsafe impl Send for LiveSend {}
+
+impl Drop for Sim {
+    fn drop(&mut self) {
+        /* Порядок выхода задаёт main (pause → окно → finish); здесь — страховка
+         * для путей, где main вернулся раньше: без неё поток такта пережил бы
+         * девайс и упал в submit'е. */
+        self.pause();
+        self.finish();
+    }
+}
 
 fn kind_code(k: voxelforge_world::live::Kind) -> u8 {
     match k {
@@ -288,24 +611,45 @@ fn kind_code(k: voxelforge_world::live::Kind) -> u8 {
     }
 }
 
+/// Форма тела для окна: ВЕРШИНЫ меша уже на устройстве (marching_tets.comp),
+/// сюда идёт только каркас тетов для отладки. Геометрии (pos/nrm/idx) на CPU
+/// нет вовсе — `None` значит «тело без меша» (нет тетов или оно мертво).
 fn mesh_of(live: &Live, i: usize) -> Option<MeshData> {
-    let shape = live.shape_for(i)?;
-    let mut pos = Vec::with_capacity(shape.mesh.positions.len() * 3);
-    let mut nrm = Vec::with_capacity(shape.mesh.normals.len() * 3);
-    for (p, n) in shape.mesh.positions.iter().zip(shape.mesh.normals.iter()) {
-        pos.extend_from_slice(p);
-        nrm.extend_from_slice(n);
+    let b = live.bodies.get(i)?;
+    if !b.alive || b.tets.is_empty() {
+        return None;
     }
-    let mut edges = Vec::with_capacity(shape.edges.len() * 3);
-    for p in &shape.edges {
+    let edges_src = live.edges_for(i).unwrap_or_default();
+    let mut edges = Vec::with_capacity(edges_src.len() * 3);
+    for p in &edges_src {
         edges.extend_from_slice(p);
     }
-    Some(MeshData {
-        pos,
-        nrm,
-        idx: shape.mesh.indices.clone(),
-        edges,
-    })
+    Some(MeshData { edges })
+}
+
+/// Хэндлы меша в обоих банках: (вершины, индексы, indirect, смещение) × 2.
+/// Берутся ИЗ АКТУАЛЬНЫХ буферов при каждом снимке — см. `BSnap::mesh`.
+fn mesh_handles_of(live: &Live, i: usize) -> [u64; 8] {
+    let b = &live.bodies[i];
+    if !b.alive || b.tets.is_empty() {
+        return [0; 8];
+    }
+    if b.sdf.is_none() {
+        if std::env::var("VF_MESH_DBG").is_ok() {
+            eprintln!("[meshd] тело {} id {}: теты есть, поля SDF НЕТ — меша не будет", i, b.id);
+        }
+        return [0; 8];
+    }
+    let mut out = [0u64; 8];
+    for bank in 0..2 {
+        let (v, ix, ind, off) = live.gpu.mesh_buffers_bank(i, bank);
+        let o = bank * 4;
+        out[o] = v as usize as u64;
+        out[o + 1] = ix as usize as u64;
+        out[o + 2] = ind as usize as u64;
+        out[o + 3] = off;
+    }
+    out
 }
 
 fn snap_of(live: &Live, prev: &[([f64; 3], [f64; 4])]) -> Vec<BSnap> {
@@ -322,6 +666,7 @@ fn snap_of(live: &Live, prev: &[([f64; 3], [f64; 4])]) -> Vec<BSnap> {
                 prev: pp,
                 quat: b.quat,
                 prevq: pq,
+                mesh: mesh_handles_of(live, i),
             }
         })
         .collect()
@@ -333,7 +678,7 @@ impl Sim {
         live.lines_on = lines_on;
         live.set_sleep(sleep_on);
         live.set_fracture(fracture_on);
-        Sim::Direct(Box::new(live))
+        Sim::Direct(Box::new(live), None)
     }
 
     fn threaded(
@@ -345,14 +690,28 @@ impl Sim {
         substeps: u32,
         iterations: u32,
     ) -> Result<Self, String> {
+        /* Начальная публикация уже сделана в GpuSim::create. Засеваем Shared
+         * её значениями ДО первого кадра: иначе первый кадр видит 0 = «ждать
+         * нечего» и читает банк, в который ещё не публиковали (на NVIDIA это
+         * был невидимый куб до первого раскола). */
+        let (init_tick, init_bank) = live.gpu.published_bank();
+        let init_value = live.gpu.published_value();
         let shared = std::sync::Arc::new(std::sync::Mutex::new(Shared {
             body_buf: 0,
+            pub_tick: init_tick,
+            pub_value: init_value,
+            pub_bank: init_bank as u32,
+            mesh_ready: 0,
+            mesh_gen: 0,
+            mesh_steps: Vec::new(),
+            mesh_sync: live.mesh_sync(),
             bodies: Vec::new(),
             pending: Vec::new(),
             tick,
             t_pub: 0.0,
             t_pub_at: std::time::Instant::now(),
             in_tick: false,
+            split: live.gpu.queues().4,
             interval: 0.0,
             last_pub_at: None,
             shots: 0,
@@ -360,21 +719,35 @@ impl Sim {
             shards: 0,
             alive: 0,
             lines_on,
+            perf_on: live.gpu.perf_on(),
+            perf_rows: Vec::new(),
+            perf_tick: (0.0, 0.0, 0.0),
+            last_tick_ms: 0.0,
+            perf_scene: VfSceneCounts::default(),
+            rates: RatesOut::default(),
+            tick_no: live.gpu.perf_ticks(),
+            ccd_line: String::new(),
             log: String::new(),
+            load: voxelforge_world::loadlog::LoadMeter::from_env(),
         }));
         let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
+        let (ack_tx, ack) = std::sync::mpsc::channel::<()>();
         let sh = shared.clone();
-        std::thread::spawn(move || {
+        let join = std::thread::spawn(move || {
             // Мир с его девайсом уже создан в главном потоке и переехал сюда
             // целиком: девайс один на физику и окно.
             let mut live = live;
             live.lines_on = lines_on;
             live.set_sleep(sleep_on);
             live.set_fracture(fracture_on);
-                let start = std::time::Instant::now();
+            let start = std::time::Instant::now();
             let mut last = std::time::Instant::now();
             let mut acc = 0.0f32;
-                    loop {
+            let mut paused = false;
+            /* Снимок ПРОШЛОГО такта для двух очередей: кадр читает банк
+             * прошлой публикации, и тела в нём — оттуда же. */
+            let mut held_bodies: Option<Vec<BSnap>> = None;
+            loop {
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
                         Cmd::Shoot(from, dir, speed) => {
@@ -382,17 +755,65 @@ impl Sim {
                         }
                         Cmd::Reset => live.reset(),
                         Cmd::SetLines(on) => live.lines_on = on,
+                        Cmd::MeshMarched(generation, value) => {
+                            live.note_frame_marched(generation, value);
+                        }
+                        Cmd::TogglePerf => {
+                            let on = live.gpu.perf_toggle();
+                            sh.lock().unwrap().perf_on = on;
+                        }
+                        /* Остановка: подтверждаем и больше не трогаем Vulkan.
+                         * Возвращение из замыкания уничтожает `Live` — уже
+                         * после того, как главный поток отпустил окно. */
+                        Cmd::Pause => {
+                            paused = true;
+                            let _ = ack_tx.send(());
+                        }
+                        Cmd::Quit => return,
                     }
+                }
+                if paused {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
                 }
                 let now = std::time::Instant::now();
                 let dt = now.duration_since(last).as_secs_f32().clamp(0.0005, 0.25);
                 last = now;
                 let awake = live.awake();
                 let mut fresh: Vec<(u64, MeshData)> = Vec::new();
+                /* Геометрию отдаём окну СРАЗУ и безусловно. Раньше этот
+                 * обход стоял ТОЛЬКО внутри «мир проснулся»: спящий мир не
+                 * делает шага, и начальная плита оставалась невидимой до
+                 * первого удара — в кадре пусто, пока не расколешь. */
+                for i in 0..live.bodies.len() {
+                    if !live.bodies[i].alive || live.bodies[i].mesh >= 0 {
+                        continue;
+                    }
+                    if let Some(m) = mesh_of(&live, i) {
+                        fresh.push((live.bodies[i].id, m));
+                        live.bodies[i].mesh = 0;
+                    }
+                }
+                /* Строка нагрузки печатается ВНЕ замка: окно могло закрыться
+                 * внутри `live.step`, но stdout под замком держал бы главный
+                 * поток на время печати. */
+                let mut load_line: Option<String> = None;
                 if awake {
                     acc += dt;
                     let mut steps = 0;
                     while acc >= tick && steps < 2 {
+                        /* Бюджет такта: пауза ДО submit'а. Такт и так ждёт
+                         * закрытия предыдущего, поэтому простой GPU между
+                         * тактами равен ровно этой паузе — окно композитору
+                         * получается гарантированное. Флаги не заданы — ноль. */
+                        let pause = sh
+                            .lock()
+                            .unwrap()
+                            .load
+                            .pause_before_tick(live.tick_busy_ms(), tick * 1000.0);
+                        if !pause.is_zero() {
+                            std::thread::sleep(pause);
+                        }
                         sh.lock().unwrap().in_tick = true;
                         let prev: Vec<([f64; 3], [f64; 4])> =
                             live.bodies.iter().map(|b| (b.pos, b.quat)).collect();
@@ -407,9 +828,44 @@ impl Sim {
                                 live.bodies[i].mesh = 0;
                             }
                         }
-                        let bodies = snap_of(&live, &prev);
+                        let bodies_new = snap_of(&live, &prev);
+                        let split = live.gpu.queues().4;
+                        /* Снимок на такт позади в двух очередях: кадр читает
+                         * банк прошлой публикации, и осколков, чьего меша в
+                         * нём ещё нет, в снимке быть не должно (их отрисовка
+                         * и была «пропажей» на такт). Одна очередь — снимок
+                         * текущего такта, кадр ждёт его закрытия. */
+                        let bodies = if split {
+                            if let Some(old) = held_bodies.replace(bodies_new) {
+                                old
+                            } else {
+                                held_bodies.clone().unwrap_or_default()
+                            }
+                        } else {
+                            bodies_new
+                        };
                         let mut g = sh.lock().unwrap();
-                        g.body_buf = live.gpu.body_buffer() as usize as u64;
+                        /* Две очереди: кадр читает банк, опубликованный
+                         * ПРОШЛЫМ тактом, и ждёт его таймлайн — текущий такт
+                         * в буфере он не смотрит. */
+                        if split {
+                            let (pt, pb) = live.gpu.published_bank();
+                            g.pub_tick = pt;
+                            g.pub_value = live.gpu.published_value();
+                            g.pub_bank = pb as u32;
+                            g.body_buf = live.gpu.bank_buffer(pb) as usize as u64;
+                            g.mesh_ready = live.gpu.mesh_ready(pb);
+                        } else {
+                            g.body_buf = live.gpu.body_buffer() as usize as u64;
+                            g.mesh_ready = live.gpu.mesh_ready(0);
+                        }
+                        /* Новое поколение геометрии — проходы марчинга кадру.
+                         * Забираем их из такта ЗДЕСЬ, под замком `Shared`: кадр
+                         * получит поколение и проходы одним снимком. */
+                        if let Some((generation, steps)) = live.take_mesh_pass() {
+                            g.mesh_gen = generation;
+                            g.mesh_steps = steps;
+                        }
                         g.bodies = bodies;
                         g.pending.append(&mut fresh);
                         g.t_pub = start.elapsed().as_secs_f64();
@@ -434,6 +890,32 @@ impl Sim {
                         g.shards = live.shards_made;
                         g.alive = live.alive_count();
                         g.lines_on = live.lines_on;
+                        g.perf_on = live.gpu.perf_on();
+                        if g.perf_on {
+                            g.perf_rows = live.gpu.perf_overlay();
+                            g.perf_tick = live.gpu.perf_tick_range();
+                            g.last_tick_ms = live.gpu.perf_last_tick_ms();
+                            g.perf_scene = live.gpu.perf_scene();
+                            g.ccd_line = live.ccd_stat.line.clone();
+                        } else {
+                            g.perf_rows.clear();
+                            g.last_tick_ms = 0.0;
+                            g.perf_scene = VfSceneCounts::default();
+                            g.ccd_line.clear();
+                        }
+                        /* Такт завершился — отдаём его счётчик кадру (TPS) и
+                         * строку частот обратно в такт: печатает таблицу такт,
+                         * ему и нужны fps/tps, чтобы строка шла перед стадиями. */
+                        g.tick_no = live.gpu.perf_ticks();
+                        live.gpu.perf_set_rates(g.rates);
+                        /* Окно нагрузки: сколько GPU занял этот такт (таймстемпы
+                         * такта при VF_PERF, иначе время такта). */
+                        if let Some(line) =
+                            g.load
+                                .note_tick(live.tick_busy_ms(), std::time::Instant::now())
+                        {
+                            load_line = Some(line);
+                        }
                         if !live.last_log.is_empty() {
                             g.log = std::mem::take(&mut live.last_log);
                         }
@@ -443,6 +925,9 @@ impl Sim {
                 } else {
                     acc = 0.0;
                 }
+                if let Some(line) = load_line {
+                    println!("{line}");
+                }
                 if !fresh.is_empty() {
                     let mut g = sh.lock().unwrap();
                     g.pending.append(&mut fresh);
@@ -450,12 +935,12 @@ impl Sim {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         });
-        Ok(Sim::Thread { shared, tx })
+        Ok(Sim::Thread { shared, tx, ack, join: Some(join) })
     }
 
     fn shoot(&mut self, from: [f64; 3], dir: [f64; 3], speed: f64) {
         match self {
-            Sim::Direct(l) => {
+            Sim::Direct(l, _) => {
                 let _ = l.shoot(from, dir, speed);
             }
             Sim::Thread { tx, .. } => {
@@ -466,7 +951,7 @@ impl Sim {
 
     fn reset(&mut self) {
         match self {
-            Sim::Direct(l) => l.reset(),
+            Sim::Direct(l, _) => l.reset(),
             Sim::Thread { tx, .. } => {
                 let _ = tx.send(Cmd::Reset);
             }
@@ -475,16 +960,75 @@ impl Sim {
 
     fn set_lines(&mut self, on: bool) {
         match self {
-            Sim::Direct(l) => l.lines_on = on,
+            Sim::Direct(l, _) => l.lines_on = on,
             Sim::Thread { tx, .. } => {
                 let _ = tx.send(Cmd::SetLines(on));
             }
         }
     }
 
+    /// Итог окна частот — в такт: в потоковом режиме через `Shared` (такт
+    /// читает его при публикации и печатает строку перед стадиями), в
+    /// скриптовом — прямо в счётчик, такт считается здесь же.
+    fn set_rates(&mut self, r: RatesOut) {
+        match self {
+            Sim::Direct(l, _) => l.gpu.perf_set_rates(r),
+            Sim::Thread { shared, .. } => {
+                shared.lock().unwrap().rates = r;
+            }
+        }
+    }
+
+    /// F3: включить/выключить диагностику стадий (консольная таблица и оверлей).
+    fn toggle_perf(&mut self) {
+        match self {
+            Sim::Direct(l, _) => {
+                l.gpu.perf_toggle();
+            }
+            Sim::Thread { tx, .. } => {
+                let _ = tx.send(Cmd::TogglePerf);
+            }
+        }
+    }
+
+    /// Один кадр окна в окно нагрузки: GPU-время кадра из меток окна. Главный
+    /// поток вызывает это КАЖДЫЙ кадр; при выключенных флагах метр читает один
+    /// флаг и возвращается (замок общий с публикацией такта — тот же, что уже
+    /// берётся на снимок кадра).
+    fn note_frame(&mut self, gpu_ms: f32) {
+        if let Sim::Thread { shared, .. } = self {
+            let mut g = shared.lock().unwrap();
+            if let Some(line) = g.load.note_frame(gpu_ms, std::time::Instant::now()) {
+                drop(g);
+                println!("{line}");
+            }
+        }
+    }
+
+    /// Остановить такт и дождаться подтверждения: после этого поток не трогает
+    /// Vulkan, и окно можно освобождать, не гоняя `vkDeviceWaitIdle` против его
+    /// submit'а. Девайс при этом ещё жив (он в `Live` внутри потока).
+    fn pause(&mut self) {
+        if let Sim::Thread { tx, ack, .. } = self {
+            let _ = tx.send(Cmd::Pause);
+            let _ = ack.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    }
+
+    /// Дождаться выхода потока такта. `Live` уничтожается В НЁМ — значит девайс
+    /// умирает после того, как окно отпустило свои объекты, и не раньше.
+    fn finish(&mut self) {
+        if let Sim::Thread { tx, join, .. } = self {
+            let _ = tx.send(Cmd::Quit);
+            if let Some(h) = join.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     fn first_pos(&self) -> [f64; 3] {
         match self {
-            Sim::Direct(l) => l.bodies.first().map(|b| b.pos).unwrap_or([0.0; 3]),
+            Sim::Direct(l, _) => l.bodies.first().map(|b| b.pos).unwrap_or([0.0; 3]),
             Sim::Thread { shared, .. } => shared
                 .lock()
                 .unwrap()
@@ -497,9 +1041,29 @@ impl Sim {
 
     /// Снимок для рисования. В скриптовом режиме (Direct) шагает физику сам
     /// и отдаёт alpha = 1: прогон должен быть воспроизводимым.
+    /// Замок рукопожатия с тактом вокруг полей геометрии (см. `MeshSync`).
+    fn mesh_sync(&self) -> std::sync::Arc<voxelforge_world::sim::MeshSync> {
+        match self {
+            Sim::Direct(l, _) => l.mesh_sync(),
+            Sim::Thread { shared, .. } => shared.lock().unwrap().mesh_sync.clone(),
+        }
+    }
+
+    /// Кадр отправил марчинг поколения `generation` submit'ом `value`.
+    /// Такт по этому значению ждёт окончания марчинга, прежде чем переписать
+    /// поля; он же читает готовность мешей для строки «mesh N/M».
+    fn note_mesh_marched(&mut self, generation: u64, value: u64) {
+        match self {
+            Sim::Direct(l, _) => l.note_frame_marched(generation, value),
+            Sim::Thread { tx, .. } => {
+                let _ = tx.send(Cmd::MeshMarched(generation, value));
+            }
+        }
+    }
+
     fn frame(&mut self, tick: f32, scripted: bool, substeps: u32, iterations: u32) -> SnapOut {
         match self {
-            Sim::Direct(l) => {
+            Sim::Direct(l, held) => {
                 if scripted {
                     l.step(tick, substeps, iterations);
                 }
@@ -514,9 +1078,38 @@ impl Sim {
                         l.bodies[i].mesh = 0;
                     }
                 }
+                let (pub_tick, pub_bank) = l.gpu.published_bank();
+                let bodies_new = snap_of(l, &prev);
+                /* Две очереди: кадр читает банк ПРОШЛОЙ публикации, поэтому и
+                 * снимок тел — прошлого такта. Иначе в нём осколок, чьего
+                 * слота (и меша) в читаемом банке ещё нет. */
+                let bodies = if l.gpu.queues().4 {
+                    if let Some(old) = held.replace(bodies_new) {
+                        old
+                    } else {
+                        held.clone().unwrap_or_default()
+                    }
+                } else {
+                    bodies_new
+                };
+                let (mesh_gen, mesh_steps) = match l.take_mesh_pass() {
+                    Some((g, s)) => (g, s),
+                    None => (0, Vec::new()),
+                };
                 SnapOut {
-                    body_buf: l.gpu.body_buffer() as usize as u64,
-                    bodies: snap_of(l, &prev),
+                    mesh_gen,
+                    mesh_steps,
+                    body_buf: if l.gpu.queues().4 {
+                        l.gpu.bank_buffer(pub_bank) as usize as u64
+                    } else {
+                        l.gpu.body_buffer() as usize as u64
+                    },
+                    pub_tick,
+                    pub_value: l.gpu.published_value(),
+                    pub_bank: pub_bank as u32,
+                    mesh_ready: l.gpu.mesh_ready(pub_bank),
+                    interval: tick,
+                    bodies,
                     pending,
                     tick,
                     alpha: 1.0,
@@ -525,6 +1118,13 @@ impl Sim {
                     shards: l.shards_made,
                     alive: l.alive_count(),
                     lines_on: l.lines_on,
+                    perf_on: l.gpu.perf_on(),
+                    perf_rows: if l.gpu.perf_on() { l.gpu.perf_overlay() } else { Vec::new() },
+                    perf_tick: l.gpu.perf_tick_range(),
+                    last_tick_ms: l.gpu.perf_last_tick_ms(),
+                    perf_scene: l.gpu.perf_scene(),
+                    tick_no: l.gpu.perf_ticks(),
+                    ccd_line: if l.gpu.perf_on() { l.ccd_stat.line.clone() } else { String::new() },
                     log: String::new(),
                     near: l.near,
                     far: l.far,
@@ -544,14 +1144,21 @@ impl Sim {
                  * вперёд и отпрыгивают назад, при этом камера ровная (она от
                  * поз не зависит). GPU одна очередь и так ждал бы такт, так что
                  * ожидание на CPU ничего не добавляет. */
-                for _ in 0..4000 {
-                    if !shared.lock().unwrap().in_tick {
-                        break;
+                if !shared.lock().unwrap().split {
+                    for _ in 0..4000 {
+                        if !shared.lock().unwrap().in_tick {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(200));
                     }
-                    std::thread::sleep(std::time::Duration::from_micros(200));
                 }
                 let mut g = shared.lock().unwrap();
                 let step = if g.interval > 0.0 { g.interval } else { g.tick };
+                /* Проходы марчинга забираем ОДИН раз: поколение + проходы идут
+                 * кадру вместе, иначе кадр смарчил бы старое поколение новыми
+                 * адресами. */
+                let mesh_steps = std::mem::take(&mut g.mesh_steps);
+                let mesh_gen = if mesh_steps.is_empty() { 0 } else { g.mesh_gen };
                 /* ВАЖНО: такт «в полёте» НЕ повод рисовать alpha = 1. При 20 Гц
                  * такте и 60 fps каждый третий кадр попадал в это состояние, и
                  * картинка шагала целым тактом (пуля на 26 м/с — 1.3 м за кадр).
@@ -566,7 +1173,14 @@ impl Sim {
                     (g.t_pub_at.elapsed().as_secs_f32() / step).clamp(0.0, 1.0)
                 };
                 SnapOut {
+                    mesh_gen,
+                    mesh_steps,
                     body_buf: g.body_buf,
+                    pub_tick: g.pub_tick,
+                    pub_value: g.pub_value,
+                    pub_bank: g.pub_bank,
+                    mesh_ready: g.mesh_ready,
+                    interval: g.interval,
                     bodies: g.bodies.clone(),
                     pending: std::mem::take(&mut g.pending),
                     tick: g.tick,
@@ -576,6 +1190,13 @@ impl Sim {
                     shards: g.shards,
                     alive: g.alive,
                     lines_on: g.lines_on,
+                    perf_on: g.perf_on,
+                    perf_rows: g.perf_rows.clone(),
+                    perf_tick: g.perf_tick,
+                    last_tick_ms: g.last_tick_ms,
+                    perf_scene: g.perf_scene,
+                    tick_no: g.tick_no,
+                    ccd_line: g.ccd_line.clone(),
                     log: std::mem::take(&mut g.log),
                     near: 0.0,
                     far: 60.0,
@@ -603,6 +1224,9 @@ fn main() {
     let mut iterations_arg: u32 = 12;
     let mut shots: Vec<u64> = Vec::new();
     let mut tets_at_start = false;
+    /* --fill N — набить мир осколками до N тел ещё до окна: проверка того,
+     * что ёмкость больше 64 и что в строке тел оверлея это видно. */
+    let mut fill_bodies: usize = 0;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -614,6 +1238,9 @@ fn main() {
             "--substeps" => substeps_arg = it.next().and_then(|v| v.parse().ok()).unwrap_or(10),
             "--iterations" => iterations_arg = it.next().and_then(|v| v.parse().ok()).unwrap_or(18),
             "--tets" => tets_at_start = true,
+            "--fill" => {
+                fill_bodies = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
             "--shots" => {
                 shots = it
                     .next()
@@ -631,11 +1258,39 @@ fn main() {
     let shaders = find_shaders(explicit.as_deref())
         .expect("нет SPIR-V: nix build .#spirv или --shaders DIR");
     let shaders_c = CString::new(shaders.display().to_string()).unwrap();
-    let title = CString::new("voxelforge — WASD полёт, мышь обзор, клик/пробел выстрел").unwrap();
+    let title = CString::new("voxelforge — WASD полёт, мышь обзор, клик/пробел выстрел, F3 стадии").unwrap();
 
     // Мир (и вместе с ним девайс Vulkan) создаётся ДО окна: окно рендерит на
     // том же девайсе, иначе буферы тел физически недоступны графике.
-    let live = Live::new_windowed(&shaders);
+    let mut live = Live::new_windowed(&shaders);
+    /* --fill N: набиваем мир осколками до старта окна. Нужно, чтобы проверка
+     * «ёмкость больше 64» была видна в строке тел оверлея, а не только в пробе. */
+    if fill_bodies > 0 {
+        use voxelforge_world::live::{Kind, MIN_TETS};
+        let mut guard = 0;
+        while live.alive_count() < fill_bodies && guard < 20000 {
+            guard += 1;
+            let mut best: Option<usize> = None;
+            let mut best_t = 0;
+            for (i, b) in live.bodies.iter().enumerate() {
+                if b.alive && b.kind != Kind::Bullet && b.tets.len() > best_t {
+                    best_t = b.tets.len();
+                    best = Some(i);
+                }
+            }
+            let Some(i) = best else { break };
+            if best_t < 2 * MIN_TETS {
+                break;
+            }
+            let p = live.bodies[i].pos;
+            let before = live.alive_count();
+            live.split(i, [p[0] as f32, p[1] as f32, p[2] as f32], 4000.0, 8);
+            if live.alive_count() == before {
+                break;
+            }
+        }
+        println!("[live] набивка: тел {}", live.alive_count());
+    }
     let body_buf0 = live.gpu.body_buffer();
     let mut view: *mut c_void = std::ptr::null_mut();
     unsafe {
@@ -660,7 +1315,21 @@ fn main() {
     // Окно читает позы прямо из буфера физики: дескриптор привязывается один
     // раз, а после сброса мира (R) — заново, потому что буфер новый.
     unsafe { vf_view_set_bodies(view, body_buf0, voxelforge_world::sim::MAX_BODIES as u32) };
+    /* Две очереди (VF_SPLIT=1): окно ждёт тактовый таймлайн на значении
+     * опубликованного банка и сигналит кадровый — по нему такт понимает,
+     * что банк прочитан и его можно писать снова. */
+    let split_mode = live.gpu.queues().4;
+    if split_mode {
+        unsafe {
+            vf_view_timelines(
+                view,
+                live.gpu.stream_semaphore(voxelforge_world::sim::VF_STREAM_TICK),
+                live.gpu.stream_semaphore(voxelforge_world::sim::VF_STREAM_FRAME),
+            )
+        };
+    }
     let mut seen_body_buf = body_buf0 as usize as u64;
+    let mut seen_pub_tick = 0u64;
 
     /* Физика идёт своим тактом (по умолчанию 20 Гц) независимо от частоты
      * кадров: на 240 Гц мониторе кадров четыре на такт, и движение сглаживает
@@ -671,7 +1340,13 @@ fn main() {
 
     // В интерактивном режиме физика уходит в свой поток; в скриптовом
     // (--frames) она остаётся здесь, чтобы прогон был воспроизводимым.
-    let mut sim = if max_frames > 0 {
+    // VF_THREADED=1 — прогнать и скриптовый режим теми же ДВУМЯ потоками, что
+    // у живого окна. Нужно пробе scripts/validation-grow.sh: класс «буфер
+    // освобождён под записанными командами» по определению гонка такта и кадра,
+    // и в одном потоке её не увидеть (кадр не может записываться одновременно
+    // с ростом ёмкости).
+    let threaded = max_frames == 0 || std::env::var("VF_THREADED").is_ok();
+    let mut sim = if !threaded {
         Sim::direct(live, tets_at_start, sleep_on, fracture_on)
     } else {
         match Sim::threaded(live, tick, tets_at_start, sleep_on, fracture_on, substeps_arg, iterations_arg) {
@@ -691,7 +1366,7 @@ fn main() {
     cam.look_at(sim.first_pos().map(|v| v as f32));
     let mut near = 0.05f32;
     let mut far = 60.0f32;
-    let mut meshes: std::collections::HashMap<u64, (i32, i32)> = std::collections::HashMap::new();
+    let mut meshes: std::collections::HashMap<u64, i32> = std::collections::HashMap::new();
 
     // сетка пола
     let mut grid: Vec<f32> = Vec::new();
@@ -704,7 +1379,7 @@ fn main() {
     }
     let grid_id = unsafe { vf_view_add_lines(view, grid.as_ptr(), (grid.len() / 6) as u32) };
 
-    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, R сброс");
+    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, R сброс");
 
     let mut prev_lmb = 0;
     let mut pressed = false;
@@ -722,10 +1397,42 @@ fn main() {
      * шейдер (mix(prev, cur, alpha)), и шаг между кадрами. Скачки назад после
      * шага вперёд = «перепутанные кадры»; их доля и есть число, которое ищем. */
     let dbg_steps = std::env::var("VF_STEPS").is_ok();
+    /* VF_JITTER=1 — трасса КАДРА, по которой видно «скачок туда-обратно»:
+     * номер кадра, монотонное время, прочитанный банк, номер опубликованного
+     * такта, alpha, измеренный интервал публикаций и длина кадра. Пропуск
+     * публикации (такт +2 за один кадр) печатается отдельной строкой — это
+     * ровно тот случай, когда кадр берёт пару не того такта. */
+    let dbg_jitter = std::env::var("VF_JITTER").is_ok();
+    let t_start = std::time::Instant::now();
+    let mut jitter_since_print = 0u64;
+    let mut jitter_skips = 0u64;
+    let mut jitter_bank_switches = 0u64;
+    let mut jitter_prev: (u64, u64, u32) = (0, 0, 0);
     let mut last_drawn: Option<[f32; 3]> = None;
     let mut last_step: [f32; 3] = [0.0; 3];
     let (mut moves, mut flips, mut max_step) = (0u32, 0u32, 0.0f32);
     let mut frame_t0 = std::time::Instant::now();
+    /* Частоты кадра и физики: кадры считаем здесь, такты — по счётчику
+     * завершённых тактов. Отдельно от `frames` (тот счётчик печатает раз в
+     * 120 кадров и нужен сводке в конце). */
+    let mut rates = Rates::new();
+    /* Мигание мешей: считается по кадру, рисуется в F3 со сдвигом на один
+     * кадр — строка собирается до того, как кадр нарисован, а «нарисовано»
+     * известно только после обхода тел. 16 мс задержки числа не портят. */
+    let mut mesh_watch = MeshWatch::default();
+    mesh_watch.gpu_min = u32::MAX;
+    mesh_watch.all_gpu_min = u32::MAX;
+    let mut mesh_last = VfMeshStats::default();
+    /* Тела, которым окно не завело форму (mesh < 0): за окно, худший кадр и
+     * за прогон. Отдельно от «видимых мешей»: это не гонка такта, а отказ
+     * заливки, и лечится он иначе. */
+    let mut no_shape_win = 0u32;
+    let mut no_shape_max = 0u32;
+    let mut no_shape_all = 0u32;
+    let mut last_tick_no = 0u64;
+    // Последний отправленный в такт итог частот: шлём только на смене окна.
+    let mut sent_rates = RatesOut::default();
+    let mut frame_ms: f32;
     /* Прогрев (по умолчанию ВЫКЛЮЧЕН: включается VF_WARMUP=мс). Если
      * стартовые лаги лечатся тем, что игрок успевает пострелять, дело в
      * подъёме частот GPU, и тогда прогрев их снимает. На дискретных
@@ -743,14 +1450,25 @@ fn main() {
     } else {
         None
     };
+    /* Журнал раскола: Ctrl+C не должен стирать сводку. Ставим ловушку только
+     * под флагом — без VF_SPLIT_LOG поведение и SIGINT прежние. */
+    let split_log_on = std::env::var("VF_SPLIT_LOG").is_ok();
+    if split_log_on {
+        unsafe {
+            signal(2, split_log_on_sigint as *const () as usize);
+        }
+    }
     loop {
         // Реальная дельта кадра: камера должна идти по времени, а не по
         // фиксированному 1/60 — иначе на просевшем FPS она двигается медленнее.
         let frame_dt = {
             let now = std::time::Instant::now();
-            let d = now.duration_since(last_frame).as_secs_f32();
+            let d = now.duration_since(last_frame);
             last_frame = now;
-            d.clamp(0.0005, 0.1)
+            /* Время кадра для статистики — настоящее: камере нужен кламп,
+             * а диагностике — правда, включая кадр в 200 мс. */
+            frame_ms = d.as_secs_f32() * 1000.0;
+            d.as_secs_f32().clamp(0.0005, 0.1)
         };
         let mut input = VfInput::default();
         let alive = unsafe { vf_view_poll(view, &mut input) };
@@ -761,6 +1479,10 @@ fn main() {
             }
         }
         if alive == 0 {
+            break;
+        }
+        if split_log_on && SPLIT_LOG_INT.load(std::sync::atomic::Ordering::SeqCst) {
+            println!("[split] Ctrl+C: завершаю прогон, сводка журнала — на выходе");
             break;
         }
         // Первые кадры окно ещё мапится, и SDL успевает отдать мусорные
@@ -819,6 +1541,9 @@ fn main() {
             lines_on = !lines_on;
             sim.set_lines(lines_on);
         }
+        if input.key_f3 != 0 {
+            sim.toggle_perf();
+        }
         if input.key_r != 0 {
             sim.reset();
             meshes.clear();
@@ -842,7 +1567,50 @@ fn main() {
 
         // Кадр: физика к этому моменту уже посчитана в своём потоке
         // (или шагнула здесь, если режим скриптовый).
+        /* Итог прошлого окна — в такт, ДО шага: таблица печатается из такта,
+         * и строка fps/tps должна попасть в ту же секунду, что и стадии.
+         * Шлём только когда окно правда закрылось: иначе это был бы лишний
+         * замок `Shared` в каждом кадре. */
+        let ro = rates.out();
+        if ro != sent_rates {
+            sent_rates = ro;
+            sim.set_rates(ro);
+        }
         let out = sim.frame(tick, max_frames > 0, substeps_arg, iterations_arg);
+
+        if dbg_jitter {
+            let (pt, pv, pb) = (out.pub_tick, out.pub_value, out.pub_bank);
+            let (prev_tick, _prev_value, prev_bank) = jitter_prev;
+            if prev_tick > 0 && pt > prev_tick + 1 {
+                jitter_skips += 1;
+                println!(
+                    "[jitter] ПРОПУСК публикации: такт {} -> {} за один кадр \
+                     (банк {pb}, значение таймлайна {pv})",
+                    prev_tick, pt
+                );
+            }
+            if prev_tick > 0 && pb != prev_bank {
+                jitter_bank_switches += 1;
+            }
+            jitter_prev = (pt, pv, pb);
+            println!(
+                "[jitter] кадр {} t={:.1}мс банк {} такт {} alpha {:.3} интервал {:.1}мс кадр {:.1}мс",
+                frame_no,
+                t_start.elapsed().as_secs_f64() * 1e3,
+                pb as i64,
+                pt,
+                out.alpha,
+                out.interval * 1000.0,
+                frame_ms
+            );
+            jitter_since_print += 1;
+            if jitter_since_print % 240 == 0 {
+                println!(
+                    "[jitter] итог {jitter_since_print} кадров: смен банка {jitter_bank_switches}, \
+                     пропусков публикации {jitter_skips}"
+                );
+            }
+        }
 
         if dbg_steps && matches!(sim, Sim::Thread { .. }) {
             /* Позиция, которую видит шейдер = mix(prev, cur, alpha) по
@@ -880,35 +1648,54 @@ fn main() {
             }
         }
 
-        if out.body_buf != 0 && out.body_buf != seen_body_buf {
-            seen_body_buf = out.body_buf;
+        /* Публикация спрашивается КАЖДЫЙ кадр, без однократной защёлки: значение
+         * может появиться в любой момент (первый такт — через период физики,
+         * а окно уже рисует), и до него окно обязано НЕ читать банк. Раньше
+         * вызов стоял под «значение изменилось» — окно один раз получало ноль
+         * и оставалось на банке, в который никто не писал. */
+        if out.body_buf != 0 {
+            let rebound = out.body_buf != seen_body_buf || out.pub_tick != seen_pub_tick;
             unsafe {
-                vf_view_set_bodies(
-                    view,
-                    seen_body_buf as usize as *mut c_void,
-                    voxelforge_world::sim::MAX_BODIES as u32,
-                )
+                if rebound {
+                    vf_view_set_bodies(
+                        view,
+                        out.body_buf as usize as *mut c_void,
+                        voxelforge_world::sim::MAX_BODIES as u32,
+                    );
+                }
+                /* Ждать — значение таймлайна, а не номер такта: номер
+                 * считает публикации, значение — submit'ы (разные числа). */
+                vf_view_tick_ready(view, out.pub_value, out.pub_bank);
             };
+            seen_body_buf = out.body_buf;
+            seen_pub_tick = out.pub_tick;
+        }
+        /* Холодный старт: что получил ПЕРВЫЙ кадр окна. В двух очередях номер
+         * публикации и значение таймлайна обязаны быть не нулевыми — иначе
+         * кадр не читает банк (пустая сцена до первого такта). */
+        if frame_no == 0 {
+            println!("[build] commit {} ", env!("VF_BUILD_COMMIT"));
+            println!(
+                "[start] кадр 1: публикация {}, значение таймлайна {}, банк {}, очередей: {}",
+                out.pub_tick,
+                out.pub_value,
+                out.pub_bank,
+                if split_mode { "две" } else { "одна" }
+            );
         }
 
-        // новые формы (появились осколки) — залить в окно
+        // новые формы (появились осколки) — залить в окно каркас тетов
+        /* Меши в окно НЕ регистрируются: хэндлы буферов приходят на каждый
+         * кадр (`vf_view_draw_gpu_mesh`) — при росте ёмкости ядро пересоздаёт
+         * их, и сохранённый handle стал бы висячим (segfault на
+         * vkCmdBindVertexBuffers). Здесь остаётся только каркас (T). */
         for (id, m) in out.pending.iter() {
-            let mesh_id = unsafe {
-                vf_view_add_mesh(
-                    view,
-                    m.pos.as_ptr(),
-                    m.nrm.as_ptr(),
-                    (m.pos.len() / 3) as u32,
-                    m.idx.as_ptr(),
-                    m.idx.len() as u32,
-                )
-            };
             let line_id = if m.edges.is_empty() {
                 -1
             } else {
                 unsafe { vf_view_add_lines(view, m.edges.as_ptr(), (m.edges.len() / 6) as u32) }
             };
-            meshes.insert(*id, (mesh_id, line_id));
+            meshes.insert(*id, line_id);
         }
         if !out.log.is_empty() {
             println!("{}", out.log);
@@ -930,6 +1717,37 @@ fn main() {
         let vp = mul(proj, viewm);
         near = out.near.max(0.02);
         far = out.far.max(2.0);
+        /* Кто в этом кадре есть и кого реально нарисовали: тело живое, а формы
+         * в окне может не быть (её ещё не залили или её не отдали). Каркас (T)
+         * мешей не рисует, поэтому в этом режиме кадр в счёт не идёт. */
+        let mut alive_ids: Vec<u64> = Vec::with_capacity(out.bodies.len());
+        let mut drawn_ids: Vec<u64> = Vec::with_capacity(out.bodies.len());
+        let mut no_shape_now = 0u32;
+        /* МАРЧИНГ: если такт приготовил новое поколение геометрии, проходы
+         * уходят в ЭТОТ кадр (окно запишет их в свой command buffer до
+         * render pass'а). Замок `MeshSync` держим от «взяли проход» до конца
+         * submit'а: такт не начнёт перезаписывать поля, пока кадр не отправил
+         * марчинг, а значение кадрового таймлайна, снятое после submit'а, —
+         * сигнал «поколение прочитано» для этого поколения. */
+        /* `Arc` живёт до конца кадра: замок заимствует его, а снимаем мы замок
+         * уже ПОСЛЕ submit'а. */
+        let march_sync = if out.mesh_steps.is_empty() {
+            None
+        } else {
+            Some(sim.mesh_sync())
+        };
+        let mut march = None;
+        if let Some(sync) = march_sync.as_ref() {
+            let gate = sync.lock.lock().unwrap();
+            unsafe {
+                vf_view_mesh_pass(
+                    view,
+                    out.mesh_steps.as_ptr() as *const c_void,
+                    out.mesh_steps.len() as u32,
+                );
+            }
+            march = Some((gate, out.mesh_gen));
+        }
         unsafe {
             vf_view_camera(view, vp.as_ptr(), [eye[0], eye[1], eye[2], near].as_ptr(), near, far);
             vf_view_begin(view, 0.055, 0.07, 0.10);
@@ -944,9 +1762,7 @@ fn main() {
                 if !b.alive {
                     continue;
                 }
-                let Some(&(mesh_id, line_id)) = meshes.get(&b.id) else {
-                    continue;
-                };
+                let line_id = meshes.get(&b.id).copied().unwrap_or(-1);
                 let tint = match b.kind {
                     2 => [0.95, 0.62, 0.28, 1.0],
                     0 => [0.74, 0.70, 0.62, 1.0],
@@ -956,11 +1772,34 @@ fn main() {
                         [k + 0.06, k + 0.035, k, 1.0]
                     }
                 };
-                /* Меш: позу и сглаживание считает шейдер из буфера тел.
+                /* Меш: позу и сглаживание считает шейдер из буфера тел, а
+                 * буферы берём из СНИМКА ЭТОГО КАДРА для опубликованного банка
+                 * (`pub_bank = published.1`): кадр и такт ходят по разным
+                 * банкам, и хэндлы не кэшируются.
                  * Пока включён каркас (T), меши не рисуем: режим переключается
                  * между сеткой и поверхностью, а не накладывает одно на другое. */
                 if !lines_on {
-                    vf_view_draw(view, mesh_id, i as u32, out.alpha, tint.as_ptr());
+                    let o = (out.pub_bank & 1) as usize * 4;
+                    let h = &b.mesh[o..o + 4];
+                    if h[0] != 0 {
+                        vf_view_draw_gpu_mesh(
+                            view,
+                            i as u32,
+                            out.alpha,
+                            tint.as_ptr(),
+                            h[0],
+                            h[1],
+                            h[2],
+                            h[3],
+                        );
+                        drawn_ids.push(b.id);
+                        /* В метрику идёт тело, у которого ЕСТЬ меш: «живое, но
+                         * без поля/тетов» — не пропажа кадра, его и ГПУ не
+                         * строит (счётчик готовности его тоже не считает). */
+                        alive_ids.push(b.id);
+                    } else {
+                        no_shape_now += 1;
+                    }
                 }
                 if lines_on && line_id >= 0 {
                     /* Каркас тетраэдров — отладка: ему по-прежнему нужна
@@ -981,8 +1820,87 @@ fn main() {
                     vf_view_draw_lines(view, line_id, m.as_ptr(), [0.35, 0.42, 0.5, 0.0].as_ptr());
                 }
             }
+            /* Оверлей стадий: рисуется последним, поверх сцены. Числа те же,
+             * что в консольной таблице, — F3 включает и выключает оба. Пустой
+             * указатель при включённой диагностике значит «такт ещё не пришёл»:
+             * панель так и скажет, а не исчезнет молча. */
+            let prow = &out.perf_rows;
+            let ptr = if out.perf_on {
+                prow.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            /* Графики частот: история живёт на CPU и перерисовывается каждый
+             * кадр — новых синхронизаций с GPU нет, данные уже здесь. */
+            let rates_view: VfRatesView = rates.c_view();
+            vf_view_perf(
+                view,
+                ptr,
+                prow.len() as u32,
+                out.perf_tick.0,
+                out.perf_tick.1,
+                out.perf_tick.2,
+                &out.perf_scene,
+                &rates_view,
+            );
+            /* Строка CCD: CPU-фазы прохода, отдельно от стадий GPU. */
+            let ccd = std::ffi::CString::new(out.ccd_line.as_str()).unwrap_or_default();
+            vf_view_ccd(
+                view,
+                if out.perf_on && !out.ccd_line.is_empty() {
+                    ccd.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+            );
+            /* Строка мигания мешей: числа прошлого кадра (см. комментарий у
+             * `mesh_last`) — того кадра, для которого счётчики уже сведены. */
+            vf_view_mesh_stats(
+                view,
+                if out.perf_on { &mesh_last } else { std::ptr::null() },
+            );
             vf_view_end(view);
+            /* Марчинг отправлен: сообщаем такту значение кадрового таймлайна
+             * этого submit'а. Оно и есть «поколение прочитано» — такт обязан
+             * его дождаться, прежде чем писать поля следующего поколения. */
+            if let Some((mut gate, generation)) = march.take() {
+                /* Кадр мог не записать проходы (не дали образ / окно закрыто):
+                 * тогда проходы остались в очереди окна, поколение НЕ прочитано,
+                 * и публиковать нечего — такт подождёт следующий марчинг. */
+                if vf_view_mesh_marched(view) != 0 {
+                    let value = vf_view_frame_value(view);
+                    gate.marched_gen = generation;
+                    gate.marched_value = value;
+                    drop(gate);
+                    sim.note_mesh_marched(generation, value);
+                } else {
+                    drop(gate);
+                }
+            }
         }
+        /* Сводка кадра: тело живое (в снимке кадра) и форма для него вызвана.
+         * Только когда меши вообще рисуются: в каркасе (T) их нет, и кадр
+         * «без мешей» ничего не значит. */
+        if !lines_on {
+            mesh_last = mesh_watch.sample(frame_no, std::time::Instant::now(), &alive_ids, &drawn_ids, out.mesh_ready);
+            no_shape_win += no_shape_now;
+            no_shape_all += no_shape_now;
+            no_shape_max = no_shape_max.max(no_shape_now);
+        }
+
+        /* Один кадр окна: период кадра (для крайних fps), РАБОТА кадра из C
+         * (запись команд + submit, без ожидания fence/acquire и без паузы
+         * развёртки), работа последнего такта (ИТОГО такт) и дельта счётчика
+         * завершённых тактов. Раньше здесь в график шёл период кадра
+         * (1000/frame_ms) — при 60 fps он всегда 16.7 мс, и график показывал
+         * развёртку, а не нагрузку. */
+        let dticks = out.tick_no.saturating_sub(last_tick_no).min(u32::MAX as u64) as u32;
+        last_tick_no = out.tick_no;
+        let work_ms = unsafe { vf_view_frame_work_ms(view) };
+        /* Занятость GPU: кадр входит в сумму вместе с тактом. Метки кадра
+         * пишутся окном и так (для «простоя GPU») — второго замера нет. */
+        sim.note_frame(unsafe { vf_view_frame_gpu_ms(view) });
+        rates.sample(std::time::Instant::now(), frame_ms, work_ms, out.last_tick_ms, dticks);
 
         /* Ограничитель нужен только когда показ не привязан к развёртке
          * (MAILBOX/IMMEDIATE): иначе цикл молотит сотни кадров, GPU забит и
@@ -1020,6 +1938,28 @@ fn main() {
                 out.cracks,
                 out.shards
             );
+            /* Мигание мешей — только при включённой диагностике (F3/VF_PERF):
+             * строка про кадр, а не про такт, поэтому печатает её главный
+             * поток. «лаг» — через сколько кадров после рождения осколка его
+             * меш впервые попал в кадр: 0 — в том же кадре, 1 — через кадр. */
+            if out.perf_on {
+                let (fr, miss, d_avg, a_avg, hist, lag_f, lag_mean_ms, lag_max_ms, gpu_min) =
+                    mesh_watch.take_window();
+                println!(
+                    "[mesh] окно: {fr} кадров, видимых мешей ср {d_avg:.1} из тел {a_avg:.1}, \
+                     ГПУ собрал мин {gpu_min}, кадров с пропажей {miss} ({:.1}%), \
+                     лаг 0/1/2/3+ {}/{}/{}/{}, \
+                     худший лаг {lag_f} кадр(ов) {lag_max_ms:.0} мс, средний {lag_mean_ms:.1} мс, \
+                     без формы {no_shape_win} (макс {no_shape_max} за кадр)",
+                    if fr > 0 { 100.0 * miss as f32 / fr as f32 } else { 0.0 },
+                    hist[0],
+                    hist[1],
+                    hist[2],
+                    hist[3]
+                );
+                no_shape_win = 0;
+                no_shape_max = 0;
+            }
             t0 = std::time::Instant::now();
             frames = 0;
         }
@@ -1032,5 +1972,29 @@ fn main() {
         );
     }
 
+    /* Итог по всему прогону. Формулировки без «кадров <число> ·» и «тел <число> ·»:
+     * по ним scripts/headless-run.sh разбирает сводку, и лишнее совпадение
+     * подменило бы число кадров/тел прогона. */
+    let (tf, tm, th, tn, tg) = mesh_watch.totals();
+    if tf > 0 {
+        println!(
+            "[mesh] итог: всего {tf} кадров, с пропажей {tm} ({:.1}%), тел с мешем {tn}, \
+             ГПУ собрал мин {tg}, лаг 0/1/2/3+ {}/{}/{}/{}, без формы {no_shape_all}",
+            if tf > 0 { 100.0 * tm as f32 / tf as f32 } else { 0.0 },
+            th[0],
+            th[1],
+            th[2],
+            th[3]
+        );
+    }
+
+    /* Остановить такт ПЕРЕД разбором окна. Штатный порядок был обратный:
+     * vf_view_free зовёт vkDeviceWaitIdle, а поток такта в это время ещё
+     * работает и отправляет submit'ы — валидатор даёт
+     * UNASSIGNED-Threading-MultipleThreads-Write, а на живом RADV это падение
+     * в деструкторах (через 60 с после старта в dmesg — segfault в libc).
+     * Девайс после pause жив; он умирает в `finish`, когда окна уже нет. */
+    sim.pause();
     unsafe { vf_view_free(view) };
+    sim.finish();
 }
