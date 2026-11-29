@@ -34,9 +34,8 @@ layout(std430, set = 0, binding = 1) writeonly buffer Cmd { uint cmd[]; };
 const uint MAX_GROUPS_X = 65535u;
 
 void main() {
-    uint n = uint(pc.grid.w);
-    uint cap = min(n * (n - 1u) / 2u, MAX_SDF_PAIRS);
-    uint groups = min(min(pcnt[SDF_PAIRS], cap), MAX_GROUPS_X);
+    /* Кламп — только размер буфера: пар частей может быть больше пар тел. */
+    uint groups = min(min(pcnt[SDF_PAIRS], MAX_SDF_PAIRS), MAX_GROUPS_X);
     cmd[0] = groups;
     cmd[1] = 1u;
     cmd[2] = 1u;
