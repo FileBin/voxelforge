@@ -917,8 +917,12 @@ static int recreate_swapchain(vf_view *v) {
         v->sc_stale = 1;
         return 0;
     }
-    if (v->sc && ne.width == v->extent.width && ne.height == v->extent.height) {
-        v->sc_stale = 0;
+    if (v->sc && !v->sc_stale && ne.width == v->extent.width && ne.height == v->extent.height) {
+        /* Размер тот же И swapchain не помечен устаревшим — делать нечего.
+         * Проверка `!sc_stale` обязательна: показ/получение образа могут
+         * вернуть OUT_OF_DATE и при НЕИЗМЕННОМ размере (композитор перезапустил
+         * поверхность, сменил трансформ). Тогда swapchain негоден, и «размер
+         * совпал» — не повод его оставить. */
         return 1;
     }
     /* Кадры в полёте (слот N-1) ещё читают старые образы и глубину: сначала
@@ -1728,21 +1732,27 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
         if (ar == VK_ERROR_OUT_OF_DATE_KHR || ar == VK_SUBOPTIMAL_KHR) {
             /* Второй раз «устарел» — окно меняется прямо сейчас. Помечаем и
              * ждём следующий кадр: крутиться в acquire без образа нельзя. */
-            v->sc_ood += (ar == VK_ERROR_OUT_OF_DATE_KHR);
-            v->sc_subopt += (ar == VK_SUBOPTIMAL_KHR);
-            v->sc_stale = 1;
             v->ph_cur[VF_PH_ACQ] = (float)(now_ms() - t);
-            if (ar == VK_ERROR_OUT_OF_DATE_KHR) { v->frames_skipped++; return; }
+            if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+                v->sc_ood++;
+                v->sc_stale = 1;
+                v->frames_skipped++;
+                return;
+            }
+            v->sc_subopt++;
+            v->resize_pending = 1;
         }
     } else if (ar == VK_SUBOPTIMAL_KHR) {
         /* SUBOPTIMAL — НЕ ошибка: образ ВЫДАН, и семафор уже взведён.
          * Пересоздавать swapchain прямо сейчас нельзя: второй acquire на
          * взведённом семафоре — нарушение (VUID-vkAcquireNextImageKHR-semaphore-01286).
-         * Поэтому кадр рисуем в текущем масштабе, а swapchain помечаем
-         * устаревшим: следующий vf_view_begin пересоздаст его, когда семафор
-         * уже съеден submit'ом. */
+         * Поэтому кадр рисуем в текущем масштабе, а на следующий кадр просим
+         * сверку размера: если он изменился — swapchain будет пересоздан уже
+         * со съеденным семафором. Флаг именно resize_pending, а не sc_stale:
+         * SUBOPTIMAL при НЕИЗМЕННОМ размере пересоздавать нечего, иначе
+         * получился бы цикл «пересоздали — снова SUBOPTIMAL». */
         v->sc_subopt++;
-        v->sc_stale = 1;
+        v->resize_pending = 1;
     }
     v->ph_cur[VF_PH_ACQ] = (float)(now_ms() - t);
     if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) return;
@@ -2543,11 +2553,15 @@ void vf_view_end(vf_view *v) {
      * с текущими образами. Так же ловится SUBOPTIMAL: кадр показан, но
      * масштаб старый — следующий будет уже под новый размер. */
     if (pr == VK_ERROR_OUT_OF_DATE_KHR) {
+        /* Показ отвергнут — swapchain негоден безусловно. */
         v->sc_ood++;
         v->sc_stale = 1;
     } else if (pr == VK_SUBOPTIMAL_KHR) {
+        /* Кадр показан, но не оптимально (обычно — размер уже другой).
+         * Просим сверку размера: пересоздадим, только если он правда изменился
+         * (иначе SUBOPTIMAL при том же размере дал бы цикл пересозданий). */
         v->sc_subopt++;
-        v->sc_stale = 1;
+        v->resize_pending = 1;
     }
     /* Счётчик показанных кадров — не для красоты: проба ресайза по нему
      * проверяет, что после последнего размера картинка РИСУЕТСЯ, а не висит
