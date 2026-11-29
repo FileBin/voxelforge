@@ -28,6 +28,18 @@ use voxelforge_world::sim::find_shaders;
 
 /// `indexCount` (слово 0 indirect-команды) КАЖДОГО слота банка. Именно это
 /// видит кадр: `vkCmdDrawIndexedIndirect` с нулём индексов не рисует ничего.
+/// Кадр пробы: такт + исполнение прохода марчинга.
+///
+/// Марчер переехал в кадровую очередь (`docs/plan-mesh-on-frame-queue.md`):
+/// `Live::step` только раскладывает проходы, исполняет их кадр. Без этого шага
+/// проба всегда печатала «мешей 0» и её числам нельзя было верить.
+fn step_and_draw(w: &mut voxelforge_world::live::Live) {
+    w.step(1.0 / 20.0, 2, 2);
+    if let Some((_gen, steps)) = w.take_mesh_pass() {
+        w.gpu.run_mesh_pass_sync(steps);
+    }
+}
+
 fn index_counts(w: &mut Live, bank: usize) -> Vec<u32> {
     w.gpu.mesh_index_counts_dbg(bank)
 }
@@ -106,7 +118,7 @@ fn main() {
     let bank0 = w.gpu.published_bank().1;
 
     /* Старт: меш единственной плиты собран на инициализации (geom_dirty=true). */
-    w.step(1.0 / 20.0, 2, 2);
+    step_and_draw(&mut w);
     let bank = w.gpu.published_bank().1;
     let (c0, c1) = (index_counts(&mut w, 0), index_counts(&mut w, 1));
     let mut tot_missing = report(&mut w, "старт", bank, &c0, &c1).1;
@@ -141,7 +153,7 @@ fn main() {
             0.0,
         ];
         let made = w.spawn_tet(&ball, pos, [0.0, 0.0, 0.0], Kind::Target).is_some();
-        w.step(1.0 / 20.0, 2, 2);
+        step_and_draw(&mut w);
         if k + 1 == targets || (k + 1) % 16 == 0 || !made {
             let bank = w.gpu.published_bank().1;
             let (c0, c1) = (index_counts(&mut w, 0), index_counts(&mut w, 1));
@@ -194,7 +206,7 @@ fn main() {
             }
         }
         /* Один такт: флаг накоплен спавнами, пересборка строит всё, что влезло. */
-        w.step(1.0 / 20.0, 2, 2);
+        step_and_draw(&mut w);
         let bank = w.gpu.published_bank().1;
         let (c0, c1) = (index_counts(&mut w, 0), index_counts(&mut w, 1));
         let (_, m, _) = report(&mut w, "заполнено", bank, &c0, &c1);
@@ -216,7 +228,7 @@ fn main() {
         let (_, m, _) = report(&mut w, "сразу после отказа", bank, &c0, &c1);
         tot_missing = tot_missing.max(m);
         /* Такт: пересборка по флагу обязана вернуть меши (до фикса — ноль). */
-        w.step(1.0 / 20.0, 2, 2);
+        step_and_draw(&mut w);
         let bank = w.gpu.published_bank().1;
         let (c0, c1) = (index_counts(&mut w, 0), index_counts(&mut w, 1));
         let (_, m, _) = report(&mut w, "такт после отказа", bank, &c0, &c1);
@@ -238,7 +250,7 @@ fn main() {
                 w.despawn_manual(s);
             }
         }
-        w.step(1.0 / 20.0, 2, 2);
+        step_and_draw(&mut w);
         let bank = w.gpu.published_bank().1;
         let (c0, c1) = (index_counts(&mut w, 0), index_counts(&mut w, 1));
         let show = verbose || t < 12 || t % 20 == 0 || {
