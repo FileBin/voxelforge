@@ -256,17 +256,23 @@ void main() {
         origin = lo + cc * 2;
     } else {
         /* Раскладка k по сдвигам фиксированная: биты 0,1,2 — сдвиги x,y,z.
-         * Той же формулой хост считает потолок диспатча (`sim::adaptive_cells`). */
-        int cn[2][3];
-        for (int sh = 0; sh < 2; sh++) {
-            cn[sh][0] = sub_bases(flo.x, fhi.x, sh);
-            cn[sh][1] = sub_bases(flo.y, fhi.y, sh);
-            cn[sh][2] = sub_bases(flo.z, fhi.z, sh);
-        }
+         * Той же формулой хост считает потолок диспатча (`sim::adaptive_cells`).
+         * Числа ячеек держим ШЕСТЬЮ скалярами и выбираем тернарником, а не
+         * массивом: индексация локального массива переменной уводит его в
+         * приватную (scratch) память, и это замедляет ВЕСЬ шейдер, включая
+         * базовый путь толстых тел (замер: 0.81 → 3.21 мс на одном теле). */
+        int cx0 = sub_bases(flo.x, fhi.x, 0);
+        int cx1 = sub_bases(flo.x, fhi.x, 1);
+        int cy0 = sub_bases(flo.y, fhi.y, 0);
+        int cy1 = sub_bases(flo.y, fhi.y, 1);
+        int cz0 = sub_bases(flo.z, fhi.z, 0);
+        int cz1 = sub_bases(flo.z, fhi.z, 1);
         uint total = 0u;
         for (int sh = 0; sh < 8; sh++) {
-            total += uint(cn[sh & 1][0]) * uint(cn[(sh >> 1) & 1][1])
-                   * uint(cn[(sh >> 2) & 1][2]);
+            uint nx = uint((sh & 1) == 0 ? cx0 : cx1);
+            uint ny = uint(((sh >> 1) & 1) == 0 ? cy0 : cy1);
+            uint nz = uint(((sh >> 2) & 1) == 0 ? cz0 : cz1);
+            total += nx * ny * nz;
         }
         if (k >= total) return;
         uint acc = 0u;
@@ -275,9 +281,9 @@ void main() {
             int sx = sh & 1;
             int sy = (sh >> 1) & 1;
             int sz = (sh >> 2) & 1;
-            uint nx = uint(cn[sx][0]);
-            uint ny = uint(cn[sy][1]);
-            uint nz = uint(cn[sz][2]);
+            uint nx = uint(sx == 0 ? cx0 : cx1);
+            uint ny = uint(sy == 0 ? cy0 : cy1);
+            uint nz = uint(sz == 0 ? cz0 : cz1);
             uint cnt = nx * ny * nz;
             if (k < acc + cnt) {
                 uint c = k - acc;
