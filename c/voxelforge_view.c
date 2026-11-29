@@ -107,6 +107,9 @@ struct vf_view {
     /* Строка тел/контактов под таблицей; scene_ok == 0 — не рисовать. */
     vf_scene_counts perf_scene;
     int perf_scene_ok;
+    /* Строка мигания мешей: жилых тел против нарисованных за окно. */
+    vf_mesh_stats perf_mesh;
+    int perf_mesh_ok;
     int ccd_ok;                /* есть строка CCD (CPU-время прохода) */
     char ccd_line[128];
     /* Оверлей запрошен этим кадром (F3 / VF_PERF), даже если данных ещё нет:
@@ -1607,7 +1610,10 @@ static void draw_perf_overlay(vf_view *v) {
      * Пока такта не было — две строки: строка частот уже нарисована, под ней
      * «waiting for a physics tick». */
     float h = (yhead - y0)
-            + lh * (float)(nrows ? nrows + 2 + (v->perf_scene_ok ? 1 : 0) + (v->ccd_ok ? 1 : 0) : 2)
+            + lh * (float)(nrows ? nrows + 2 + (v->perf_scene_ok ? 1 : 0)
+                                      + (v->perf_mesh_ok ? 1 : 0)
+                                      + (v->ccd_ok ? 1 : 0)
+                            : 2)
             + 8.0f;
     /* Фазы кадра рисуются только вместе с таблицей стадий: при nrows == 0
      * панель выходит раньше, и высоту блока добавляем ровно тогда же. */
@@ -1750,10 +1756,29 @@ static void draw_perf_overlay(vf_view *v) {
         ui_text(v, x0 + 12, y + 4, sc, head, line);
     }
 
+    /* Мигание мешей: живых тел в кадре против нарисованных форм. Процент —
+     * доля кадров окна, где форм меньше, чем тел; лаг — через сколько кадров
+     * после рождения осколка его меш попал в кадр в худшем случае. */
+    if (v->perf_mesh_ok) {
+        float y = yhead + lh * (float)(nrows + 2 + (v->perf_scene_ok ? 1 : 0));
+        if (v->perf_mesh.frames == 0) {
+            ui_text(v, x0 + 12, y + 4, sc, head, "mesh -- (no frames yet)");
+        } else {
+            snprintf(line, sizeof line, "mesh %u/%u  miss %.1f%% (%u/%u)  lag %u f/%.0f ms",
+                     (unsigned)v->perf_mesh.drawn, (unsigned)v->perf_mesh.alive,
+                     (double)v->perf_mesh.miss_share, (unsigned)v->perf_mesh.miss_frames,
+                     (unsigned)v->perf_mesh.frames, (unsigned)v->perf_mesh.lag_max_frames,
+                     (double)v->perf_mesh.lag_max_ms);
+            ui_text(v, x0 + 12, y + 4, sc, head, line);
+        }
+    }
+
     /* CCD на CPU: отдельной строкой — в стадии GPU он не попадает. Строка идёт
      * сразу под объёмом работы, до фаз кадра: это тоже про такт, а не про
      * главный поток. */
-    float y_after_body = yhead + lh * (float)(nrows + 2 + (v->perf_scene_ok ? 1 : 0));
+    float y_after_body = yhead
+            + lh * (float)(nrows + 2 + (v->perf_scene_ok ? 1 : 0)
+                                      + (v->perf_mesh_ok ? 1 : 0));
     if (v->ccd_ok) {
         char cl[160];
         snprintf(cl, sizeof cl, "%.120s", v->ccd_line);
@@ -1865,6 +1890,14 @@ void vf_view_ccd(vf_view *v, const char *line) {
         return;
     }
     snprintf(v->ccd_line, sizeof(v->ccd_line), "%s", line);
+}
+
+/* Мигание мешей: счётчики кадра от главного потока. Копируются внутрь окна —
+ * указатель живёт только на время вызова. s == NULL — строку не рисовать. */
+void vf_view_mesh_stats(vf_view *v, const vf_mesh_stats *s) {
+    if (!v) return;
+    v->perf_mesh_ok = s != NULL;
+    if (s) v->perf_mesh = *s;
 }
 
 void vf_view_end(vf_view *v) {
