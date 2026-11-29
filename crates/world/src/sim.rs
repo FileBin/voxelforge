@@ -1157,6 +1157,7 @@ impl GpuSim {
             let value = vf_stream_value(self.ctx, VF_STREAM_TICK);
             self.publish_no = 1;
             self.publish_value[1] = value;
+            crate::bank_audit::note_publish(1, value);
             self.published = (1, 1);
             self.published_value = value;
             self.tick_bank = (1, 1);
@@ -2285,6 +2286,10 @@ impl GpuSim {
         } else {
             (self.bodies[0], VF_STREAM_TICK, 0u64)
         };
+        if self.split {
+            /* Аудит: что кадр ждёт против последней записи своего банка. */
+            crate::bank_audit::note_frame(self.published.1, wait_value);
+        }
         let mut p = self.push(alpha, 0);
         p.prm0[0] = alpha;
         let bufs = [src, self.draw];
@@ -2812,6 +2817,7 @@ impl GpuSim {
              * не тот submit и читает банк раньше, чем тот дозалит. */
             let value = unsafe { vf_stream_value(self.ctx, VF_STREAM_TICK) };
             self.publish_value[(pub_no % 2) as usize] = value;
+            crate::bank_audit::note_publish((pub_no % 2) as usize, value);
             if bank_old {
                 /* Как было: ждём номер «такта» (по счётчику submit'ов) — он
                  * может указывать на submit CCD, а не на публикацию. */
@@ -3885,6 +3891,12 @@ impl GpuSim {
         }
         self.mesh_bank_valid[wb] = true;
         self.mesh_bank_built = wb;
+        /* Аудит банков: меш этого банка записан submit'ом `vf_run`, значение
+         * таймлайна такта — сейчас (сборка синхронная, fence дождались). */
+        crate::bank_audit::note_bank_write(
+            wb,
+            unsafe { vf_stream_value(self.ctx, VF_STREAM_TICK) },
+        );
         /* Готовность банка — по ФАКТУ содержимого команд, которые увидит кадр:
          * считаем на CPU слоты с indexCount>0, прочитав буфер команд этого
          * банка. Это чтение устройства (команды пишет марчер), а не CPU-догадка
