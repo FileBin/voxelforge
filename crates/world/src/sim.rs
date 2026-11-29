@@ -36,6 +36,11 @@ pub struct VfDispatch {
     /// больше `maxStorageBufferRange`: см. `GpuSim::build_meshes`.
     pub buf_off: *const u64,
     pub buf_range: *const u64,
+    /// ИНДИРЕКТНЫЙ ДИСПАТЧ: буфер с `VkDispatchIndirectCommand` (x — групп,
+    /// y = z = 1). Не NULL — ядро зовёт `vkCmdDispatchIndirect`, а `groups`
+    /// не используется. Число групп тогда считает GPU (см. `sdf_contact_cmd`).
+    pub indirect: *mut c_void,
+    pub indirect_off: u64,
 }
 
 unsafe extern "C" {
@@ -286,12 +291,16 @@ const P_CONVEX: usize = 40;
 /// Широкий проход SDF по ПАРАМ ЧАСТЕЙ (`sdf_pairs_parts.comp`): отсев по
 /// габаритам частей вместо габаритов тел. VF_CONTACT_PARTS=0 — по телам.
 const P_SDFPAIRSP: usize = 41;
+/// Команда ИНДИРЕКТНОГО диспатча контактов (`sdf_contact_cmd.comp`): пишет
+/// `VkDispatchIndirectCommand` с РЕАЛЬНЫМ числом пар из `sdf_paircnt`.
+/// VF_INDIRECT=0 — откат на прямой диспатч по n·(n−1)/2 групп.
+const P_SDFCMD: usize = 42;
 
 /// Имена пайплайнов в порядке `pipes` — ТОТ ЖЕ порядок, что у `P_*` выше и у
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
 /// стадии в диагностике производительности, поэтому список — единственный
 /// источник правды и для загрузки, и для таблицы.
-pub const PIPE_NAMES: [&str; 42] = [
+pub const PIPE_NAMES: [&str; 43] = [
     "integrate",
     "clear",
     "count",
@@ -334,11 +343,12 @@ pub const PIPE_NAMES: [&str; 42] = [
     "marching_tets",
     "convex",
     "sdf_pairs_parts",
+    "sdf_contact_cmd",
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
-const PIPE_BUFNS: [u32; 42] = [
+const PIPE_BUFNS: [u32; 43] = [
     1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4, 7, 3, 2, 4, 3, 8, 8, 6, 5, 1, 2, 3, 2, 2, 4, 9, 1, 9, 5, 6,
-    5, 6, 2, 2, 12, 6, 5, 5, 8, 7,
+    5, 6, 2, 2, 12, 6, 5, 5, 8, 7, 2,
 ];
 /// Ячеек на блок в параллельном скане (совпадает с 16 * 64 в шейдере).
 pub const SCAN_BLOCK: usize = 1024;
@@ -584,6 +594,12 @@ struct Step {
     bufs: Vec<*mut c_void>,
     push: Push,
     groups: [u32; 3],
+    /// `Some((буфер, смещение))` — число групп берётся из памяти устройства
+    /// (`vkCmdDispatchIndirect`), `groups` не используется. Нужно стадии,
+    /// чьё количество работы известно только GPU: контакты по полям идут по
+    /// РЕАЛЬНОМУ числу пар из счётчика, а не по n·(n−1)/2 (пустые группы
+    /// стоили больше половины стадии).
+    indirect: Option<(*mut c_void, u64)>,
 }
 
 /// Параметры, которые обязаны совпадать с CPU-эталоном.
@@ -750,6 +766,11 @@ pub struct GpuSim {
     sdf_vals: *mut c_void,
     sdf_pairs: *mut c_void,
     sdf_paircnt: *mut c_void,
+    /// `VkDispatchIndirectCommand` для контактов: x — сколько групп запускать
+    /// (= реальное число пар), y = z = 1. Пишется стадией `sdf_contact_cmd`
+    /// из счётчика пар, читается `vkCmdDispatchIndirect`. DEVICE-local: хост
+    /// его не пишет и не читает, поэтому на PCIe в такте не тратим ничего.
+    sdf_cmd: *mut c_void,
     /// ПОСТОЯННАЯ ТАБЛИЦА ЧАСТЕЙ: (слот · PARTS_PER_BODY + часть) · 16 слов.
     /// Габарит и центроид в узлах поля, счётчик узлов, метки (слот, часть).
     /// Заполняется `convex.comp` (режимы PUBLISH/PUBLISH_COUNT) при запекании
@@ -768,6 +789,11 @@ pub struct GpuSim {
     /// Контакты по ПАРАМ ЧАСТЕЙ (по умолчанию). `VF_CONTACT_PARTS=0` — старый
     /// путь по телам: тот же шейдер контакта, но пары строит `sdf_pairs`.
     pub sdf_parts: bool,
+    /// `sdf_contact` запускается ИНДИРЕКТНО по реальному числу пар из
+    /// счётчика (`sdf_contact_cmd` + `vkCmdDispatchIndirect`). `VF_INDIRECT=0`
+    /// — фолбэк на прямой диспатч по n·(n−1)/2 групп: откат без отката кода,
+    /// если на каком-то драйвере индирект окажется дороже.
+    pub sdf_indirect: bool,
     /// Время последнего разложения на устройстве, мс (для отчёта).
     pub last_parts_ms: f32,
     /// Сколько тел реально получили части (счётчик для отчёта).
@@ -972,6 +998,8 @@ impl GpuSim {
             stage: P_PUBLISH as u32,
             buf_off: std::ptr::null(),
             buf_range: std::ptr::null(),
+            indirect: std::ptr::null_mut(),
+            indirect_off: 0,
         };
         unsafe {
             /* Синхронно (wait=1): к первому кадру банк уже дозалит, и кадру
@@ -1121,6 +1149,10 @@ impl GpuSim {
          * Host-visible: читаются по требованию (VF_DEBUG/проба), в такте
          * ничего не стоит — шейдер пишет туда только при переполнении. */
         let sdf_paircnt = mk(SDF_CNT_WORDS * 4, true);
+        /* Команда индиректного диспатча: 3 × u32 (x, y, z) с запасом до 16 Б.
+         * VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT ставит сам vf_buffer_new всем
+         * буферам, поэтому валидатор не ругается на связывание. */
+        let sdf_cmd = mk(16, false);
         /* Таблица частей: host-visible намеренно. Атомиков в ней нет (публикация
          * — одна нить на часть), хост обнуляет только счётчик при заливке поля,
          * а читают её широкий проход пар (две записи на пару) и контакт — на
@@ -1326,6 +1358,7 @@ impl GpuSim {
             sdf_vals,
             sdf_pairs,
             sdf_paircnt,
+            sdf_cmd,
             part_tab,
             part_cnt,
             pb_part,
@@ -1336,6 +1369,10 @@ impl GpuSim {
              * габарита поля и у невыпуклого тела режет перебор. VF_CONTACT_PARTS=0
              * возвращает старый широкий проход по телам для сверки/отката. */
             sdf_parts: !matches!(std::env::var("VF_CONTACT_PARTS").as_deref(), Ok("0")),
+            /* Индирект по реальному числу пар — по умолчанию. VF_INDIRECT=0
+             * возвращает прямой диспатч n(n−1)/2 групп (старое поведение:
+             * 89 % групп выходили пустыми). */
+            sdf_indirect: !matches!(std::env::var("VF_INDIRECT").as_deref(), Ok("0")),
             last_parts_ms: 0.0,
             parts_built: 0,
             parts_stamp: vec![0u64; MAX_BODIES],
@@ -1519,6 +1556,7 @@ impl GpuSim {
     /// остаются сравнимыми со старой схемой.
     fn push_static(&self, steps: &mut Vec<Step>, a: *mut c_void, push: Push, g_body: u32) {
         steps.push(Step {
+            indirect: None,
             pipe: P_STATIC, /* проход 0 — сброс свёрток (см. static_contacts.comp) */
             bufs: vec![self.static_score, self.static_win],
             push,
@@ -1529,18 +1567,21 @@ impl GpuSim {
             return; /* тетов нет — и контактов со статикой нет */
         }
         steps.push(Step {
+            indirect: None,
             pipe: P_STATWORK,
             bufs: vec![a, self.tets, self.span, self.work, self.cand, self.static_score],
             push,
             groups: [g_work, 1, 1],
         });
         steps.push(Step {
+            indirect: None,
             pipe: P_STATTIE,
             bufs: vec![self.span, self.work, self.cand, self.static_score, self.static_win],
             push,
             groups: [g_work, 1, 1],
         });
         steps.push(Step {
+            indirect: None,
             pipe: P_STATEMIT,
             bufs: vec![a, self.tets, self.span, self.static_win, self.list, self.lcount],
             push,
@@ -1736,6 +1777,8 @@ impl GpuSim {
             stage: P_FRAMEREAD as u32,
                     buf_off: std::ptr::null(),
             buf_range: std::ptr::null(),
+            indirect: std::ptr::null_mut(),
+            indirect_off: 0,
 };
         let waits = [VfSemWait {
             stream: VF_STREAM_TICK,
@@ -1922,6 +1965,7 @@ impl GpuSim {
              * окажется за ним. Push — с полным dt (на CPU-этапе было то же). */
             let push_ccd = self.push(dt, g_body);
             steps.push(Step {
+                indirect: None,
                 pipe: P_CCD,
                 bufs: vec![
                     a,
@@ -1949,6 +1993,7 @@ impl GpuSim {
         /* Поза на начало такта: рендер интерполирует от неё, а не от снимка,
          * который CPU раньше читал обратно каждые 50 мс. */
         steps.push(Step {
+            indirect: None,
             pipe: P_SNAPSHOT,
             bufs: vec![a],
             push,
@@ -1956,6 +2001,7 @@ impl GpuSim {
         });
         /* Максимум скорости и число бодрствующих — для CPU вместо чтения тел. */
         steps.push(Step {
+            indirect: None,
             pipe: P_STATS,
             bufs: vec![a, self.stat],
             push,
@@ -1967,12 +2013,14 @@ impl GpuSim {
              * такта меняются, но пересборка пар на каждом куске стоила бы
              * дороже самих контактов. */
             steps.push(Step {
+                indirect: None,
                 pipe: P_BODYAABB,
                 bufs: vec![a, self.tets, self.span, self.baabb, self.sdf_desc],
                 push,
                 groups: [g_body, 1, 1],
             });
             steps.push(Step {
+                indirect: None,
                 pipe: if self.sdf_parts { P_SDFPAIRSP } else { P_SDFPAIRS },
                 bufs: if self.sdf_parts {
                     /* Пары ЧАСТЕЙ: габарит части по занятым узлам уже габарита
@@ -1992,6 +2040,19 @@ impl GpuSim {
                 push,
                 groups: [g_body, 1, 1],
             });
+            if self.sdf_indirect {
+                /* Команда индиректного диспатча контактов: x = РЕАЛЬНОЕ число
+                 * пар из счётчика (его только что заполнил широкий проход),
+                 * y = z = 1. Одна нить, три слова — дешевле, чем 89 % пустых
+                 * групп контакта на сцене из 105 тел. */
+                steps.push(Step {
+                    indirect: None,
+                    pipe: P_SDFCMD,
+                    bufs: vec![self.sdf_paircnt, self.sdf_cmd],
+                    push,
+                    groups: [1, 1, 1],
+                });
+            }
         }
 
         for _group in 0..groups {
@@ -2002,6 +2063,7 @@ impl GpuSim {
             left -= n_steps;
             // контакты — раз на кусок
             steps.push(Step {
+                indirect: None,
                 pipe: P_CLEAR,
                 bufs: vec![self.lcount, self.cellcnt],
                 push,
@@ -2010,8 +2072,16 @@ impl GpuSim {
             self.push_static(&mut steps, a, push, g_body);
             if self.sdf_collide {
                 /* Контакты по полям: пары тел уже лежат в буфере, число пар
-                 * шейдер читает сам — CPU его не знает и не ждёт. */
+                 * шейдер читает сам — CPU его не знает и не ждёт.
+                 * Индирект: групп ровно столько, сколько пар в счётчике;
+                 * прямой путь (VF_INDIRECT=0) запускает n(n−1)/2 групп, и
+                 * почти все они выходят первой проверкой. */
                 steps.push(Step {
+                    indirect: if self.sdf_indirect {
+                        Some((self.sdf_cmd, 0u64))
+                    } else {
+                        None
+                    },
                     pipe: P_SDFCONTACT,
                     bufs: vec![
                         a,
@@ -2029,6 +2099,7 @@ impl GpuSim {
                 });
             } else {
                 steps.push(Step {
+                    indirect: None,
                     pipe: P_SAT,
                     bufs: vec![a, self.tets, self.span, self.pairs, self.list, self.lcount, self.pair_count],
                     push,
@@ -2036,6 +2107,7 @@ impl GpuSim {
                 });
             }
             steps.push(Step {
+                indirect: None,
                 pipe: P_SELECT,
                 bufs: vec![self.list, self.lcount],
                 push,
@@ -2044,6 +2116,7 @@ impl GpuSim {
             /* Энергия удара — по снимку скоростей куска; проход идёт на каждом
              * куске и копит максимум (снаряд долетает не в первом). */
             steps.push(Step {
+                indirect: None,
                 pipe: P_IMPACT,
                 bufs: vec![a, self.list, self.lcount, self.impact, self.impact_ring, self.impact_cnt],
                 push,
@@ -2051,6 +2124,7 @@ impl GpuSim {
             });
 
             steps.push(Step {
+                indirect: None,
                 pipe: P_DEP,
                 bufs: vec![a, self.list, self.lcount],
                 push,
@@ -2059,6 +2133,7 @@ impl GpuSim {
             // подшаги внутри куска — по тому же списку контактов
             for _ in 0..n_steps {
                 steps.push(Step {
+                    indirect: None,
                     pipe: P_INTEGRATE,
                     bufs: vec![a],
                     push,
@@ -2067,12 +2142,14 @@ impl GpuSim {
                 for it in 0..iterations {
                     let (src, dst) = if it % 2 == 0 { (a, b) } else { (b, a) };
                     steps.push(Step {
+                        indirect: None,
                         pipe: P_SOLVE_CONTACTS,
                         bufs: vec![src, self.list, self.lcount, self.imp],
                         push,
                         groups: [((self.n * CAP) as u32 + WG - 1) / WG, 1, 1],
                     });
                     steps.push(Step {
+                        indirect: None,
                         pipe: P_SOLVE_APPLY,
                         bufs: vec![src, self.lcount, self.imp, dst],
                         push,
@@ -2080,6 +2157,7 @@ impl GpuSim {
                     });
                 }
                 steps.push(Step {
+                    indirect: None,
                     pipe: P_POS,
                     bufs: vec![a],
                     push,
@@ -2089,6 +2167,7 @@ impl GpuSim {
         }
         if !self.skip_sleep {
             steps.push(Step {
+                indirect: None,
                 pipe: P_SLEEP,
                 bufs: vec![a],
                 push,
@@ -2126,6 +2205,7 @@ impl GpuSim {
             };
             old_label = label;
             steps.push(Step {
+                indirect: None,
                 pipe: P_PUBLISH,
                 bufs: vec![a, self.bank[bank]],
                 push,
@@ -2167,6 +2247,17 @@ impl GpuSim {
                 },
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
+                /* Индирект: число групп читает ГПУ по Step::indirect (стадия
+                 * контактов получает его из счётчика пар). Остальные шаги —
+                 * прямой диспатч, как раньше. */
+                indirect: match s.indirect {
+                    Some((buf, _)) => buf,
+                    None => std::ptr::null_mut(),
+                },
+                indirect_off: match s.indirect {
+                    Some((_, off)) => off,
+                    None => 0,
+                },
 })
             .collect();
         let wait_ptr = if waits.is_empty() { std::ptr::null() } else { waits.as_ptr() };
@@ -2233,6 +2324,7 @@ impl GpuSim {
 
         for _ in 0..substeps {
             steps.push(Step {
+                indirect: None,
                 pipe: P_INTEGRATE,
                 bufs: vec![a],
                 push,
@@ -2240,6 +2332,7 @@ impl GpuSim {
             });
             if !external_contacts {
             steps.push(Step {
+                indirect: None,
                 pipe: P_CLEAR,
                 bufs: vec![self.lcount, self.cellcnt],
                 push,
@@ -2248,6 +2341,7 @@ impl GpuSim {
             }
             if !external_contacts {
             steps.push(Step {
+                indirect: None,
                 pipe: P_COUNT,
                 bufs: vec![a, self.cellcnt],
                 push,
@@ -2256,6 +2350,7 @@ impl GpuSim {
             }
             if !external_contacts {
             steps.push(Step {
+                indirect: None,
                 pipe: P_SCAN,
                 bufs: vec![self.cellcnt, self.starts, self.cursor],
                 push,
@@ -2264,6 +2359,7 @@ impl GpuSim {
             }
             if !external_contacts {
             steps.push(Step {
+                indirect: None,
                 pipe: P_FILL,
                 bufs: vec![a, self.cursor, self.starts, self.cbody],
                 push,
@@ -2275,6 +2371,7 @@ impl GpuSim {
             }
             if !external_contacts {
                 steps.push(Step {
+                    indirect: None,
                     pipe: P_BROAD,
                     bufs: vec![a, self.starts, self.cbody, self.list, self.lcount],
                     push,
@@ -2295,12 +2392,14 @@ impl GpuSim {
                 if by_contacts {
                     // A: по точкам контакта (одинаковая работа), B: по телам (сумма)
                     steps.push(Step {
+                        indirect: None,
                         pipe: P_SOLVE_CONTACTS,
                         bufs: vec![src, self.list, self.lcount, self.imp],
                         push,
                         groups: [g_contacts, 1, 1],
                     });
                     steps.push(Step {
+                        indirect: None,
                         pipe: P_SOLVE_APPLY,
                         bufs: vec![src, self.lcount, self.imp, dst],
                         push,
@@ -2308,6 +2407,7 @@ impl GpuSim {
                     });
                 } else {
                     steps.push(Step {
+                        indirect: None,
                         pipe: P_SOLVE,
                         bufs: vec![src, self.list, self.lcount, dst],
                         push,
@@ -2317,6 +2417,7 @@ impl GpuSim {
             }
             if !self.skip_sleep {
                 steps.push(Step {
+                    indirect: None,
                     pipe: P_SLEEP,
                     bufs: vec![a],
                     push,
@@ -2324,6 +2425,7 @@ impl GpuSim {
                 });
             }
             steps.push(Step {
+                indirect: None,
                 pipe: P_POS,
                 bufs: vec![a],
                 push,
@@ -2358,6 +2460,17 @@ impl GpuSim {
                 },
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
+                /* Индирект: число групп читает ГПУ по Step::indirect (стадия
+                 * контактов получает его из счётчика пар). Остальные шаги —
+                 * прямой диспатч, как раньше. */
+                indirect: match s.indirect {
+                    Some((buf, _)) => buf,
+                    None => std::ptr::null_mut(),
+                },
+                indirect_off: match s.indirect {
+                    Some((_, off)) => off,
+                    None => 0,
+                },
 })
             .collect();
         unsafe { check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "vf_run") };
@@ -2743,6 +2856,8 @@ impl GpuSim {
             stage: P_SHARDFIELD as u32,
                     buf_off: std::ptr::null(),
             buf_range: std::ptr::null(),
+            indirect: std::ptr::null_mut(),
+            indirect_off: 0,
 };
         unsafe {
             check_status(vf_run(self.ctx, &mut d, 1), "shard_scan");
@@ -2896,6 +3011,8 @@ impl GpuSim {
             stage: P_SHARDFIELD as u32,
                     buf_off: std::ptr::null(),
             buf_range: std::ptr::null(),
+            indirect: std::ptr::null_mut(),
+            indirect_off: 0,
 };
         unsafe {
             check_status(vf_run(self.ctx, &mut d2, 1), "shard_bake");
@@ -3184,6 +3301,9 @@ impl GpuSim {
                 stage: P_MESH as u32,
                 buf_off: &offs_all[k] as *const [u64; 5] as *const u64,
                 buf_range: &lens_all[k] as *const [u64; 5] as *const u64,
+                /* Окна дескриптора + прямой диспатч. */
+                indirect: std::ptr::null_mut(),
+                indirect_off: 0,
             })
             .collect();
         unsafe {
@@ -3595,6 +3715,9 @@ impl GpuSim {
                     stage: P_CONVEX as u32,
                     buf_off: &offs_all[k] as *const [u64; 8] as *const u64,
                     buf_range: &lens_all[k] as *const [u64; 8] as *const u64,
+                    /* Окна дескриптора + прямой диспатч. */
+                    indirect: std::ptr::null_mut(),
+                    indirect_off: 0,
                 });
             }
             self.parts_stamp[slot] = stamp;
@@ -3709,6 +3832,7 @@ impl GpuSim {
         let g_body = ((self.n as u32) + WG - 1) / WG;
         let push = self.push(1.0 / 60.0, g_body);
         let mut steps = vec![Step {
+            indirect: None,
             pipe: P_TETKEY,
             bufs: vec![self.bodies[0], self.tets, self.span, self.tetcnt],
             push,
@@ -3739,6 +3863,17 @@ impl GpuSim {
                 },
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
+                /* Индирект: число групп читает ГПУ по Step::indirect (стадия
+                 * контактов получает его из счётчика пар). Остальные шаги —
+                 * прямой диспатч, как раньше. */
+                indirect: match s.indirect {
+                    Some((buf, _)) => buf,
+                    None => std::ptr::null_mut(),
+                },
+                indirect_off: match s.indirect {
+                    Some((_, off)) => off,
+                    None => 0,
+                },
 })
             .collect();
         unsafe {
@@ -3769,12 +3904,14 @@ impl GpuSim {
         let g_cells = ((self.ncells as u32) + WG - 1) / WG;
         let mut steps = vec![
             Step {
+                indirect: None,
                 pipe: P_BODYAABB,
                 bufs: vec![self.bodies[0], self.tets, self.span, self.baabb, self.sdf_desc],
                 push,
                 groups: [g_body, 1, 1],
             },
             Step {
+                indirect: None,
                 pipe: P_TETKEY,
                 bufs: vec![self.bodies[0], self.tets, self.span, self.tetcnt],
                 push,
@@ -3784,6 +3921,7 @@ impl GpuSim {
             steps.extend(self.scan_steps(push));
             steps.extend(vec![
             Step {
+                indirect: None,
                 pipe: P_TETFILL,
                 bufs: vec![
                     self.bodies[0],
@@ -3826,6 +3964,17 @@ impl GpuSim {
                 },
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
+                /* Индирект: число групп читает ГПУ по Step::indirect (стадия
+                 * контактов получает его из счётчика пар). Остальные шаги —
+                 * прямой диспатч, как раньше. */
+                indirect: match s.indirect {
+                    Some((buf, _)) => buf,
+                    None => std::ptr::null_mut(),
+                },
+                indirect_off: match s.indirect {
+                    Some((_, off)) => off,
+                    None => 0,
+                },
 })
             .collect();
         unsafe {
@@ -3863,6 +4012,8 @@ impl GpuSim {
                     stage: s.pipe as u32,
                                     buf_off: std::ptr::null(),
                     buf_range: std::ptr::null(),
+                    indirect: std::ptr::null_mut(),
+                    indirect_off: 0,
 })
                 .collect();
             unsafe {
@@ -3946,12 +4097,14 @@ impl GpuSim {
         let g_cells = ((self.ncells as u32) + WG - 1) / WG;
         let mut steps = vec![
             Step {
+                indirect: None,
                 pipe: P_BODYAABB,
                 bufs: vec![self.bodies[0], self.tets, self.span, self.baabb, self.sdf_desc],
                 push,
                 groups: [g_body, 1, 1],
             },
             Step {
+                indirect: None,
                 pipe: P_TETKEY,
                 bufs: vec![self.bodies[0], self.tets, self.span, self.tetcnt],
                 push,
@@ -3960,6 +4113,7 @@ impl GpuSim {
         ];
         steps.extend(self.scan_steps(push));
         steps.push(Step {
+            indirect: None,
             pipe: P_TETFILL,
             /* Номер ячейки каждой записи (cellid) пишется здесь же — проход
              * пар читает его одним обращением вместо бинарного поиска по
@@ -3979,6 +4133,7 @@ impl GpuSim {
             groups: [g_body, 1, 1],
         });
         steps.push(Step {
+            indirect: None,
             pipe: if self.flat_pairs { P_TETPAIRSFLAT } else { P_TETPAIRS },
             /* flat читает ещё и номер ячейки записи (9 буферов), старое
              * крыло VF_PAIRGEN=cell / VF_PAIRS_OLD=1 — без него (8). Раскладку
@@ -4048,6 +4203,17 @@ impl GpuSim {
                 },
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
+                /* Индирект: число групп читает ГПУ по Step::indirect (стадия
+                 * контактов получает его из счётчика пар). Остальные шаги —
+                 * прямой диспатч, как раньше. */
+                indirect: match s.indirect {
+                    Some((buf, _)) => buf,
+                    None => std::ptr::null_mut(),
+                },
+                indirect_off: match s.indirect {
+                    Some((_, off)) => off,
+                    None => 0,
+                },
 })
             .collect();
         let t0 = std::time::Instant::now();
@@ -4202,6 +4368,7 @@ impl GpuSim {
         let push = self.push(1.0 / 60.0, 1);
         let groups = ((self.n_pairs as u32 + 63) / 64).max(1);
         let mut steps = vec![Step {
+            indirect: None,
             pipe: P_SAT,
             bufs: vec![
                 self.bodies[0],
@@ -4229,6 +4396,17 @@ impl GpuSim {
                 stage: s.pipe as u32,
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
+                /* Индирект: число групп читает ГПУ по Step::indirect (стадия
+                 * контактов получает его из счётчика пар). Остальные шаги —
+                 * прямой диспатч, как раньше. */
+                indirect: match s.indirect {
+                    Some((buf, _)) => buf,
+                    None => std::ptr::null_mut(),
+                },
+                indirect_off: match s.indirect {
+                    Some((_, off)) => off,
+                    None => 0,
+                },
 })
             .collect();
         unsafe {
@@ -4310,6 +4488,7 @@ impl GpuSim {
     fn scan_steps(&self, push: Push) -> Vec<Step> {
         if !self.par_scan {
             return vec![Step {
+                indirect: None,
                 pipe: P_TETSCAN,
                 bufs: vec![self.tetcnt, self.tetstart, self.tetcursor],
                 push,
@@ -4319,18 +4498,21 @@ impl GpuSim {
         let g = ((self.ncells as u32) + SCAN_BLOCK as u32 - 1) / SCAN_BLOCK as u32;
         vec![
             Step {
+                indirect: None,
                 pipe: P_TETBLOCKSUM,
                 bufs: vec![self.tetcnt, self.tetsums],
                 push,
                 groups: [g, 1, 1],
             },
             Step {
+                indirect: None,
                 pipe: P_TETBLOCKPREF,
                 bufs: vec![self.tetsums, self.tetstart],
                 push,
                 groups: [1, 1, 1],
             },
             Step {
+                indirect: None,
                 pipe: P_TETSCANP,
                 bufs: vec![self.tetcnt, self.tetsums, self.tetstart, self.tetcursor],
                 push,
@@ -4397,6 +4579,8 @@ impl GpuSim {
             stage: P_BODYINIT as u32,
                     buf_off: std::ptr::null(),
             buf_range: std::ptr::null(),
+            indirect: std::ptr::null_mut(),
+            indirect_off: 0,
 };
         unsafe {
             check_status(vf_run(self.ctx, &mut d, 1), "write_slots");
@@ -4568,6 +4752,17 @@ impl Drop for GpuSim {
                 self.draw,
                 self.bank[0],
                 self.bank[1],
+                /* Таблица частей и рабочие буферы разложения, а также команда
+                 * индиректного диспатча контактов (`sdf_cmd`): без них
+                 * валидация считает утечку при vkDestroyDevice
+                 * (VUID-vkDestroyDevice-device-05137 — 7 буферов и их память). */
+                self.part_tab,
+                self.part_cnt,
+                self.pb_part,
+                self.pb_meta,
+                self.pb_glob,
+                self.pb_list,
+                self.sdf_cmd,
             ] {
                 vf_buffer_free(self.ctx, b);
             }
@@ -4661,6 +4856,8 @@ impl GpuSim {
             stage: P_SDFFILL as u32,
                     buf_off: std::ptr::null(),
             buf_range: std::ptr::null(),
+            indirect: std::ptr::null_mut(),
+            indirect_off: 0,
 }];
         unsafe {
             check_status(vf_run(self.ctx, ds.as_mut_ptr(), 1), "sdf_fill");
@@ -5080,6 +5277,9 @@ impl GpuSim {
                 stage: P_COMPONENTS as u32,
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
+                /* Прямой диспатч: групп ровно `groups`. */
+                indirect: std::ptr::null_mut(),
+                indirect_off: 0,
 })
             .collect();
         unsafe {
@@ -5253,6 +5453,9 @@ impl GpuSim {
                 stage: P_CONVEX as u32,
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
+                /* Прямой диспатч: групп ровно `groups`. */
+                indirect: std::ptr::null_mut(),
+                indirect_off: 0,
 });
         };
         let maxp = crate::convex::MAX_PARTS as u32;
@@ -5353,6 +5556,8 @@ impl GpuSim {
                 stage: P_CONVEX as u32,
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
+                indirect: std::ptr::null_mut(),
+                indirect_off: 0,
 };
             unsafe {
                 check_status(vf_run(ctx, &mut d, 1), "convex: labels");
@@ -5488,6 +5693,30 @@ mod shader_caps {
                 "{f}: пропал кламп записи пар по MAX_SDF_PAIRS"
             );
         }
+    }
+
+    /// Стадия `sdf_contact_cmd` задаёт число групп ИНДИРЕКТНОГО диспатча
+    /// контактов. Кламп обязателен: счётчик пар растёт и сверх того, что
+    /// записано в буфер (пары частей за `n·(n−1)/2` не пишутся, а счётчик
+    /// считается), так что `pcnt[0]` — это НЕ «сколько пар лежит в буфере».
+    /// Без клампа `vkCmdDispatchIndirect` запустит группу на «паре», которой
+    /// нет, и контакт прочитает мусор из прошлых тактов. Второй потолок —
+    /// `maxComputeWorkGroupCount[0]`: выше 65535 диспатч невалиден по спеке.
+    #[test]
+    fn sdf_cmd_shader_clamps_group_count() {
+        let f = "sdf_contact_cmd.comp";
+        let text = std::fs::read_to_string(shader_dir().join(f)).unwrap();
+        assert!(text.contains("SDF_PAIRS"), "{f}: не читает число пар из счётчика");
+        assert!(
+            text.contains("MAX_SDF_PAIRS"),
+            "{f}: нет клампа по MAX_SDF_PAIRS — запустит группы по парам, которых нет в буфере"
+        );
+        assert!(
+            text.contains("MAX_GROUPS_X"),
+            "{f}: нет клампа по maxComputeWorkGroupCount[0]"
+        );
+        assert!(text.contains("cmd[1] = 1u"), "{f}: y обязан быть 1");
+        assert!(text.contains("cmd[2] = 1u"), "{f}: z обязан быть 1");
     }
 
     /// Счётчики дропа обязаны помещаться в свои буферы и не залезать на

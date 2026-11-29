@@ -44,6 +44,16 @@ typedef struct {
      * `buf_off[i]` обязан быть кратен minStorageBufferOffsetAlignment. */
     const uint64_t *buf_off;
     const uint64_t *buf_range;
+    /* ИНДИРЕКТНЫЙ ДИСПАТЧ. Не NULL — число групп читается из памяти
+     * устройства (`VkDispatchIndirectCommand`: x — группы, y = z = 1), а
+     * `groups` не используется вовсе. Так стадия, чьё количество работы
+     * знает только GPU (число пар в счётчике), не запускает пустые группы.
+     * Буфер обязан иметь VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT (его ставит
+     * vf_buffer_new) и быть записан ДО этого диспатча — барьер между
+     * писателем и чтением команды вставляет само ядро (см. submit).
+     * `indirect_off` — смещение в байтах, кратно 4. */
+    vf_buffer *indirect;
+    uint64_t indirect_off;
 } vf_dispatch;
 
 vf_status vf_init(vf_ctx **out);

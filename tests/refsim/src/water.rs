@@ -230,8 +230,11 @@ impl WaterSim {
                 push_bytes: 48,
                 groups: s.groups,
                 stage: s.pipe as u32,
-                            buf_off: std::ptr::null(),
+                buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
+                /* Вода — прямой диспатч, индирект не нужен. */
+                indirect: std::ptr::null_mut(),
+                indirect_off: 0,
 })
             .collect();
         unsafe {
