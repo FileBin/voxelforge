@@ -3126,3 +3126,153 @@ mod parts_tests {
     }
 }
 
+
+#[cfg(test)]
+mod split_loop_tests {
+    //! Инварианты раскола, на которых держится «деление один раз»:
+    //! • поле осколка печётся только из СВОЕЙ компоненты (`mask_field`);
+    //! • компоненты без тетов в поле не остаются (`drop_massless_parts`);
+    //! • теты не теряются, когда раскладок больше, чем слотов (`fold_overflow`);
+    //! • бокс под-раскладки — по её тетам, а не по всей ячейке Вороного.
+    use super::*;
+    use crate::field::NodeField;
+
+    /// Поле из ДВУХ раздельных кусков вдоль X: узлы 1..=3 и 11..=13 заняты
+    /// (щель 7 узлов — шире запаса бокса в 4 узла), между ними пусто со
+    /// значением +0.02 (отличным от «погашенного» +4·шаг — так видно, что
+    /// пустые узлы маска не трогает).
+    fn two_blocks() -> NodeField {
+        let step = crate::tet::node_step(0);
+        let dims = [15usize, 3, 3];
+        let mut val = vec![0.02f32; dims[0] * dims[1] * dims[2]];
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    if (1..=3).contains(&x) || (11..=13).contains(&x) {
+                        val[(z * dims[1] + y) * dims[0] + x] = -0.05;
+                    }
+                }
+            }
+        }
+        NodeField {
+            lo: [0, 0, 0],
+            dims,
+            val,
+            step,
+        }
+    }
+
+    fn tet_near(x: i32) -> Tet {
+        Tet {
+            level: 0,
+            v: [(x, 1, 1), (x + 1, 1, 1), (x, 2, 1), (x, 1, 2)],
+        }
+    }
+
+    #[test]
+    fn mask_field_keeps_only_own_component() {
+        let f = two_blocks();
+        let lab = crate::parts::label_field(&f, crate::parts::DEFAULT_ERODE);
+        assert_eq!(lab.count(), 2, "поле из двух кусков должно дать 2 компоненты");
+        // метка узла 2 и узла 8
+        let a = lab.at(&f, [2, 1, 1]);
+        let b = lab.at(&f, [12, 1, 1]);
+        assert_ne!(a, b);
+        let m = mask_field(&f, &lab, a);
+        assert!(m.at([2, 1, 1]) < 0.0, "своя компонента обязана остаться");
+        assert!(m.at([12, 1, 1]) > 0.0, "чужая компонента должна быть погашена");
+        // пустые узлы не трогаем: иначе сдвинулась бы изоповерхность
+        assert_eq!(m.at([7, 1, 1]), 0.02);
+        // и суммарный объём поля не вырос
+        assert_eq!(m.val.len(), f.val.len());
+    }
+
+    #[test]
+    fn drop_massless_parts_removes_phantom_component() {
+        let mut f = two_blocks();
+        let tets = vec![tet_near(2), tet_near(3)];
+        // до правки: 2 компоненты, теты только в первой
+        assert_eq!(
+            crate::parts::label_field(&f, crate::parts::DEFAULT_ERODE).count(),
+            2
+        );
+        let (changed, kept) = drop_massless_parts(&mut f, &tets);
+        assert!(changed, "фантомная компонента обязана гаситься");
+        assert_eq!(kept, 1, "компонента с тетами одна");
+        assert!(
+            f.at([12, 1, 1]) > 0.0,
+            "узел фантомной компоненты должен стать пустым"
+        );
+        assert!(f.at([2, 1, 1]) < 0.0, "своя компонента не тронута");
+        assert_eq!(
+            crate::parts::label_field(&f, crate::parts::DEFAULT_ERODE).count(),
+            1,
+            "после гашения фантома поле односвязное"
+        );
+    }
+
+    #[test]
+    fn drop_massless_parts_keeps_both_real_pieces() {
+        let mut f = two_blocks();
+        // теты есть в ОБОИХ кусках — это настоящее двухчастное тело
+        let tets = vec![tet_near(2), tet_near(11)];
+        let (changed, kept) = drop_massless_parts(&mut f, &tets);
+        assert!(!changed, "гасить нечего: у обеих компонент есть масса");
+        assert_eq!(kept, 2);
+    }
+
+    fn bake(tets: Vec<Tet>, x: f32) -> crate::tet::ShardBake {
+        let vol: f32 = tets.iter().map(|t| t.volume()).sum();
+        crate::tet::ShardBake {
+            tets,
+            lo: [0; 3],
+            dims: [15, 3, 3],
+            step: crate::tet::node_step(0),
+            planes: Vec::new(),
+            volume: vol,
+            centroid: [x, 1.5, 1.5],
+        }
+    }
+
+    #[test]
+    fn fold_overflow_keeps_all_tets() {
+        let f = two_blocks();
+        let mut bakes = vec![bake(vec![tet_near(1)], 1.0), bake(vec![tet_near(2)], 2.0), bake(vec![tet_near(3)], 3.0)];
+        let vol: f32 = bakes.iter().map(|b| b.volume).sum();
+        let n_tets: usize = bakes.iter().map(|b| b.tets.len()).sum();
+        let mut from_parts = vec![true, true, true];
+        let mut own_label = vec![Some(0), Some(0), Some(0)];
+        fold_overflow(&f, &mut bakes, &mut from_parts, &mut own_label, 2);
+        assert_eq!(bakes.len(), 2, "раскладок не больше, чем слотов");
+        assert_eq!(
+            bakes.iter().map(|b| b.tets.len()).sum::<usize>(),
+            n_tets,
+            "теты хвоста обязаны переехать, а не потеряться"
+        );
+        let vol2: f32 = bakes.iter().map(|b| b.volume).sum();
+        assert!((vol - vol2).abs() < 1e-9, "объём частей = объём родителя");
+        assert!(own_label.iter().any(|l| l.is_none()), "слитая раскладка не маскируется");
+    }
+
+    #[test]
+    fn shard_box_covers_only_own_tets() {
+        let f = two_blocks();
+        // осколок в левом куске: бокс — его габарит плюс 4 узла, и до второго
+        // куска (узлы 7..=9) он не дотягивается
+        let tets = vec![tet_near(1)];
+        let (lo, dims, step) = shard_box_for_tets(&f, &[], &tets).expect("бокс считается");
+        /* границы бокса в УЗЛАХ ПОЛЯ РОДИТЕЛЯ: у бокса свой шаг (может быть
+         * мельче), поэтому метры переводим обратно в узлы родителя */
+        assert!(step > 0.0, "шаг бокса обязан быть положительным");
+        let k = step / f.step;
+        let (x0, x1) = (lo[0] as f32 * k, (lo[0] as f32 + dims[0] as f32) * k);
+        assert!(x0 >= 0.0, "бокс не уходит левее поля");
+        assert!(
+            x1 <= 9.0,
+            "бокс не должен дотягиваться до второго куска поля (x1 в узлах {x1})"
+        );
+        assert!(x1 >= 5.0, "запас 4 узла вокруг своих тетов обязан быть");
+        // и сам тет попадает внутрь
+        assert!(x0 <= 1.0 && x1 >= 4.0);
+    }
+}
