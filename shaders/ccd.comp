@@ -24,9 +24,12 @@
  *     равномерный проход (48 проб);
  *   * бисекция найденного отрезка до 1e-3 шага, но не больше 12 итераций.
  *
- * Пара и оба её тела достаются ОДНОМУ претенденту (буфер claims, atomicCompSwap):
- * иначе два тела, летящих навстречу, применили бы импульс дважды, а два разных
- * удара в одно тело потеряли бы один из импульсов.
+ * ПАРА ОБРАБАТЫВАЕТСЯ ОДИН РАЗ — в группе ЛЕТЯЩЕГО тела (быстрейшего из двух):
+ * иначе два тела, летящих навстречу, применили бы импульс дважды. Но «одна
+ * пара на тело за такт» больше НЕ действует: префильтр развёрнутого пути
+ * собирает ВСЕХ кандидатов тела, и попадания применяются по порядку первого
+ * касания s (ближнее первым), до MAX_HITS за такт. Прежний atomicCompSwap
+ * «тело занято — выходим» отбрасывал все прочие пары и в куче терял 9 из 10.
  */
 
 layout(local_size_x = 64) in;
@@ -41,6 +44,13 @@ const uint TRACE_STEPS = 64u;
 const uint SCAN_STEPS = 48u;
 const uint MAX_BISECT = 12u;
 const float T_TOL = 1e-3;
+/* КАНДИДАТОВ на тело за такт (префильтр развёрнутого пути) и РЕШЕНИЙ на тело
+ * за такт. Кандидаты — потолок списка в разделяемой памяти: у 512 тел пар
+ * больше, но в путь одного такта физически попадает единицы. Решений — 8:
+ * шар гасит скорость о первый-второй осколок, остальные получают остаток
+ * импульса; больше 8 в такт не даёт ничего, кроме цены. */
+const uint MAX_CAND = 32u;
+const uint MAX_HITS = 8u;
 /* Слов под претензии пар: таблица `тело × тело`, поэтому ёмкость тел входит
  * в САМ индекс (`ia * MAX_BODIES + ib`). Раньше здесь стояло 64 (64*64 = 4096
  * слов), а индекс строился как `ia * 64 + ib` при ёмкости тел 512: у сцены с
@@ -68,6 +78,11 @@ layout(std430, set = 0, binding = 5) buffer Claims { uint claim[]; };
 shared vec4 s_probe[PROBES];   /* xyz — точка в системе тела, w — глубина м */
 shared vec4 s_pt[64];          /* мир: точка минимума зазора (w — зазор) */
 shared float s_val[8];
+shared uint s_cand[MAX_CAND];  /* индексы тел-кандидатов (префильтр пути) */
+shared float s_cdist[MAX_CAND];/* минимальный зазор до копии пути, м (для отсева
+                                * при переполнении списка: держим БЛИЖНИЕ) */
+shared vec4 s_hit[MAX_CAND];   /* x — s первого касания, y — зазор, z — тело */
+shared vec4 s_wp[MAX_CAND];    /* точка мира, где зазор минимален */
 
 vec3 qrot(vec4 q, vec3 v) {
     vec3 u = q.yzw;
@@ -341,6 +356,116 @@ void resolve(Body me, Body other, uint i, uint j, SdfDesc dj, float hi_s, vec3 w
     }
 }
 
+/* КАНДИДАТЫ: тела, чьё поле пересекает РАЗВЁРНУТЫЙ ПУТЬ тела `me`.
+ *
+ * Это только ПРЕФИЛЬТР — он отбирает, с кем тело в принципе может столкнуться
+ * за такт, и ничего больше не решает. Само касание по-прежнему считает
+ * deepest/бисекция по паре; сэмплы пути в решении не участвуют.
+ *
+ * Путь представляется цепочкой КОПИЙ тела, соседние копии отстоят не больше
+ * чем на ПОЛОВИНУ СОБСТВЕННОЙ толщины `me` (`thick_of` — минимальный полуразмер
+ * габарита поля). Шаг берётся от ЛЕТЯЩЕГО тела, а не от цели: префильтр
+ * консервативен по движущемуся, уточнять его по толщине осколка не нужно.
+ * Копии идут по ОТНОСИТЕЛЬНОМУ пути, поэтому движение цели учтено: на доле s
+ * оба тела стоят в своей позе s. Пересечение — по сферам габаритов (радиус =
+ * сумма полуразмеров + 5 см): это дешёвая и заведомо НЕдоотсеивающая проверка
+ * (сферы покрывают весь отрезок пути, щелей между копиями нет).
+ *
+ * `threat` — в меня летит тело БЫСТРЕЕ меня (по тому же порогу пары): вести
+ * пары буду не я, а оно. Иначе две группы писали бы одно тело за такт.
+ * Порог пары остался прежним (относительное смещение против K·min(толщин)):
+ * он не про выборку, а про «стоит ли вообще включать continuous». */
+uint gather(Body me, uint i, uint nbody, float half_i, float th_i, out bool threat) {
+    uint cnt = 0u;
+    threat = false;
+    float mi = dot(me.vel_m.xyz, me.vel_m.xyz);
+    float step = max(0.5 * th_i, 1e-4);
+    for (uint j = 0u; j < nbody; j++) {
+        if (j == i) continue;
+        SdfDesc dj = descs[j];
+        if (node_count(dj) == 0u) continue;
+        float half_j = half_of(dj);
+        float th_j = thick_of(dj);
+        if (half_j <= 0.0 || th_j <= 0.0) continue;
+        Body other = b[j];
+        if (other.misc.y > 0.5 && me.misc.y > 0.5) continue;
+        float rmove = length(other.vel_m.xyz - me.vel_m.xyz) * pc.prm0.x;
+        if (rmove <= CCD_GATE_K * min(th_i, th_j)) continue;
+        /* В МЕНЯ ЛЕТИТ ТО, ЧТО БЫСТРЕЕ: пары веду не я. Порог — тот же, что у
+         * пары, и описание окрестности нарочно ШИРЕ отбора кандидатов
+         * (1.5·(a+b)+5 см против a+b+5 см): так «я вижу угрозу» заведомо
+         * накрывает «он видит меня кандидатом», иначе две группы писали бы
+         * одно тело за такт (потерянный импульс). */
+        float mj = dot(other.vel_m.xyz, other.vel_m.xyz);
+        bool faster = mj > mi + 1e-6 || (abs(mj - mi) <= 1e-6 && j < i);
+        /* Цепочка копий: потолок 64 — это 64 шага по половине своей толщины,
+         * то есть путь длиной 32 толщины за такт (у шара r=0.14 — 4.5 м). */
+        uint n = uint(clamp(ceil(rmove / step), 1.0, 64.0));
+        float dmin = 1e30;
+        for (uint k = 0u; k <= n; k++) {
+            float s = float(k) / float(n);
+            vec3 cp = me.pos_r.xyz + me.vel_m.xyz * (pc.prm0.x * s);
+            vec3 op = other.pos_r.xyz + other.vel_m.xyz * (pc.prm0.x * s);
+            dmin = min(dmin, distance(cp, op));
+        }
+        if (faster && dmin <= (half_i + half_j) * 1.5 + 0.05) threat = true;
+        if (dmin > half_i + half_j + 0.05) continue;
+        if (cnt < MAX_CAND) {
+            s_cand[cnt] = j;
+            s_cdist[cnt] = dmin;
+            cnt++;
+        } else {
+            /* Список полон: держим БЛИЖНИЕ к пути, а не первые по индексу. */
+            uint worst = 0u;
+            for (uint k = 1u; k < MAX_CAND; k++) {
+                if (s_cdist[k] > s_cdist[worst]) worst = k;
+            }
+            if (dmin < s_cdist[worst]) {
+                s_cand[worst] = j;
+                s_cdist[worst] = dmin;
+            }
+        }
+    }
+    return cnt;
+}
+
+/* РЕШЕНИЯ — В ПОРЯДКЕ ПЕРВОГО КАСАНИЯ (ближнее первым).
+ * Раньше пара доставалась одному претенденту через atomicCompSwap, и это
+ * отбрасывало ВСЕ прочие пары тела за такт: в куче шар решал 1 пару из 10–20.
+ * Теперь попадания собираются по всем кандидатам, сортируются по s и
+ * применяются по одному; resolve() на каждом шаге заново читает b[], поэтому
+ * второй удар считается уже по ПОГАШЕННОЙ скорости первого — шар бьёт ближний
+ * осколок и только остатком импульса достаёт дальние.
+ * Только поток 0, без барьеров: все прочие потоки группы уже вышли бы из
+ * цикла, если бы он содержал барьер. */
+void resolve_chain(uint i, uint nhit) {
+    for (uint a = 1u; a < nhit; a++) {
+        vec4 h = s_hit[a];
+        vec4 p = s_wp[a];
+        uint k = a;
+        while (k > 0u && s_hit[k - 1u].x > h.x) {
+            s_hit[k] = s_hit[k - 1u];
+            s_wp[k] = s_wp[k - 1u];
+            k--;
+        }
+        s_hit[k] = h;
+        s_wp[k] = p;
+    }
+    /* ПУТЬ СЧИТАЕТСЯ ОТ ПОЗЫ КАЖДОГО ПРЕДЫДУЩЕГО КАСАНИЯ, а не от начала
+     * такта: resolve() сам прибавляет `a.vel · dt · s` к ТЕКУЩЕЙ позе b[i], и
+     * абсолютный s на каждом шаге увёз бы тело вперёд на сумму s — шар
+     * «телепортировался» на 4 м за такт (замерено). Поэтому в resolve уходит
+     * доля пути ОТ ПРОШЛОГО КАСАНИЯ (s_k − s_{k−1}), а поза основания — та,
+     * что resolve записал в b[i] на прошлом шаге. Сам resolve не тронут. */
+    float s_prev = 0.0;
+    for (uint k = 0u; k < nhit; k++) {
+        uint j = uint(s_hit[k].z + 0.5);
+        float ds = max(s_hit[k].x - s_prev, 1e-5);
+        resolve(b[i], b[j], i, j, descs[j], ds, s_wp[k].xyz, s_hit[k].y);
+        s_prev = s_hit[k].x;
+    }
+}
+
 void main() {
     uint i = gl_WorkGroupID.x;
     uint nbody = uint(pc.grid.w);
@@ -352,10 +477,9 @@ void main() {
     uint ni = node_count(di);
     if (ni == 0u) return;
     Body me = b[i];
-    /* СПЯЩЕЕ ТЕЛО НЕ ИСКЛЮЧАЕТСЯ: пару владеет тело с МЕНЬШИМ полем (см. отбор
-     * пар ниже), а у покоящегося мелкого осколка поле меньше, чем у шара, —
-     * значит именно он «пробное» тело, и ранний выход по сну выключал CCD для
-     * самого частого случая. Сон проверяется ПО ПАРЕ (оба спят — пропуск). */
+    /* СПЯЩЕЕ ТЕЛО НЕ ИСКЛЮЧАЕТСЯ: пары ведёт ЛЕТЯЩЕЕ тело (быстрейшее), а в
+     * кучу летит как раз бодрствующий шар, тогда как осколки уже спят. Сон
+     * проверяется ПО ПАРЕ (оба спят — пропуск). */
     float half_i = half_of(di);
     float th_i = thick_of(di);
     if (half_i <= 0.0 || th_i <= 0.0) return;
@@ -371,69 +495,36 @@ void main() {
      * скоростях. Стоимость отмены: O(n) проверка поз/скоростей на тело, пробные
      * точки по-прежнему строятся ТОЛЬКО когда нашлась годная пара. */
 
-    /* --- есть ли вообще пара, которую стоит считать ------------------------
-     * Дешёвая проверка ДО сборки пробных точек: она зависит только от поз и
-     * скоростей, поля не касается. Нет пары — работа группы нулевая. */
+    /* --- ПРЕФИЛЬТР: с кем тело ВООБЩЕ может столкнуться за такт -----------
+     * Отбор не трогает претензии (никакого atomicCompSwap): он только строит
+     * список кандидатов по развёрнутому пути. Решения — ниже, по порядку
+     * первого касания. */
     if (lane == 0u) {
-        uint cnt = 0u;
-        for (uint j = 0u; j < nbody; j++) {
-            if (j == i) continue;
-            SdfDesc dj = descs[j];
-            uint nj = node_count(dj);
-            if (nj == 0u || nj < ni) continue;   /* пара — в группе меньшего поля */
-            Body other = b[j];
-            if (other.misc.y > 0.5 && me.misc.y > 0.5) continue;
-            float half_j = half_of(dj);
-            float th_j = thick_of(dj);
-            vec3 rel = other.vel_m.xyz - me.vel_m.xyz;
-            if (length(rel) * pc.prm0.x <= CCD_GATE_K * min(th_i, th_j)) continue;
-            /* КОРИДОР — ПО ОТНОСИТЕЛЬНОМУ ДВИЖЕНИЮ. Здесь стояло
-             * `me.vel_m * dt` (скорость ВЛАДЕЛЬЦА пары). Владелец — тело с
-             * меньшим полем, то есть обычно покоящийся осколок: его путь нулевой,
-             * и отсев превращался в «партнёр уже в 0.55 м» — пара отбрасывалась
-             * на всей дистанции подлёта, и CCD не срабатывал никогда (замер:
-             * шар 26/60/120 м/с в мелкий осколок — 0 событий CCD). */
-            vec3 vd = (me.vel_m.xyz - other.vel_m.xyz) * pc.prm0.x;
-            vec3 w = other.pos_r.xyz - me.pos_r.xyz;
-            float dd = dot(vd, vd);
-            float tt = dd > 1e-12 ? clamp(dot(w, vd) / dd, 0.0, 1.0) : 0.0;
-            if (length(w - vd * tt) > (half_i + half_j) * 1.5 + 0.05) continue;
-            cnt++;
-        }
+        bool threat = false;
+        uint cnt = gather(me, i, nbody, half_i, th_i, threat);
         s_val[0] = float(cnt);
+        s_val[2] = threat ? 1.0 : 0.0;
+        s_val[3] = 0.0;
     }
     barrier();
-    if (s_val[0] < 0.5) return;
+    uint ncand = uint(s_val[0]);
+    /* Ведёт пары тело, в которое НИКТО более быстрый не летит: его допишет
+     * группа того, кто быстрее (иначе две группы писали бы одно тело). */
+    if (ncand == 0u || s_val[2] > 0.5) return;
 
     build_probes(di, i * SDF_STRIDE);
     barrier();
 
-    for (uint j = 0u; j < nbody; j++) {
-        if (j == i) continue;
+    uint nhit = 0u;
+    for (uint c = 0u; c < ncand; c++) {
+        uint j = s_cand[c];
         SdfDesc dj = descs[j];
-        uint nj = node_count(dj);
-        if (nj == 0u || nj < ni) continue;
         Body other = b[j];
-        if (other.misc.y > 0.5 && me.misc.y > 0.5) continue;
-        float half_j = half_of(dj);
-        float th_j = thick_of(dj);
-        vec3 rel = other.vel_m.xyz - me.vel_m.xyz;
-        if (length(rel) * pc.prm0.x <= CCD_GATE_K * min(th_i, th_j)) continue;
-        vec3 vd = (me.vel_m.xyz - other.vel_m.xyz) * pc.prm0.x;   /* см. отбор пар */
-        vec3 w = other.pos_r.xyz - me.pos_r.xyz;
-        float dd = dot(vd, vd);
-        float tt = dd > 1e-12 ? clamp(dot(w, vd) / dd, 0.0, 1.0) : 0.0;
-        if (length(w - vd * tt) > (half_i + half_j) * 1.5 + 0.05) continue;
-
-        /* пара и оба тела — одному претенденту */
+        /* ЦЕЛЬ — ОДНОМУ ведущему за такт: два тела, пишущие скорость цели, —
+         * это потерянный импульс, а не физика. Своей метки ведущий НЕ ставит:
+         * решений у него за такт столько, сколько попаданий (см. resolve_chain). */
         if (lane == 0u) {
-            uint ia = min(i, j);
-            uint ib = max(i, j);
-            /* Индекс пары — по ёмкости тел, а не по «64»: см. PAIR_SLOTS. */
-            uint pid = ia * MAX_BODIES + ib;
-            bool ok = atomicCompSwap(claim[pid], 0u, 1u) == 0u;
-            ok = ok && atomicCompSwap(claim[PAIR_SLOTS + ia], 0u, 1u) == 0u;
-            ok = ok && atomicCompSwap(claim[PAIR_SLOTS + ib], 0u, 1u) == 0u;
+            bool ok = atomicCompSwap(claim[PAIR_SLOTS + j], 0u, 1u) == 0u;
             s_val[1] = ok ? 1.0 : 0.0;
         }
         barrier();
@@ -484,7 +575,17 @@ void main() {
         vec3 wh;
         deepest(me, other, dj, j * SDF_STRIDE, hi_s, overh, wh);
 
-        /* решение — поток 0, без барьеров внутри (uniform-поток соблюдён) */
-        if (lane == 0u) resolve(me, other, i, j, dj, hi_s, wh, overh);
+        /* попадание — в СПИСОК, а не сразу в физику: применяются они по
+         * порядку s (решение — за потоком 0 после цикла). */
+        if (lane == 0u && nhit < MAX_HITS) {
+            s_hit[nhit] = vec4(hi_s, overh, float(j), 0.0);
+            s_wp[nhit] = vec4(wh, 0.0);
+            s_val[3] = float(nhit + 1u);
+        }
+        barrier();
+        nhit = uint(s_val[3]);
     }
+
+    /* решения — по порядку первого касания, ближнее первым */
+    if (lane == 0u && nhit > 0u) resolve_chain(i, nhit);
 }
