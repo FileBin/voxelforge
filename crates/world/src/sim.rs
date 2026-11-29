@@ -620,6 +620,14 @@ const THIN_HALF_NODES: f32 = 2.5;
 /// 32³ = 32768 — хватает полю 65³ узлов; при больших полях диспатч
 /// обрезается и пишет об этом в лог (молча терять поверхность нельзя).
 const MAX_MESH_CELLS: u32 = 32768;
+/// Бюджет ячеек для ПЛОТНОГО марчинга (шаг 1). Решение владельца: деления на
+/// «тонкое/толстое» больше нет — плотно марчится всё, что влезает в бюджет.
+/// Числа, из которых он выбран: тонкая пластина 1.12 м — 10 108 ячеек
+/// (10 802 треуг.), толстая плита 39³ — 54 872 ячейки, шар r=1 м — 39 304;
+/// слот держит 32 768 треугольников, поэтому крупные тела плотно уже НЕ
+/// влезают (шар выдавал ровно 32 768 и терял 10 % объёма). 12 000 покрывает
+/// пластины и все мелкие осколки и остаётся ниже порога обрезки.
+const MAX_DENSE_CELLS: u32 = 12000;
 /// Байт слота в буфере ВЕРШИН меша: 6 float на вершину (поз. + нормаль),
 /// `MAX_VERTS` вершин на слот. Индексы — в 6 раз легче (`MESH_SLOT_IDX`).
 pub const MESH_SLOT_VERTS: u64 = (MAX_MESH_VERTS * 6 * 4) as u64;
@@ -701,7 +709,7 @@ fn march_plan(f: &crate::field::NodeField) -> (bool, u32) {
     let lo = [f.lo[0], f.lo[1], f.lo[2]];
     let dims = [f.dims[0] as i32, f.dims[1] as i32, f.dims[2] as i32];
     let fine = fine_cells(dims);
-    let thin = *ADAPTIVE_ON && thin_field(f) && fine <= MAX_MESH_CELLS;
+    let thin = *ADAPTIVE_ON && fine <= MAX_DENSE_CELLS.min(MAX_MESH_CELLS);
     let cells = if thin { fine } else { mesh_cells(lo, dims) };
     (thin, cells.min(MAX_MESH_CELLS))
 }
