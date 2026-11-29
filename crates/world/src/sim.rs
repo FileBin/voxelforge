@@ -1224,7 +1224,10 @@ impl GpuSim {
         let old_pool = self.pool_tets;
         let new_sdf = sdf_slots_for(new_cap);
         let new_pair_slots = sdf_pair_slots_for(new_cap);
-        let new_pool_tets = new_cap * 1024;
+        /* Пул тетов растёт по СПРОСУ (`reserve_pool_tets`) и мог уже обогнать
+         * `cap × 1024`: рост ёмкости тел не имеет права его УМЕНЬШИТЬ, иначе
+         * геометрия живых тел за новым размером буфера пропадёт. */
+        let new_pool_tets = (new_cap * 1024).max(self.pool_tets);
         let ctx = self.ctx;
         unsafe {
 
@@ -1474,6 +1477,134 @@ impl GpuSim {
             "[mem] рост: ёмкость {new_cap} · меши {} МиБ (2 банка) · SDF {} МиБ · всего {} МиБ",
             (2 * new_cap as u64 * (MESH_SLOT_VERTS + MESH_SLOT_IDX + 20)) >> 20,
             ((new_sdf * SDF_STRIDE * 4) as u64) >> 20,
+            self.alloc_bytes >> 20
+        );
+    }
+
+    /// Спрос на пул тетов: `demand` — сумма тетов ЖИВЫХ тел ПЛЮС того, что
+    /// собираемся добавить (спавн, осколки раскола).
+    ///
+    /// Растит пул по `capacity::plan_pool_tets` (запас 25 %, шаг удвоения, не
+    /// выше `MAX_POOL_TETS`) и возвращает ИТОГОВУЮ ёмкость. Сравнивать спрос с
+    /// ней обязан вызывающий (`capacity::fits`): при упоре в потолок отказ —
+    /// это событие и счётчик, а не молчание.
+    pub fn reserve_pool_tets(&mut self, demand: usize) -> usize {
+        let plan = crate::capacity::plan_pool_tets(
+            demand,
+            self.pool_tets,
+            self.cap * crate::capacity::POOL_TETS_PER_SLOT,
+            MAX_POOL_TETS,
+        );
+        if plan > self.pool_tets {
+            self.grow_pool(plan);
+        }
+        self.pool_tets
+    }
+
+    /// Перевыделить ТОЛЬКО пул тетов (`tets`, `work`, `cand`) под `new_pool`.
+    ///
+    /// Полный `grow_capacity` здесь не нужен и вреден: он пересоздал бы тела,
+    /// SDF-пул и меши, а меши уходят в `mesh_retired` до `Drop` — рост пула на
+    /// каждом расколе копил бы мёртвые пулы по 336 МиБ, о которых никто не
+    /// просил. Тела, SDF и меши от размера пула тетов не зависят.
+    ///
+    /// Порядок тот же, что у `grow_capacity` (иначе RADV пишет в освобождённую
+    /// память): ждём ФЕНС СВОЕГО потока, гасим его команды, и только потом
+    /// читаем/освобождаем/аллоцируем. Теты живых тел переносим байт-в-байт:
+    /// `span[]` на них уже указывает, и до следующей заливки (`upload_geometry`
+    /// её ставит `geom_dirty`) шейдеры читают по старым смещениям. `work` —
+    /// тот же список (тело, тет), тоже переносим; `cand` — рабочий буфер
+    /// статики, его заполняют в такте ДО чтения.
+    fn grow_pool(&mut self, new_pool: usize) {
+        let old_pool = self.pool_tets;
+        if new_pool <= old_pool {
+            return;
+        }
+        let ctx = self.ctx;
+        unsafe {
+            /* Команды такта уже отправлены (рост идёт между тактами), поэтому
+             * фенс потока 0 = «такт исполнен»; сброс — чтобы ни одна записанная,
+             * но не отправленная команда не ссылалась на освобождаемый буфер. */
+            check_status(vf_wait_stream(ctx, 0, 0), "grow_pool/wait_tick");
+            check_status(vf_reset_cmds_stream(ctx, 0), "grow_pool/reset_cmds");
+        }
+        let work_len = (old_pool + WG as usize) * 4;
+        let cand_len = (old_pool + WG as usize) * STATIC_CH * 4;
+        let mut tets_data = vec![0u8; old_pool * 64];
+        let mut work_data = vec![0u8; work_len];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    ctx,
+                    self.tets,
+                    0,
+                    tets_data.as_mut_ptr() as *mut c_void,
+                    tets_data.len(),
+                ),
+                "grow_pool/read_tets",
+            );
+            check_status(
+                vf_buffer_read(
+                    ctx,
+                    self.work,
+                    0,
+                    work_data.as_mut_ptr() as *mut c_void,
+                    work_data.len(),
+                ),
+                "grow_pool/read_work",
+            );
+        }
+        let removed = (old_pool * 64 + work_len + cand_len) as u64;
+        unsafe {
+            vf_buffer_free(ctx, self.tets);
+            vf_buffer_free(ctx, self.work);
+            vf_buffer_free(ctx, self.cand);
+        }
+        let added = std::cell::Cell::new(0u64);
+        let mk = |bytes: usize, host: bool| -> *mut c_void {
+            added.set(added.get() + bytes as u64);
+            let mut b: *mut c_void = std::ptr::null_mut();
+            unsafe {
+                check_status(
+                    vf_buffer_new(ctx, bytes, if host { 1 } else { 0 }, &mut b),
+                    "grow_pool/buffer_new",
+                );
+            }
+            b
+        };
+        let tets = mk(new_pool * 64, true);
+        let work = mk((new_pool + WG as usize) * 4, true);
+        let cand = mk((new_pool + WG as usize) * STATIC_CH * 4, false);
+        unsafe {
+            check_status(
+                vf_buffer_write(
+                    ctx,
+                    tets,
+                    0,
+                    tets_data.as_ptr() as *const c_void,
+                    tets_data.len(),
+                ),
+                "grow_pool/write_tets",
+            );
+            check_status(
+                vf_buffer_write(
+                    ctx,
+                    work,
+                    0,
+                    work_data.as_ptr() as *const c_void,
+                    work_data.len(),
+                ),
+                "grow_pool/write_work",
+            );
+        }
+        self.tets = tets;
+        self.work = work;
+        self.cand = cand;
+        self.pool_tets = new_pool;
+        self.alloc_bytes = self.alloc_bytes - removed + added.get();
+        println!(
+            "[mem] пул тетов по спросу: {old_pool} → {new_pool} тетов ({} МиБ) · всего {} МиБ",
+            (new_pool * 64) >> 20,
             self.alloc_bytes >> 20
         );
     }
