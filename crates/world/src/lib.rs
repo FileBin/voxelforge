@@ -19,6 +19,7 @@ pub mod sdf_contact;
 pub mod slots;
 pub mod collide;
 pub mod live;
+pub mod loadlog;
 pub mod memlog;
 pub mod sim;
 pub mod t1;
