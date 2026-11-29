@@ -1651,13 +1651,16 @@ fn main() {
          * submit'а: такт не начнёт перезаписывать поля, пока кадр не отправил
          * марчинг, а значение кадрового таймлайна, снятое после submit'а, —
          * сигнал «поколение прочитано» для этого поколения. */
-        let mut march_sync = None;
+        /* `Arc` живёт до конца кадра: замок заимствует его, а снимаем мы замок
+         * уже ПОСЛЕ submit'а. */
+        let march_sync = if out.mesh_steps.is_empty() {
+            None
+        } else {
+            Some(sim.mesh_sync())
+        };
         let mut march = None;
-        if !out.mesh_steps.is_empty() {
-            /* `Arc` живёт до конца кадра: замок заимствует его, а снимаем мы
-             * замок уже ПОСЛЕ submit'а. */
-            march_sync = Some(sim.mesh_sync());
-            let gate = march_sync.as_ref().unwrap().lock.lock().unwrap();
+        if let Some(sync) = march_sync.as_ref() {
+            let gate = sync.lock.lock().unwrap();
             unsafe {
                 vf_view_mesh_pass(
                     view,
