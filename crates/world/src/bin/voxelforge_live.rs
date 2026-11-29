@@ -417,11 +417,17 @@ impl Sim {
         substeps: u32,
         iterations: u32,
     ) -> Result<Self, String> {
+        /* Начальная публикация уже сделана в GpuSim::create. Засеваем Shared
+         * её значениями ДО первого кадра: иначе первый кадр видит 0 = «ждать
+         * нечего» и читает банк, в который ещё не публиковали (на NVIDIA это
+         * был невидимый куб до первого раскола). */
+        let (init_tick, init_bank) = live.gpu.published_bank();
+        let init_value = live.gpu.published_value();
         let shared = std::sync::Arc::new(std::sync::Mutex::new(Shared {
             body_buf: 0,
-            pub_tick: 0,
-            pub_value: 0,
-            pub_bank: 0,
+            pub_tick: init_tick,
+            pub_value: init_value,
+            pub_bank: init_bank as u32,
             bodies: Vec::new(),
             pending: Vec::new(),
             tick,
