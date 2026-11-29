@@ -39,3 +39,5 @@ mod mesh_coverage_tests;
 mod mesh_pool_scale_tests;
 #[cfg(test)]
 mod shard_spike_tests;
+#[cfg(test)]
+mod mesh_cell_parity_tests;
