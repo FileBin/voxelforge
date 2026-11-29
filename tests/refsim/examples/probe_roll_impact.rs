@@ -467,6 +467,10 @@ fn main() {
                 let mut ring_e = 0.0f32;
                 let mut ring_n = 0usize;
                 let mut ccd_n = 0usize;
+                /* Пар тел в широком проходе — цена стадии контактов: одна
+                 * рабочая группа на пару. Растёт от запаса AABB на путь. */
+                let mut pair_max = 0u32;
+                let mut pair_drop = 0u32;
                 let mut woke = false;
                 for t in 0..nsteps {
                     let v0 = w.gpu.read_bodies();
@@ -486,6 +490,9 @@ fn main() {
                     let cs = w.gpu.read_contacts();
                     let imp = w.gpu.read_impact();
                     let ev = w.gpu.read_impact_events();
+                    let pcnt = w.gpu.read_sdf_paircnt();
+                    pair_max = pair_max.max(pcnt.first().copied().unwrap_or(0));
+                    pair_drop = pair_drop.max(pcnt.get(1).copied().unwrap_or(0));
                     if vtrace {
                         let ri = imp.get(slot).copied().unwrap_or([0.0; 8]);
                         let rt = imp.get(target).copied().unwrap_or([0.0; 8]);
@@ -644,6 +651,7 @@ fn main() {
                     "  ИТОГ {mode} {aim} {speed:5.1} м/с: попадание {hit} · пол {floor_ticks} так · \
                      осколок {hit_ticks} так · vn max {max_vn:6.2} · энергия {max_e:8.1} Дж \
                      (порог {FRACTURE_ENERGY}) · кольцо {ring_e:7.1} ({ring_n} соб) · ccd {ccd_n} · \
+                     пар max {pair_max} (дроп {pair_drop}) · \
                      спит был {slept_at_hit} · проснулся {woke} · Δv {dv:5.2} · трещин {cracks} · \
                      поле в центре {:?}",
                     field_here.map(|v| (v * 1000.0).round() / 1000.0)
