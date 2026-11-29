@@ -3,7 +3,8 @@
 // Повторяет live::fragments_settle_without_jitter (выстрел 26 м/с, 60 тактов,
 // затем 600 тактов покоя), но печатает:
 //   * max_pen() — как в тесте, по ТЕТРАЭДРАМ (CPU collide::build);
-//   * проникновение по ПОЛЯМ тел (-max(fA,fB) в метрах, как probe_pen_scenes);
+//   * проникновение по ПОЛЯМ тел (непрерывная трилинейная выборка вдоль
+//     отрезка центров, метры — как `live::penetration`);
 //   * по каждому телу: тетов, шаг поля, габарит поля, габарит тетов.
 // Вопрос, на который отвечает проба: 5 см — это реальное перекрытие тел или
 // расхождение «поверхность поля» / «оболочка тетов»?
@@ -17,49 +18,66 @@ fn rot_inv(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let c2 = [u[1] * t[2] - u[2] * t[1], u[2] * t[0] - u[0] * t[2], u[0] * t[1] - u[1] * t[0]];
     [v[0] + 2.0 * c2[0], v[1] + 2.0 * c2[1], v[2] + 2.0 * c2[2]]
 }
-fn rot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
-    rot_inv([q[0], -q[1], -q[2], -q[3]], v)
+
+/// Радиус шара вокруг центра тела, который заведомо содержит весь блок поля.
+fn field_bound(b: &voxelforge_world::live::LiveBody) -> f64 {
+    let Some(f) = b.sdf.as_ref() else { return 0.0 };
+    let mut r2 = 0.0f64;
+    for k in 0..3 {
+        let a = f.lo[k] as f64 * f.step as f64 + b.sdf_shift[k] as f64;
+        let c = (f.lo[k] + f.dims[k] as i32 - 1) as f64 * f.step as f64 + b.sdf_shift[k] as f64;
+        r2 += a.abs().max(c.abs()).powi(2);
+    }
+    r2.sqrt()
 }
 
-/// Глубина перекрытия тел a и b по узлам поля A (метры).
+/// Глубина перекрытия тел `a` и `b` по полям (метры).
+///
+/// Вдоль отрезка центров — трилинейные пробы ОБОИХ полей, в каждой точке
+/// `min(-fA, -fB)`; максимум и есть перекрытие. Та же мера, что в
+/// `tests/refsim/tests/live.rs::penetration` (плюс отсев пар по габариту
+/// поля). Старая формула
+/// `-v.max(wv) * fa.step` смешивала шаги узла с метрами (занижение до 14×) и
+/// была узельной, то есть не видела перекрытие меньше шага сетки.
 fn penetration(w: &Live, a: usize, b: usize) -> f32 {
     let (ba, bb) = (&w.bodies[a], &w.bodies[b]);
     let (Some(fa), Some(fb)) = (ba.sdf.as_ref(), bb.sdf.as_ref()) else { return 0.0 };
     let d = [ba.pos[0] - bb.pos[0], ba.pos[1] - bb.pos[1], ba.pos[2] - bb.pos[2]];
     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    if dist > (ba.radius + bb.radius) as f64 {
+    if dist > field_bound(ba) + field_bound(bb) {
         return 0.0;
     }
-    let (nx, ny) = (fa.dims[0], fa.dims[1]);
-    let mut worst = 0.0f32;
-    for z in 0..fa.dims[2] {
-        for y in 0..ny {
-            for x in 0..nx {
-                let i = (z * ny + y) * nx + x;
-                let v = fa.val[i];
-                if v >= 0.0 {
-                    continue;
-                }
-                let p = [
-                    ((fa.lo[0] + x as i32) as f32 * fa.step + ba.sdf_shift[0]) as f64,
-                    ((fa.lo[1] + y as i32) as f32 * fa.step + ba.sdf_shift[1]) as f64,
-                    ((fa.lo[2] + z as i32) as f32 * fa.step + ba.sdf_shift[2]) as f64,
-                ];
-                let pw = rot(ba.quat, p);
-                let world = [pw[0] + ba.pos[0], pw[1] + ba.pos[1], pw[2] + ba.pos[2]];
-                let rel = [world[0] - bb.pos[0], world[1] - bb.pos[1], world[2] - bb.pos[2]];
-                let q = rot_inv(bb.quat, rel);
-                let node = [
-                    (q[0] as f32 - bb.sdf_shift[0]) / fb.step,
-                    (q[1] as f32 - bb.sdf_shift[1]) / fb.step,
-                    (q[2] as f32 - bb.sdf_shift[2]) / fb.step,
-                ];
-                let wv = fb.sample(node) * fb.step;
-                if wv < 0.0 {
-                    worst = worst.max(-v.max(wv) * fa.step);
-                }
+    let field_at =
+        |body: &voxelforge_world::live::LiveBody, f: &voxelforge_world::field::NodeField, p: [f64; 3]| -> Option<f32> {
+            let rel = [p[0] - body.pos[0], p[1] - body.pos[1], p[2] - body.pos[2]];
+            let q = rot_inv(body.quat, rel);
+            let node = [
+                (q[0] as f32 - body.sdf_shift[0]) / f.step,
+                (q[1] as f32 - body.sdf_shift[1]) / f.step,
+                (q[2] as f32 - body.sdf_shift[2]) / f.step,
+            ];
+            if (0..3).any(|k| {
+                node[k] < f.lo[k] as f32 - 0.5
+                    || node[k] > (f.lo[k] + f.dims[k] as i32 - 1) as f32 + 0.5
+            }) {
+                return None;
             }
-        }
+            Some(f.sample(node) * f.step)
+        };
+    let n = 400;
+    let mut worst = 0.0f32;
+    for k in 0..=n {
+        let t = k as f64 / n as f64;
+        let p = [
+            ba.pos[0] + (bb.pos[0] - ba.pos[0]) * t,
+            ba.pos[1] + (bb.pos[1] - ba.pos[1]) * t,
+            ba.pos[2] + (bb.pos[2] - ba.pos[2]) * t,
+        ];
+        let (Some(fa_v), Some(fb_v)) = (field_at(ba, fa, p), field_at(bb, fb, p)) else {
+            continue;
+        };
+        let d = (-fa_v).max(0.0).min((-fb_v).max(0.0));
+        worst = worst.max(d);
     }
     worst
 }
