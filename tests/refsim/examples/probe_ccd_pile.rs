@@ -452,6 +452,7 @@ fn main() {
     let mut prev: Vec<[f32; 4]> = w.gpu.read_bodies().iter().map(|g| g.vel_m).collect();
     let (mut tot_cand, mut tot_copies, mut tot_res, mut tot_hit) = (0usize, 0usize, 0usize, 0usize);
     let (mut tot_miss, mut tot_err) = (0usize, 0.0f32);
+    let mut tot_pairs = 0usize;
     let mut ball_dv = 0.0f32;
     let mut vx0 = speed as f32;
     let mut first: Option<(usize, f32, f32)> = None;
@@ -477,6 +478,10 @@ fn main() {
             ccd_ms_max = ccd_ms_max.max(ms);
             ccd_ms_n += 1;
         }
+        /* SDF-контакты (НЕ ТРОГАЛИ): сколько пар частей дошло до sdf_contact за
+         * такт — для отчёта, что «считаем по всем» к ним не относится. */
+        let pc = w.gpu.read_sdf_paircnt();
+        tot_pairs = tot_pairs.max(pc[0] as usize);
         let ev = w.gpu.read_impact_events();
         let ev_ball: Vec<&[f32; 12]> = ev
             .iter()
@@ -526,7 +531,7 @@ fn main() {
         "\nПРЕФИЛЬТР: промахов копий (точный минимум пускает, копии нет) {tot_miss} · макс ошибка сетки копий {tot_err:.4} м",
     );
     println!(
-        "\nИТОГ: кан макс {tot_cand} · коп макс {tot_copies} · решённых пар с шаром ВСЕГО {tot_res} · задето осколков макс за такт {tot_hit} · vx {:.2} -> {:.2} · Δv шара {:.2} · x конца {last_x:.3} (куча до {pile_hi:.2}) · {}",
+        "\nИТОГ: пар частей в sdf_contact макс {tot_pairs} · кан макс {tot_cand} · коп макс {tot_copies} · решённых пар с шаром ВСЕГО {tot_res} · задето осколков макс за такт {tot_hit} · vx {:.2} -> {:.2} · Δv шара {:.2} · x конца {last_x:.3} (куча до {pile_hi:.2}) · {}",
         speed,
         vx_end,
         (speed as f32 - vx_end).abs(),
