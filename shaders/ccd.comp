@@ -125,16 +125,59 @@ vec3 world_to_node(Body bd, SdfDesc d, vec3 w) {
 }
 
 /* Значение поля тела в мировой точке, метры. */
-float value_at(Body bd, SdfDesc d, uint base, vec3 w) {
-    return sample_node(d, base, world_to_node(bd, d, w)) * d.step_pad.x;
+float value_at(SdfDesc d, uint base, vec4 quat, vec3 pos, vec3 w) {
+    vec3 n = (qinv_rot(quat, w - pos) - d.shift.xyz) / d.step_pad.x;
+    return sample_node(d, base, n) * d.step_pad.x;
 }
 
-/* Полуразмер габарита поля (метры) — «свой размер» для порога continuous. */
+/* ЗАЗОР до поверхности партнёра в мировой точке, метры.
+ *
+ * `value_at` за блоком поля ЗАЖИМАЕТ выборку к краю (так же, как `NodeField::at`
+ * на CPU) — и это не расстояние: в метре от шара r=0.14 его поле отдаёт +0.01 м
+ * (значение крайнего узла), то есть «почти касаемся» на всей дистанции подлёта.
+ * Следствие для CCD: трейсинг шагает по |g| ~ 0.01 м, за 64 шага не доходит до
+ * цели, равномерный проход из 48 проб тоже не ловит ноль (шар мелкий, поле
+ * партнёра грубее), касания нет — и шар проходит сквозь МЕЛКИЙ осколок на всех
+ * скоростях (замер probe_fast_shard: 26/60/120/240 м/с, 0 событий CCD).
+ * Вне блока берём расстояние до САМОГО БЛОКА: тело внутри блока, значит это
+ * честная нижняя оценка расстояния до его поверхности. Та же правка давно
+ * сделана на CPU (`ccd.rs::BodyView::surf`), здесь её не было. */
+float surf_at(SdfDesc d, uint base, vec4 quat, vec3 pos, vec3 w) {
+    vec3 n = (qinv_rot(quat, w - pos) - d.shift.xyz) / d.step_pad.x;
+    vec3 lo = vec3(d.lo_dims.xyz);
+    vec3 hi = lo + vec3(dims_of(d) - ivec3(1));
+    vec3 out_d = max(max(lo - n, n - hi), vec3(0.0));
+    if (dot(out_d, out_d) > 0.0) {
+        return length(out_d) * d.step_pad.x;
+    }
+    return sample_node(d, base, n) * d.step_pad.x;
+}
+
+/* Полуразмер габарита поля (метры) — «свой размер» для коридора отсева. */
 float half_of(SdfDesc d) {
     ivec3 dm = dims_of(d);
     vec3 h = vec3(dm - ivec3(1)) * d.step_pad.x * 0.5;
     return max(h.x, max(h.y, h.z));
 }
+
+/* ТОЛЩИНА поля (метры) — МИНИМАЛЬНЫЙ полуразмер габарита.
+ *
+ * Порог continuous меряется ТОЛЩИНОЙ, а не «размером»: у тонкой пластины
+ * max-полуразмер — это её длина, и по нему CCD считал скол толщиной 2 см
+ * телом в 50 см, то есть выключался ровно там, где нужен (шар проходит сквозь
+ * пластину за один такт). */
+float thick_of(SdfDesc d) {
+    ivec3 dm = dims_of(d);
+    vec3 h = vec3(dm - ivec3(1)) * d.step_pad.x * 0.5;
+    return min(h.x, min(h.y, h.z));
+}
+
+/* ВО СКОЛЬКО РАЗ порог КРУПНЕЕ толщины: continuous включается, когда
+ * ОТНОСИТЕЛЬНОЕ смещение пары за такт больше `CCD_GATE_K * min(толщин)`.
+ * 2.0 — прежнее поведение (два размера тела, грубо); 0.5 — включается, когда
+ * пара проходит половину своей толщины за такт, то есть до появления пролёта
+ * (смещение больше толщины = гарантированный пролёт). Крутить здесь. */
+const float CCD_GATE_K = 0.5;
 
 /* --- фаза 1: пробные точки тела ------------------------------------------
  * Узлы поля с отрицательным значением, ближайшие к поверхности. Каждый поток
@@ -182,6 +225,12 @@ void deepest(Body me, Body other, SdfDesc dj, uint base_j, float s,
              out float over, out vec3 wp_out) {
     uint lane = gl_LocalInvocationID.x;
     vec3 pp = me.pos_r.xyz + me.vel_m.xyz * (pc.prm0.x * s);
+    /* ПАРТНЁР ТОЖЕ ДВИЖЕТСЯ. Здесь стояло `surf_at(other, …)` с ПОЗОЙ НА НАЧАЛО
+     * такта: зазор считался только по движению пробного тела. Пока владельцем
+     * пары был сам снаряд, это было незаметно; когда пару владеет покоящийся
+     * осколок (меньше поле), поле шара читалось в его СТАРТОВОЙ позе, зазор не
+     * менялся вовсе (замер: 26 м/с — g=0.8487 м на всём пути, 0 событий CCD,
+     * шар внутри/за осколком). */
     vec3 op = other.pos_r.xyz + other.vel_m.xyz * (pc.prm0.x * s);
     float best = 1e30;
     vec3 bestw = pp;
@@ -189,7 +238,7 @@ void deepest(Body me, Body other, SdfDesc dj, uint base_j, float s,
         vec4 pr = s_probe[lane * PER_LANE + k];
         if (pr.w >= 1e29) continue;
         vec3 wp = pp + qrot(me.quat, pr.xyz);
-        float ov = value_at(other, dj, base_j, wp) - pr.w;
+        float ov = surf_at(dj, base_j, other.quat, op, wp) - pr.w;
         if (ov < best) { best = ov; bestw = wp; }
     }
     s_pt[lane] = vec4(bestw, best);
@@ -221,7 +270,7 @@ void resolve(Body me, Body other, uint i, uint j, SdfDesc dj, float hi_s, vec3 w
 
     /* нормаль — из поля партнёра в точке, куда упёрлась поверхность пробного
      * тела (не в его центре: центр может быть вне сетки) */
-    vec3 nd = world_to_node(c, dj, w0);
+    vec3 nd = (qinv_rot(c.quat, w0 - pos_b) - dj.shift.xyz) / dj.step_pad.x;   /* поза КАСАНИЯ */
     vec3 g = qrot(c.quat, gradient_node(dj, j * SDF_STRIDE, nd));
     if (dot(g, g) < 1e-12) {
         vec3 d = w0 - pos_b;
@@ -234,7 +283,7 @@ void resolve(Body me, Body other, uint i, uint j, SdfDesc dj, float hi_s, vec3 w
      * партнёра вдоль нормали (4 шага Ньютона) */
     vec3 q = pos_a;
     for (int k = 0; k < 4; k++) {
-        q -= g * value_at(c, dj, j * SDF_STRIDE, q);
+        q -= g * surf_at(dj, j * SDF_STRIDE, c.quat, pos_b, q);
     }
 
     /* импульс — та же математика, что contact_impulse/solve.comp */
@@ -263,6 +312,17 @@ void resolve(Body me, Body other, uint i, uint j, SdfDesc dj, float hi_s, vec3 w
 
     a.pos_r.xyz = pos_a;
     a.prev_pos_r.xyz = pos_a;
+    /* ВЛАДЕЛЕЦ ПАРЫ ТОЖЕ БУДЕТ РАЗБУЖЕН: он мог спать (мелкий покоящийся
+     * осколок — типичный владелец пары), а спящему телу интегратор обратную
+     * массу не возвращает: импульс записан в velocity, тело не двинулось, и
+     * снаружи это «удар был, а осколок не шевельнулся». */
+    if (a.misc.y > 0.5) {
+        a.misc.y = 0.0;
+        a.misc.x = 0.0;
+        a.vel_m.w = a.misc.z;
+        a.ang_i.w = a.misc.w;
+        a.anchor = vec4(pos_a, 0.0);
+    }
     if (c.misc.y > 0.5) {
         c.misc.y = 0.0;
         c.misc.x = 0.0;
@@ -292,14 +352,24 @@ void main() {
     uint ni = node_count(di);
     if (ni == 0u) return;
     Body me = b[i];
-    if (me.misc.y > 0.5) return;                  /* спящее тело не пробует */
-    float my_speed = length(me.vel_m.xyz);
+    /* СПЯЩЕЕ ТЕЛО НЕ ИСКЛЮЧАЕТСЯ: пару владеет тело с МЕНЬШИМ полем (см. отбор
+     * пар ниже), а у покоящегося мелкого осколка поле меньше, чем у шара, —
+     * значит именно он «пробное» тело, и ранний выход по сну выключал CCD для
+     * самого частого случая. Сон проверяется ПО ПАРЕ (оба спят — пропуск). */
     float half_i = half_of(di);
-    if (half_i <= 0.0) return;
-    /* Порог тот же, что `needs_continuous` на CPU: относительное смещение за
-     * такт больше ДВУХ размеров тела. На 5 м/с CCD не включается — тело
-     * приходит в обычный проход контактов, как и раньше. */
-    if (my_speed * pc.prm0.x <= 2.0 * half_i) return;
+    float th_i = thick_of(di);
+    if (half_i <= 0.0 || th_i <= 0.0) return;
+    /* ПОРОГ CONTINUOUS — ПО ПАРЕ, относительным смещением (в отборе пар ниже),
+     * а не по скорости и размеру владельца.
+     *
+     * Здесь стояло `my_speed * dt <= 2 * half_i`, то есть скорость ШАРА
+     * сравнивалась с размером ОСКОЛКА только когда осколок сам был «me». Замер
+     * probe_fast_shard (RADV, RX 6600): мелкий осколок (22599 узлов поля против
+     * 42875 у шара) владеет парой, стоит на месте — и CCD не срабатывал ни на
+     * 60, ни на 120, ни на 240 м/с (0 событий, шар проходил насквозь), тогда как
+     * крупный осколок и плита (поле БОЛЬШЕ шара) ловили удар на тех же
+     * скоростях. Стоимость отмены: O(n) проверка поз/скоростей на тело, пробные
+     * точки по-прежнему строятся ТОЛЬКО когда нашлась годная пара. */
 
     /* --- есть ли вообще пара, которую стоит считать ------------------------
      * Дешёвая проверка ДО сборки пробных точек: она зависит только от поз и
@@ -314,9 +384,16 @@ void main() {
             Body other = b[j];
             if (other.misc.y > 0.5 && me.misc.y > 0.5) continue;
             float half_j = half_of(dj);
+            float th_j = thick_of(dj);
             vec3 rel = other.vel_m.xyz - me.vel_m.xyz;
-            if (length(rel) * pc.prm0.x <= 2.0 * min(half_i, half_j)) continue;
-            vec3 vd = me.vel_m.xyz * pc.prm0.x;
+            if (length(rel) * pc.prm0.x <= CCD_GATE_K * min(th_i, th_j)) continue;
+            /* КОРИДОР — ПО ОТНОСИТЕЛЬНОМУ ДВИЖЕНИЮ. Здесь стояло
+             * `me.vel_m * dt` (скорость ВЛАДЕЛЬЦА пары). Владелец — тело с
+             * меньшим полем, то есть обычно покоящийся осколок: его путь нулевой,
+             * и отсев превращался в «партнёр уже в 0.55 м» — пара отбрасывалась
+             * на всей дистанции подлёта, и CCD не срабатывал никогда (замер:
+             * шар 26/60/120 м/с в мелкий осколок — 0 событий CCD). */
+            vec3 vd = (me.vel_m.xyz - other.vel_m.xyz) * pc.prm0.x;
             vec3 w = other.pos_r.xyz - me.pos_r.xyz;
             float dd = dot(vd, vd);
             float tt = dd > 1e-12 ? clamp(dot(w, vd) / dd, 0.0, 1.0) : 0.0;
@@ -339,9 +416,10 @@ void main() {
         Body other = b[j];
         if (other.misc.y > 0.5 && me.misc.y > 0.5) continue;
         float half_j = half_of(dj);
+        float th_j = thick_of(dj);
         vec3 rel = other.vel_m.xyz - me.vel_m.xyz;
-        if (length(rel) * pc.prm0.x <= 2.0 * min(half_i, half_j)) continue;
-        vec3 vd = me.vel_m.xyz * pc.prm0.x;
+        if (length(rel) * pc.prm0.x <= CCD_GATE_K * min(th_i, th_j)) continue;
+        vec3 vd = (me.vel_m.xyz - other.vel_m.xyz) * pc.prm0.x;   /* см. отбор пар */
         vec3 w = other.pos_r.xyz - me.pos_r.xyz;
         float dd = dot(vd, vd);
         float tt = dd > 1e-12 ? clamp(dot(w, vd) / dd, 0.0, 1.0) : 0.0;
