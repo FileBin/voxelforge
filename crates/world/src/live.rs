@@ -2876,6 +2876,27 @@ impl Live {
         kind: Kind,
     ) -> Option<usize> {
         let slot = self.free_slot()?;
+        /* Пул тетов проверяем ДО записи слота — ровно как `shoot` и раскол.
+         *
+         * Без этой проверки спавн сам выводил общий пул за предел (в пробе
+         * 66144 тета при пуле 65536): тело рождалось, `upload_geometry`
+         * получал сумму больше пула, и до фикса `span[]` писался по полному
+         * числу тетов, то есть указывал за буфер (RADV GPU-AV:
+         * VUID-vkCmdDispatch-storageBuffers-06936). Отказ — слот возвращается
+         * через `release_slot` (единственная точка возврата), инкремент
+         * `refused` и событие в лог; тело не создаётся. */
+        let need = tb.tets.len();
+        if self.tets_in_use() + need > self.gpu.tets_capacity() {
+            self.release_slot(slot, "отказ spawn_tet по пулу тетов");
+            self.refused += 1;
+            eprintln!(
+                "[capacity] пул тетов исчерпан: {} + {} > {} — тело spawn_tet не создано",
+                self.tets_in_use(),
+                need,
+                self.gpu.tets_capacity()
+            );
+            return None;
+        }
         let id = self.new_id();
         let mut body = LiveBody {
             id,
