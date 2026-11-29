@@ -856,8 +856,8 @@ impl Sim {
                          * ему и нужны fps/tps, чтобы строка шла перед стадиями. */
                         g.tick_no = live.gpu.perf_ticks();
                         live.gpu.perf_set_rates(g.rates);
-                        /* Окно нагрузки: сколько GPU занял этот такт. Число —
-                         * past tick: таймстемпы GPU или время такта на потоке. */
+                        /* Окно нагрузки: сколько GPU занял этот такт (таймстемпы
+                         * такта при VF_PERF, иначе время такта). */
                         if let Some(line) =
                             g.load
                                 .note_tick(live.tick_busy_ms(), std::time::Instant::now())
