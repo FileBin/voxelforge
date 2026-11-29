@@ -75,3 +75,10 @@ path = "src/bin/vf_shard_detail.rs"
 [[bin]]
 name = "vf-shard-drops"
 path = "src/bin/vf_shard_drops.rs"
+
+# «Штырь» у осколка: запечённое поле против аналитики (родитель ∩ плоскости).
+# Для каждого осколка — лишний/недостающий материал в узлах и мм, выступ
+# вершин меша за аналитический кусок, объёмы. Эталон аналитический.
+[[bin]]
+name = "vf-shard-spike"
+path = "src/bin/vf_shard_spike.rs"

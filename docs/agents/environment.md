@@ -25,6 +25,10 @@ nix develop .#headless --command bash -c \
 # пробы (измерения): probe_depth, probe_pen_pile, probe_shard_audit, probe_ccd,
 # probe_mesh_shadow, probe_components, probe_scan, probe_drop_counts …
 nix develop --command bash -c "VF_SHADERS=$PWD/shaders/spv-out cargo run --release --example probe_depth"
+
+# «штырь» осколка: запечённое поле против аналитики (родитель ∩ плоскости) и
+# метрики меша с устройства — по осколкам. `VF_SPIKE_LIVE=1` — на живой плите.
+#   ./target/release/vf-shard-spike            (куб/шар/плита, фиксированный seed)
 ```
 
 ## Проба ресайза окна
