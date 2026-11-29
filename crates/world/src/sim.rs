@@ -3998,6 +3998,12 @@ impl GpuSim {
         self.mesh_slots_per_buf.max(1)
     }
 
+    /// Собственный учёт памяти мира по формулам `mk(...)` (без `retired`),
+    /// в байтах — для проб и строки `[mem]`.
+    pub fn alloc_bytes(&self) -> u64 {
+        self.alloc_bytes
+    }
+
     /// Сколько буферов занято пулом мешей В ОДНОМ банке.
     pub fn mesh_pool_buffers(&self) -> usize {
         self.mesh_verts[0].len()
