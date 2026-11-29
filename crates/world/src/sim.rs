@@ -5905,6 +5905,37 @@ impl GpuSim {
         out
     }
 
+    /// `(indexCount, отброшено треугольников)` КАЖДОГО слота меша — то же, что
+    /// видит кадр, плюс счётчик переполнения слота вершин (слово `firstInstance`
+    /// indirect-команды; шейдер пишет его только под `VF_DEBUG`).
+    ///
+    /// Зачем отдельно от `mesh_stats_dbg`: сводка отвечает «сколько всего
+    /// отброшено», а вопрос «у КОГО именно обрезало поверхность» — по слотам.
+    /// Только чтение, в такте не зовётся.
+    pub fn mesh_slot_stats_dbg(&mut self, bank: usize) -> Vec<(u32, u32)> {
+        let _ = bank;
+        let spb = self.mesh_slots_per_buf.max(1) as usize;
+        let mut out = Vec::with_capacity(self.cap);
+        for m in 0..self.mesh_cmd.len() {
+            let slots = self.cap.saturating_sub(m * spb).min(spb);
+            let mut c = vec![0u32; slots * 5];
+            unsafe {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.mesh_cmd[m],
+                        0,
+                        c.as_mut_ptr() as *mut c_void,
+                        c.len() * 4,
+                    ),
+                    "mesh cmd read (slot stats)",
+                );
+            }
+            out.extend(c.chunks(5).map(|e| (e[0], e[4])));
+        }
+        out
+    }
+
     /// Погасить indirect-команду ОДНОГО слота во ВСЕХ банках.
     ///
     /// Нужен деспавну: слот переиспользуется, а `indexCount` прежнего жильца
