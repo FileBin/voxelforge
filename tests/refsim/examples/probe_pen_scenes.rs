@@ -1,0 +1,493 @@
+// Проникновение тел друг в друга по сценам — один вход, числа по каждой.
+//
+//   probe_pen_scenes                 — все сцены (плита, куча 50, куча 100, CCD)
+//   VF_SCENES=fast probe_pen_scenes  — только выбранные (через запятую)
+//   VF_TICKS=120 VF_N=100 probe_pen_scenes
+//
+// Меряется честно по ПОЛЯМ тел, как в probe_pen_pile: узел тела A внутри поля
+// B даёт `-max(fA, fB)` (метры) — насколько поверхности проросли друг в друга.
+// Это не глубина контакта из шейдера (она у плоских граней врёт), а реальное
+// перекрытие тел, о котором спрашивает задача.
+//
+// Сцены:
+//   1. плита — шар r=0.14 падает на плиту и лежит: одиночный контакт;
+//   2. кладка N — ДЕТЕРМИНИРОВАННАЯ кладка кубов 0.28 со скоростью −3 м/с:
+//      раскол Voronoi случаен, а сравнение «до/после» требует одинаковых тел;
+//   3. куча N — плита дробится `split` до N тел (осколки наследуют место);
+//   4. столб N — кубы друг на друге: нагрузка копится (худший случай просадки);
+//   5. CCD — снаряд 26/60/120/240 м/с в плиту без раскола;
+//   6. утоплен — тело заспавнено на 10 см внутри плиты (верхняя граница того,
+//      что вообще бывает: спавн в теле).
+use voxelforge_world::live::{Kind, Live, MIN_TETS};
+use voxelforge_world::sim::find_shaders;
+
+const WALL_XZ: f64 = 2.2;
+
+fn rot_inv(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let u = [-q[1], -q[2], -q[3]];
+    let cx = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let t = [cx[0] + q[0] * v[0], cx[1] + q[0] * v[1], cx[2] + q[0] * v[2]];
+    let c2 = [u[1] * t[2] - u[2] * t[1], u[2] * t[0] - u[0] * t[2], u[0] * t[1] - u[1] * t[0]];
+    [v[0] + 2.0 * c2[0], v[1] + 2.0 * c2[1], v[2] + 2.0 * c2[2]]
+}
+
+fn rot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    rot_inv([q[0], -q[1], -q[2], -q[3]], v)
+}
+
+/// Глубина проникновения тел `a` и `b` (метры) по узлам поля A.
+fn penetration(w: &Live, a: usize, b: usize) -> f32 {
+    let (ba, bb) = (&w.bodies[a], &w.bodies[b]);
+    let (Some(fa), Some(fb)) = (ba.sdf.as_ref(), bb.sdf.as_ref()) else {
+        return 0.0;
+    };
+    let d = [
+        ba.pos[0] - bb.pos[0],
+        ba.pos[1] - bb.pos[1],
+        ba.pos[2] - bb.pos[2],
+    ];
+    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if dist > (ba.radius + bb.radius) as f64 {
+        return 0.0;
+    }
+    let (nx, ny) = (fa.dims[0], fa.dims[1]);
+    let mut worst = 0.0f32;
+    for z in 0..fa.dims[2] {
+        for y in 0..ny {
+            for x in 0..nx {
+                let i = (z * ny + y) * nx + x;
+                let v = fa.val[i];
+                if v >= 0.0 {
+                    continue;
+                }
+                let p = [
+                    ((fa.lo[0] + x as i32) as f32 * fa.step + ba.sdf_shift[0]) as f64,
+                    ((fa.lo[1] + y as i32) as f32 * fa.step + ba.sdf_shift[1]) as f64,
+                    ((fa.lo[2] + z as i32) as f32 * fa.step + ba.sdf_shift[2]) as f64,
+                ];
+                let pw = rot(ba.quat, p);
+                let world = [pw[0] + ba.pos[0], pw[1] + ba.pos[1], pw[2] + ba.pos[2]];
+                let rel = [world[0] - bb.pos[0], world[1] - bb.pos[1], world[2] - bb.pos[2]];
+                let q = rot_inv(bb.quat, rel);
+                let node = [
+                    (q[0] as f32 - bb.sdf_shift[0]) / fb.step,
+                    (q[1] as f32 - bb.sdf_shift[1]) / fb.step,
+                    (q[2] as f32 - bb.sdf_shift[2]) / fb.step,
+                ];
+                let wv = fb.sample(node) * fb.step;
+                if wv < 0.0 {
+                    worst = worst.max(-v.max(wv) * fa.step);
+                }
+            }
+        }
+    }
+    worst
+}
+
+#[derive(Default, Clone, Copy)]
+struct Stats {
+    max: f32,
+    mean: f32,
+    pairs: usize,
+    gt1cm: usize,
+    gt5cm: usize,
+}
+
+/// Полный обход пар живых тел с полем.
+fn measure(w: &mut Live) -> Stats {
+    w.gpu.wait_idle();
+    let alive: Vec<usize> = (0..w.bodies.len())
+        .filter(|&i| w.bodies[i].alive && w.bodies[i].sdf.is_some())
+        .collect();
+    let mut d: Vec<f32> = Vec::new();
+    for (i, &a) in alive.iter().enumerate() {
+        for &b in alive.iter().skip(i + 1) {
+            let v = penetration(w, a, b);
+            if v > 0.0 {
+                d.push(v);
+            }
+        }
+    }
+    let max = d.iter().fold(0.0f32, |m, v| m.max(*v));
+    let mean = if d.is_empty() { 0.0 } else { d.iter().sum::<f32>() / d.len() as f32 };
+    Stats {
+        max,
+        mean,
+        pairs: d.len(),
+        gt1cm: d.iter().filter(|v| **v > 0.01).count(),
+        gt5cm: d.iter().filter(|v| **v > 0.05).count(),
+    }
+}
+
+/// Стены замера: тело вне [±WALL_XZ] или ниже пола ставится на стенку.
+fn confine(w: &mut Live) {
+    for b in w.bodies.iter_mut() {
+        if !b.alive {
+            continue;
+        }
+        for k in 0..3 {
+            let lim = if k == 1 { 6.0 } else { WALL_XZ };
+            if b.pos[k] > lim {
+                b.pos[k] = lim;
+                if b.vel[k] > 0.0 {
+                    b.vel[k] = -0.25 * b.vel[k];
+                }
+            } else if b.pos[k] < -lim {
+                b.pos[k] = -lim;
+                if b.vel[k] < 0.0 {
+                    b.vel[k] = -0.25 * b.vel[k];
+                }
+            }
+        }
+        if b.pos[1] < 0.05 {
+            b.pos[1] = 0.05;
+            if b.vel[1] < 0.0 {
+                b.vel[1] = 0.0;
+            }
+        }
+    }
+}
+
+/// Дробить самое крупное тело, пока в мире не станет `target` тел.
+fn fill(w: &mut Live, target: usize) {
+    let mut guard = 0;
+    while w.alive_count() < target && guard < 4000 {
+        guard += 1;
+        let mut best: Option<usize> = None;
+        let mut best_t = 0usize;
+        for (i, b) in w.bodies.iter().enumerate() {
+            if b.alive && b.kind != Kind::Bullet && b.tets.len() > best_t {
+                best_t = b.tets.len();
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else { break };
+        if best_t < 2 * MIN_TETS {
+            break;
+        }
+        let p = w.bodies[i].pos;
+        let before = w.alive_count();
+        w.split(i, [p[0] as f32, p[1] as f32, p[2] as f32], 4000.0, 8);
+        if w.alive_count() == before {
+            break;
+        }
+        if guard % 4 == 0 {
+            w.step(1.0 / 20.0, 10, 18);
+        }
+    }
+}
+
+fn scene_plate(sh: &std::path::Path, ticks: usize) {
+    let mut w = Live::new(sh);
+    let ball = voxelforge_world::tet::TetBody::ball([0.0, 0.0, 0.0], 0.14, 0);
+    let top = w.bodies[0].pos[1] as f64 + 0.6;
+    let slot = w.spawn_tet(&ball, [0.0, top, 0.0], [0.0, -4.0, 0.0], Kind::Target);
+    println!("  [плита] тел {} · слот {slot:?} · старт y {top:.3} · v −4 м/с", w.bodies.len());
+    let dt = 1.0f32 / 20.0;
+    let mut run = Stats::default();
+    let mut last = Stats::default();
+    for t in 0..ticks {
+        w.step(dt, 10, 18);
+        let s = measure(&mut w);
+        if s.pairs > 0 || t % 10 == 9 || t + 1 == ticks {
+            println!(
+                "  [плита] такт {:3} · пар {} · макс {:.4} м · средн {:.4} м · шар y {:.3}",
+                t + 1,
+                s.pairs,
+                s.max,
+                s.mean,
+                w.bodies[1].pos[1]
+            );
+        }
+        run.max = run.max.max(s.max);
+        last = s;
+    }
+    println!(
+        "ИТОГ плита: макс за прогон {:.4} м · в конце макс {:.4} м · средн {:.4} м · пар {}",
+        run.max, last.max, last.mean, last.pairs
+    );
+}
+
+fn scene_pile(sh: &std::path::Path, n: usize, ticks: usize) {
+    let mut w = Live::new(sh);
+    fill(&mut w, n);
+    println!("  [куча {n}] тел собрано: {}", w.alive_count());
+    let dt = 1.0f32 / 20.0;
+    let s0 = measure(&mut w);
+    println!(
+        "  [куча {n}] СРАЗУ после раскола: пар {} · макс {:.4} м · средн {:.4} м · >1 см {} · >5 см {}",
+        s0.pairs, s0.max, s0.mean, s0.gt1cm, s0.gt5cm
+    );
+    let mut run_max = 0.0f32;
+    let mut run_mean = 0.0f32;
+    let mut run_gt1 = 0usize;
+    let mut last = Stats::default();
+    let every = (ticks / 8).max(1);
+    for t in 0..ticks {
+        w.step(dt, 10, 18);
+        confine(&mut w);
+        if t % every == every - 1 || t + 1 == ticks {
+            let s = measure(&mut w);
+            println!(
+                "  [куча {n}] такт {:3} · тел {} · пар {} · макс {:.4} · средн {:.4} · >1 см {} · >5 см {}",
+                t + 1,
+                w.alive_count(),
+                s.pairs,
+                s.max,
+                s.mean,
+                s.gt1cm,
+                s.gt5cm
+            );
+            run_max = run_max.max(s.max);
+            run_mean = run_mean.max(s.mean);
+            run_gt1 = run_gt1.max(s.gt1cm);
+            last = s;
+        }
+    }
+    println!(
+        "ИТОГ куча {n}: макс за прогон {:.4} м · худшее среднее {:.4} м · в конце макс {:.4} м / средн {:.4} м · пар в конце {} · >1 см макс за такт {run_gt1} · тел {}",
+        run_max,
+        run_mean,
+        last.max,
+        last.mean,
+        last.pairs,
+        w.alive_count()
+    );
+}
+
+fn scene_fast(sh: &std::path::Path, speeds: &[f64], ticks: usize) {
+    for &speed in speeds {
+        let mut w = Live::new(sh);
+        w.set_fracture(false);
+        let dt = 1.0f32 / 20.0;
+        for _ in 0..6 {
+            w.step(dt, 10, 18);
+        }
+        let p = w.bodies[0].pos;
+        if !w.shoot([p[0] - 4.0, p[1] + 0.15, p[2]], [1.0, 0.0, 0.0], speed) {
+            println!("  [CCD {speed} м/с] выстрел отклонён");
+            continue;
+        }
+        /* Индекс снаряда — последнее живое тело. */
+        let mut run = Stats::default();
+        let bullet = (0..w.bodies.len())
+            .filter(|&i| w.bodies[i].alive && w.bodies[i].sdf.is_some())
+            .next_back()
+            .unwrap_or(0);
+        let plate_x = p[0];
+        let mut passed = false;
+        for t in 0..ticks {
+            w.step(dt, 10, 18);
+            let s = measure(&mut w);
+            let bx = w.bodies[bullet].pos[0];
+            let bv = w.bodies[bullet].vel[0];
+            if bx > plate_x + 1.0 {
+                passed = true;
+            }
+            if s.pairs > 0 || t + 1 == ticks {
+                println!(
+                    "  [CCD {speed} м/с] такт {:2} · пар {} · макс {:.4} м · средн {:.4} м · снаряд x {:+.3} vx {:+.2}",
+                    t + 1,
+                    s.pairs,
+                    s.max,
+                    s.mean,
+                    bx,
+                    bv
+                );
+            }
+            run.max = run.max.max(s.max);
+        }
+        println!(
+            "ИТОГ CCD {speed} м/с: макс перекрытие за {ticks} тактов {:.4} м · пролёт сквозь плиту {}",
+            run.max,
+            if passed { "ДА" } else { "нет" }
+        );
+    }
+}
+
+fn scene_heap(sh: &std::path::Path, n: usize, ticks: usize) {
+    use voxelforge_world::tet::TetBody;
+    let mut w = Live::new(sh);
+    let plate_top = w.bodies[0].pos[1] + 0.58;
+    /* Детерминированная кладка: та же сцена в обоих прогонах A/B (раскол
+     * Voronoi случаен, а сравнение «до/после» требует одинаковых тел). */
+    let cols = 4usize;
+    let rows = 4usize;
+    let mut made = 0usize;
+    let mut k = 0usize;
+    'outer: for layer in 0..8usize {
+        for iy in 0..rows {
+            for ix in 0..cols {
+                if made >= n {
+                    break 'outer;
+                }
+                let cube = TetBody::cube([0.0, 0.0, 0.0], 2, 1);
+                // детерминированный «джиттер» вместо ГСЧ
+                let jx = 0.012 * (((k * 37) % 5) as f64 - 2.0);
+                let jz = 0.012 * (((k * 53) % 5) as f64 - 2.0);
+                let x = (ix as f64 - (cols as f64 - 1.0) * 0.5) * 0.33 + jx;
+                let z = (iy as f64 - (rows as f64 - 1.0) * 0.5) * 0.33 + jz;
+                let y = plate_top + 0.30 + layer as f64 * 0.34;
+                if w.spawn_tet(&cube, [x, y, z], [0.0, -3.0, 0.0], Kind::Shard).is_none() {
+                    println!("  [кладка {n}] слоты кончились на {made}");
+                    break 'outer;
+                }
+                made += 1;
+                k += 1;
+            }
+        }
+    }
+    println!("  [кладка {n}] тел собрано: {}", w.alive_count());
+    let dt = 1.0f32 / 20.0;
+    let mut run_max = 0.0f32;
+    let mut run_mean = 0.0f32;
+    let mut run_gt1 = 0usize;
+    let mut last = Stats::default();
+    let every = (ticks / 10).max(1);
+    for t in 0..ticks {
+        w.step(dt, 10, 18);
+        if t % every == every - 1 || t + 1 == ticks {
+            let s = measure(&mut w);
+            println!(
+                "  [кладка {n}] такт {:3} · тел {} · пар {} · макс {:.4} · средн {:.4} · >1 см {} · >5 см {}",
+                t + 1,
+                w.alive_count(),
+                s.pairs,
+                s.max,
+                s.mean,
+                s.gt1cm,
+                s.gt5cm
+            );
+            run_max = run_max.max(s.max);
+            run_mean = run_mean.max(s.mean);
+            run_gt1 = run_gt1.max(s.gt1cm);
+            last = s;
+        }
+    }
+    println!(
+        "ИТОГ кладка {n}: макс за прогон {:.4} м · худшее среднее {:.4} м · в конце макс {:.4} м / средн {:.4} м · пар {} · >1 см макс за такт {run_gt1} · тел {} · осколков {}",
+        run_max,
+        run_mean,
+        last.max,
+        last.mean,
+        last.pairs,
+        w.alive_count(),
+        w.shards_made
+    );
+}
+
+fn scene_sink(sh: &std::path::Path, ticks: usize) {
+    use voxelforge_world::tet::TetBody;
+    let mut w = Live::new(sh);
+    let ball = TetBody::ball([0.0, 0.0, 0.0], 0.14, 0);
+    /* Тело СРАЗУ внутри плиты на 10 см — начальное перекрытие, которое солвер
+     * обязан развести. Это верхняя граница того, что вообще бывает в игре
+     * (спавн в теле), и именно тот случай, ради которого делают
+     * позиционную коррекцию. */
+    let y = w.bodies[0].pos[1] + 0.58 - 0.10;
+    let slot = w.spawn_tet(&ball, [0.0, y, 0.0], [0.0, 0.0, 0.0], Kind::Target);
+    println!("  [утоплен] слот {slot:?} · старт y {y:.3} (плита {:.3})", w.bodies[0].pos[1]);
+    let dt = 1.0f32 / 20.0;
+    let mut run = Stats::default();
+    let mut out_tick = None;
+    for t in 0..ticks {
+        w.step(dt, 10, 18);
+        let s = measure(&mut w);
+        if s.max < 0.005 && out_tick.is_none() {
+            out_tick = Some(t + 1);
+        }
+        if t < 12 || s.pairs == 0 || t + 1 == ticks {
+            println!(
+                "  [утоплен] такт {:2} · пар {} · макс {:.4} м · шар y {:.3}",
+                t + 1,
+                s.pairs,
+                s.max,
+                w.bodies[1].pos[1]
+            );
+        }
+        run.max = run.max.max(s.max);
+    }
+    println!(
+        "ИТОГ утоплен: макс {:.4} м · перекрытие < 5 мм на такте {:?} · шар y в конце {:.3}",
+        run.max,
+        out_tick,
+        w.bodies[1].pos[1]
+    );
+}
+
+fn scene_stack(sh: &std::path::Path, n: usize, ticks: usize) {
+    use voxelforge_world::tet::TetBody;
+    let mut w = Live::new(sh);
+    let plate_top = w.bodies[0].pos[1] + 0.58;
+    /* Столб из N кубов: нагрузка копится вниз, и это худший случай для
+     * солвера по просадке (каждая пара «продавливается» весом всего столба). */
+    for i in 0..n {
+        let cube = TetBody::cube([0.0, 0.0, 0.0], 2, 1);
+        let y = plate_top + 0.16 + i as f64 * 0.30;
+        if w.spawn_tet(&cube, [0.0, y, 0.0], [0.0, 0.0, 0.0], Kind::Shard).is_none() {
+            println!("  [столб {n}] слоты кончились на {i}");
+            break;
+        }
+    }
+    println!("  [столб {n}] тел собрано: {}", w.alive_count());
+    let dt = 1.0f32 / 20.0;
+    let mut run_max = 0.0f32;
+    let mut last = Stats::default();
+    let every = (ticks / 10).max(1);
+    for t in 0..ticks {
+        w.step(dt, 10, 18);
+        if t % every == every - 1 || t + 1 == ticks {
+            let s = measure(&mut w);
+            println!(
+                "  [столб {n}] такт {:3} · пар {} · макс {:.4} · средн {:.4} · >1 см {}",
+                t + 1,
+                s.pairs,
+                s.max,
+                s.mean,
+                s.gt1cm
+            );
+            run_max = run_max.max(s.max);
+            last = s;
+        }
+    }
+    println!(
+        "ИТОГ столб {n}: макс за прогон {:.4} м · в конце макс {:.4} м / средн {:.4} м · пар {} · >1 см {}",
+        run_max, last.max, last.mean, last.pairs, last.gt1cm
+    );
+}
+
+fn main() {
+    let sh = find_shaders(None).expect("нет SPIR-V: соберите shaders/spv-out");
+    let ticks: usize = std::env::var("VF_TICKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(80);
+    let n: usize = std::env::var("VF_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let scenes: Vec<String> = std::env::var("VF_SCENES")
+        .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
+        .unwrap_or_else(|_| {
+            vec![
+                "plate".into(),
+                "heap".into(),
+                "pile50".into(),
+                "pile100".into(),
+                "fast".into(),
+            ]
+        });
+    println!("устройство: {} · тактов {ticks} · N {n}", Live::new(&sh).gpu.name);
+    for s in &scenes {
+        match s.as_str() {
+            "plate" => scene_plate(&sh, ticks),
+            "pile50" => scene_pile(&sh, 50, ticks),
+            "pile100" => scene_pile(&sh, n, ticks),
+            "heap" => scene_heap(&sh, n, ticks),
+            "fast" => scene_fast(&sh, &[26.0, 60.0, 120.0, 240.0], 8),
+            "sink" => scene_sink(&sh, (ticks / 2).max(30)),
+            "stack" => scene_stack(&sh, 8, ticks),
+            other => println!("неизвестная сцена: {other}"),
+        }
+    }
+}
