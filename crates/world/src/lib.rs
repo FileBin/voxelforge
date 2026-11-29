@@ -32,3 +32,5 @@ pub mod vfw;
 
 #[cfg(test)]
 mod mesh_rebuild_tests;
+#[cfg(test)]
+mod mesh_coverage_tests;

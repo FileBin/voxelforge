@@ -4354,6 +4354,36 @@ impl GpuSim {
         (verts, i)
     }
 
+    /// Один ИНДЕКС меша тела по номеру (отладка и регресс «меш есть, а кадр рисует
+    /// пустоту»). Кадр привязывает буфер тела с нуля (`firstIndex` локальный), но
+    /// индексы адресуют вершины ВНУТРИ этого буфера — значит значение обязано
+    /// лежать в `[local·MAX_VERTS, (local+1)·MAX_VERTS)`. Глобальный номер слота
+    /// (номер во всём пуле) указывает за буфер, и треугольник не рисуется.
+    pub fn mesh_index_at_dbg(&mut self, body: usize, k: usize) -> Option<u32> {
+        let (m, local) = mesh_slot_layout(body, self.mesh_slots_per_buf);
+        if m >= self.mesh_idx.len() || k >= MAX_MESH_VERTS {
+            return None;
+        }
+        let mut v = [0u32; 1];
+        let st = unsafe {
+            vf_buffer_read(
+                self.ctx,
+                self.mesh_idx[m],
+                local * MESH_SLOT_IDX as usize + k * 4,
+                v.as_mut_ptr() as *mut c_void,
+                4,
+            )
+        };
+        /* Буфер меша по умолчанию device-local: читать его можно только в
+         * отладочном режиме (`VF_MESH_DEBUG=1`). В обычном прогоне — честный
+         * `None`, а не паника пробы. */
+        if st.code != 0 {
+            return None;
+        }
+        self.bytes_down += 4;
+        Some(v[0])
+    }
+
     /// Пары тел из широкого прохода SDF (диагностика: сколько их нашлось и
     /// какие именно — если контактов нет, сразу видно, чья это вина).
     pub fn read_sdf_pairs(&mut self) -> Vec<[u32; 2]> {

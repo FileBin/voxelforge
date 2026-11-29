@@ -118,6 +118,63 @@ impl NodeField {
     pub fn min_abs(&self) -> f32 {
         self.val.iter().fold(f32::MAX, |m, v| m.min(v.abs()))
     }
+
+    /// Даст ли это поле ХОТЬ ОДИН треугольник.
+    ///
+    /// Марчер идёт ЯЧЕЙКАМИ: основание по чётности, 8 углов через узел плюс
+    /// центр. Значит узлы СМЕШАННОЙ чётности (`x` чётный, `y` нечётный, …) не
+    /// попадают ни в одну ячейку и в поверхности не участвуют. Поле, у которого
+    /// нутро целиком лежит на таких узлах, даёт ноль треугольников: тело живое,
+    /// поле на устройстве есть, а на экране его нет. У обычного тела (толще
+    /// пары узлов) это не встречается; у осколка-щепки — да, поэтому такие поля
+    /// надо распознавать и заменять полем из занятости тетов.
+    ///
+    /// Сетка здесь ровно та же, что у `extract_marching` и `marching_tets.comp`:
+    /// ответ совпадает с кадром.
+    pub fn has_marchable_surface(&self) -> bool {
+        let even_up = |v: i32| if v & 1 != 0 { v + 1 } else { v };
+        let even_dn = |v: i32| if v & 1 != 0 { v - 1 } else { v };
+        if self.dims.iter().any(|d| *d < 2) {
+            return false;
+        }
+        let end = [
+            self.lo[0] + self.dims[0] as i32 - 1,
+            self.lo[1] + self.dims[1] as i32 - 1,
+            self.lo[2] + self.dims[2] as i32 - 1,
+        ];
+        let lo = [even_up(self.lo[0]), even_up(self.lo[1]), even_up(self.lo[2])];
+        let hi = [even_dn(end[0]), even_dn(end[1]), even_dn(end[2])];
+        let mut bz = lo[2];
+        while bz <= hi[2] {
+            let mut by = lo[1];
+            while by <= hi[1] {
+                let mut bx = lo[0];
+                while bx <= hi[0] {
+                    /* 9 узлов ячейки: 8 углов + центр. */
+                    let (mut neg, mut pos) = (false, false);
+                    for i in 0..9 {
+                        let n = if i == 8 {
+                            [bx + 1, by + 1, bz + 1]
+                        } else {
+                            [bx + 2 * (i & 1), by + 2 * ((i >> 1) & 1), bz + 2 * ((i >> 2) & 1)]
+                        };
+                        if self.at(n) < 0.0 {
+                            neg = true;
+                        } else {
+                            pos = true;
+                        }
+                        if neg && pos {
+                            return true;
+                        }
+                    }
+                    bx += 2;
+                }
+                by += 2;
+            }
+            bz += 2;
+        }
+        false
+    }
 }
 
 /// Границы блока узлов по набору узлов плюс запас `pad`.
