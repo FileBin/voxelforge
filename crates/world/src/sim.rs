@@ -3769,21 +3769,38 @@ impl GpuSim {
         let mut scan_groups = 1u32;
         for (w, (parent, _out, b)) in jobs.iter().enumerate() {
             let pstep = step_of(*parent);
-            jbuf.push([*parent as f32, 0.0, b.lo[0] as f32, b.lo[1] as f32]);
+            /* Скан идёт ПАРЕНТСКИМ шагом (`ostep = pstep` ниже), а `b.lo`/
+             * `b.dims` лежат в узлах СВОЕЙ сетки осколка. Раньше они отдавались
+             * как есть — сканировался участок, растянутый от нуля узлов в
+             * `pstep/fstep` раз: у осколка далеко от центра тела он съезжал
+             * мимо, скан не находил твёрдого (EmptySolid) или обрезал кусок, и
+             * запекание шло в урезанный бокс (на границе — ровная «крышка»,
+             * которую марчер достраивает за пределы поля: тонкий выступ).
+             * Переводим бокс в узлы РОДИТЕЛЯ — тогда скан видит ровно ту
+             * область, что и запекание, только грубее. */
+            let ratio = if pstep > 0.0 { b.step / pstep } else { 1.0 };
+            let mut slo = [0i32; 3];
+            let mut sdim = [1usize; 3];
+            for a in 0..3 {
+                let lo = (b.lo[a] as f32 * ratio).floor() as i32;
+                let hi = ((b.lo[a] + b.dims[a] as i32) as f32 * ratio).ceil() as i32;
+                slo[a] = lo;
+                sdim[a] = (hi - lo).max(1) as usize;
+            }
+            jbuf.push([*parent as f32, 0.0, slo[0] as f32, slo[1] as f32]);
             jbuf.push([
-                b.lo[2] as f32,
-                b.dims[0] as f32,
-                b.dims[1] as f32,
-                b.dims[2] as f32,
+                slo[2] as f32,
+                sdim[0] as f32,
+                sdim[1] as f32,
+                sdim[2] as f32,
             ]);
             /* в скане узел — родительский, поэтому шаг «осколка» = шаг родителя */
             jbuf.push([pstep, pstep, b.planes.len() as f32, 0.0]);
             for (k, (n, d)) in b.planes.iter().take(SHARD_MAX_PLANES).enumerate() {
                 pbuf[w * SHARD_MAX_PLANES + k] = [n[0], n[1], n[2], *d];
             }
-            scan_groups = scan_groups.max(
-                ((b.dims[0] * b.dims[1] * b.dims[2]) as u32).div_ceil(64),
-            );
+            scan_groups =
+                scan_groups.max(((sdim[0] * sdim[1] * sdim[2]) as u32).div_ceil(64));
         }
         let mut binit = vec![0u8; nj * 32];
         for w in 0..nj {
@@ -5901,6 +5918,37 @@ impl GpuSim {
                 );
             }
             out.extend(c.chunks(5).map(|e| e[0]));
+        }
+        out
+    }
+
+    /// `(indexCount, отброшено треугольников)` КАЖДОГО слота меша — то же, что
+    /// видит кадр, плюс счётчик переполнения слота вершин (слово `firstInstance`
+    /// indirect-команды; шейдер пишет его только под `VF_DEBUG`).
+    ///
+    /// Зачем отдельно от `mesh_stats_dbg`: сводка отвечает «сколько всего
+    /// отброшено», а вопрос «у КОГО именно обрезало поверхность» — по слотам.
+    /// Только чтение, в такте не зовётся.
+    pub fn mesh_slot_stats_dbg(&mut self, bank: usize) -> Vec<(u32, u32)> {
+        let _ = bank;
+        let spb = self.mesh_slots_per_buf.max(1) as usize;
+        let mut out = Vec::with_capacity(self.cap);
+        for m in 0..self.mesh_cmd.len() {
+            let slots = self.cap.saturating_sub(m * spb).min(spb);
+            let mut c = vec![0u32; slots * 5];
+            unsafe {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.mesh_cmd[m],
+                        0,
+                        c.as_mut_ptr() as *mut c_void,
+                        c.len() * 4,
+                    ),
+                    "mesh cmd read (slot stats)",
+                );
+            }
+            out.extend(c.chunks(5).map(|e| (e[0], e[4])));
         }
         out
     }
