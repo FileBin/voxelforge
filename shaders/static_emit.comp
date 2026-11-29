@@ -51,6 +51,9 @@ void main() {
     uint cnt = span[i].y;
     if (cnt == 0u) return;
     uint base = span[i].x;
+    /* Кламп на чтение: пул — потолок и для span[] (см. TET_POOL_TETS). */
+    if (base >= TET_POOL_TETS) return;
+    cnt = min(cnt, TET_POOL_TETS - base);
 
     float m = pc.prm1.z;
     float floor_y = 0.0;

@@ -34,6 +34,9 @@ void main() {
     Body x = b[i];
     uint cnt = span[i].y;
     uint base = span[i].x;
+    /* Кламп на чтение: пул — потолок и для span[] (см. TET_POOL_TETS). */
+    if (base >= TET_POOL_TETS) cnt = 0u;
+    else cnt = min(cnt, TET_POOL_TETS - base);
     vec3 lo = vec3(1e30);
     vec3 hi = vec3(-1e30);
     float infl = length(x.vel_m.xyz) * pc.prm0.x;
