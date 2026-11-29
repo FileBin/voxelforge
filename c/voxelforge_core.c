@@ -786,6 +786,34 @@ vf_status vf_idle(vf_ctx *c) {
     return OK;
 }
 
+/* Сбросить ВСЕ записанные командные буферы обоих потоков.
+ *
+ * Зачем: после уничтожения буфера (рост ёмкости, выход) уже ЗАПИСАННЫЕ
+ * команды продолжают ссылаться на освобождённый VkBuffer. Отправить такую
+ * запись — значит попросить GPU писать в освобождённую память: RADV ловит
+ * GPUVM fault (PERMISSION_FAULTS: 3), amdgpu сбрасывает устройство, и вместе
+ * с нами умирает ring у KWin — рабочий стол рассыпается квадратами.
+ * Валидатор об этом говорит прямо:
+ *   VUID-vkDestroyBuffer-buffer-00922 … in use by VkDescriptorSet … in use by
+ *   VkCommandBuffer.
+ *
+ * Звать только когда устройство затихло (`vf_idle`): сброс исполняющегося
+ * командного буфера — это освобождение дескрипторов под работающим шейдером.
+ */
+vf_status vf_reset_cmds(vf_ctx *c) {
+    if (!c) return ERR(-1, "vf_reset_cmds: нет контекста");
+    for (uint32_t s = 0; s < VF_STREAMS; s++) {
+        pthread_mutex_lock(&c->qlock[s]);
+        for (uint32_t i = 0; i < VF_FRAMES; i++) {
+            if (c->q[s].desc_pool[i])
+                vkResetDescriptorPool(c->dev, c->q[s].desc_pool[i], 0);
+            vkResetCommandBuffer(c->q[s].cb[i], 0);
+        }
+        pthread_mutex_unlock(&c->qlock[s]);
+    }
+    return OK;
+}
+
 uint64_t vf_max_storage_range(vf_ctx *c) { return c ? c->max_storage_range : 0; }
 uint64_t vf_storage_offset_align(vf_ctx *c) { return c ? c->storage_align : 1; }
 
