@@ -57,8 +57,9 @@ fn report(tag: &str, w: &Live, peak_alive: usize, peak_slots: usize, refused_sho
         w.shards_made,
     );
     println!(
-        "[{tag}] пул тетов: занято {tets} из {MAX_POOL_TETS} ({:.1}%), максимум на тело {tmax}",
-        100.0 * tets as f64 / MAX_POOL_TETS as f64
+        "[{tag}] пул тетов: занято {tets} из {} ({:.1}%, потолок {MAX_POOL_TETS}), максимум на тело {tmax}",
+        w.gpu.tets_capacity(),
+        100.0 * tets as f64 / w.gpu.tets_capacity().max(1) as f64
     );
 }
 
