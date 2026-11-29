@@ -240,6 +240,12 @@ pub struct LiveBody {
     pub lines: i32,
     pub kind: Kind,
     pub alive: bool,
+    /// Геометрия этого тела уже РАЗЛОЖЕНА по компонентам поля (раскладка
+    /// родителя делилась на связные куски). Такой осколок больше не делится:
+    /// поле, из которого он запечён, ещё может держать оба куска (бокс
+    /// запекания шире самого куска), и повторное деление рождало пару тел на
+    /// КАЖДОМ следующем ударе — одно и то же тело в логе по 2–3 раза.
+    pub parts_done: bool,
 }
 
 impl LiveBody {
@@ -379,28 +385,252 @@ fn split_into_parts(frags: Vec<TetBody>, log_id: Option<u64>) -> Vec<TetBody> {
     out
 }
 
+/// Итог деления раскладок по компонентам поля родителя.
+///
+/// Деление нужно не всем раскладкам: ячейка Вороного бывает пересекает границу
+/// между двумя связными кусками поля родителя. Такая раскладка заменяется
+/// несколькими — по одной на компоненту, теты уходят один-к-одному.
+struct PartsSplit {
+    /// Раскладки после деления; неделимые остаются как были.
+    bakes: Vec<crate::tet::ShardBake>,
+    /// Параллельно `bakes`: раскладка родилась делением другой раскладки.
+    from_parts: Vec<bool>,
+    /// Параллельно `bakes`: метка компоненты ПОЛЯ, из которой печётся
+    /// раскладка. По ней поле родителя маскируется перед запеканием — иначе в
+    /// поле осколка попадает соседний кусок (кольцо охватывает ядро: сужения
+    /// бокса мало, чужой кусок оказывается ВНУТРИ бокса).
+    own_label: Vec<Option<u32>>,
+    /// Метки узлов поля родителя — нужны для маски.
+    labels: Option<crate::parts::Labels>,
+    /// Число частей у каждого деления (для счётчиков и лога).
+    groups: Vec<u32>,
+    /// Сколько ЛИШНИХ раскладок появилось (сумма «частей − 1»).
+    extra: u32,
+}
+
+impl PartsSplit {
+    fn untouched(bakes: Vec<crate::tet::ShardBake>) -> PartsSplit {
+        let n = bakes.len();
+        PartsSplit {
+            bakes,
+            from_parts: vec![false; n],
+            own_label: vec![None; n],
+            labels: None,
+            groups: Vec::new(),
+            extra: 0,
+        }
+    }
+}
+
+/// Бокс поля раскладки по ЕЁ ТЕТАМ — ровно те же правила, что в
+/// `TetBody::shatter_bakes` (там он считается при рождении раскладки):
+/// вершины только со СВОЕЙ стороны плоскостей среза, запас 4 узла (это один тет:
+/// у тета вершины стоят через два узла поля), обрезка по полю родителя и подъём
+/// шага, если бокс не влезает в слот SDF.
+///
+/// Зачем отдельно: после деления раскладки по компонентам её бокс обязан
+/// сузиться до СВОЕЙ компоненты. Бокс родительской раскладки — это бокс всей
+/// ячейки Вороного, и он накрывает соседний кусок поля: осколок получал поле из
+/// ДВУХ компонент и делился снова на каждом следующем ударе (замер:
+/// `probe_split_loop`, 2→61 тело, 3 повтора).
+fn shard_box_for_tets(
+    f: &crate::field::NodeField,
+    planes: &[([f32; 3], f32)],
+    tets: &[Tet],
+) -> Option<([i32; 3], [usize; 3], f32)> {
+    let step = f.step;
+    if !(step > 0.0) || tets.is_empty() {
+        return None;
+    }
+    let (mut lo_n, mut hi_n) = ([i32::MAX; 3], [i32::MIN; 3]);
+    let (mut lo_all, mut hi_all) = ([i32::MAX; 3], [i32::MIN; 3]);
+    for t in tets {
+        /* у тета свой шаг решётки, у поля свой: переводим через отношение */
+        let s = crate::tet::node_step(t.level) / step;
+        for v in t.v.iter() {
+            let q = [
+                (v.0 as f32 * s).round() as i32,
+                (v.1 as f32 * s).round() as i32,
+                (v.2 as f32 * s).round() as i32,
+            ];
+            let pm = [q[0] as f32 * step, q[1] as f32 * step, q[2] as f32 * step];
+            let mut over = f32::MIN;
+            for (n, d) in planes {
+                over = over.max(n[0] * pm[0] + n[1] * pm[1] + n[2] * pm[2] - *d);
+            }
+            for k in 0..3 {
+                lo_all[k] = lo_all[k].min(q[k]);
+                hi_all[k] = hi_all[k].max(q[k]);
+            }
+            if over > 0.0 {
+                continue;
+            }
+            for k in 0..3 {
+                lo_n[k] = lo_n[k].min(q[k]);
+                hi_n[k] = hi_n[k].max(q[k]);
+            }
+        }
+    }
+    if lo_n[0] > hi_n[0] {
+        /* ни одна вершина не на своей стороне среза — берём бокс по всем */
+        lo_n = lo_all;
+        hi_n = hi_all;
+    }
+    if lo_n[0] > hi_n[0] {
+        return None;
+    }
+    let flo = [f.lo[0], f.lo[1], f.lo[2]];
+    let fhi = [
+        f.lo[0] + f.dims[0] as i32 - 1,
+        f.lo[1] + f.dims[1] as i32 - 1,
+        f.lo[2] + f.dims[2] as i32 - 1,
+    ];
+    let mut lo = [0i32; 3];
+    let mut hi = [0i32; 3];
+    for k in 0..3 {
+        lo[k] = (lo_n[k] - 4).max(flo[k]);
+        hi[k] = (hi_n[k] + 4).min(fhi[k]);
+    }
+    if lo[0] > hi[0] || lo[1] > hi[1] || lo[2] > hi[2] {
+        return None;
+    }
+    let dims = [
+        (hi[0] - lo[0] + 1) as usize,
+        (hi[1] - lo[1] + 1) as usize,
+        (hi[2] - lo[2] + 1) as usize,
+    ];
+    let (step, lo, dims) = crate::tet::shard_field_box(step, &lo, &dims);
+    Some((lo, dims, step))
+}
+
+/// Погасить в поле осколка компоненты БЕЗ единого тета.
+///
+/// Откуда они. Поле осколка = max(поле родителя, плоскости Вороного), и гало
+/// поля родителя (узлы в 1–2 от твёрдого) продолжается за плоскость среза —
+/// на СВОЮ сторону попадает полоска гало соседней ячейки. Массы у неё нет
+/// (ни одного тета), но в поле она — отдельная компонента, и `label_field`
+/// честно видит «распавшееся» поле. Такое тело делится снова на каждом ударе,
+/// а тела из компоненты без тетов не рождается (масса 0) — «деление» шло в
+/// никуда. Поэтому фантомные компоненты гасим сразу после запекания.
+///
+/// Возвращает `(поле изменилось — нужна повторная заливка, компонент С ТЕТАМИ)`.
+fn drop_massless_parts(f: &mut crate::field::NodeField, tets: &[Tet]) -> (bool, usize) {
+    let lab = crate::parts::label_field(f, crate::parts::DEFAULT_ERODE);
+    if lab.count() < 2 {
+        return (false, lab.count());
+    }
+    let mut has = vec![false; lab.count()];
+    for t in tets {
+        let c = t.centroid();
+        let p = [
+            (c[0] / f.step as f64).round() as i32,
+            (c[1] / f.step as f64).round() as i32,
+            (c[2] / f.step as f64).round() as i32,
+        ];
+        let l = lab.at(f, p);
+        if l != u32::MAX {
+            has[l as usize] = true;
+        }
+    }
+    let kept = has.iter().filter(|h| **h).count();
+    if kept == has.len() {
+        return (false, kept);
+    }
+    let empty = (f.step * 4.0).max(0.05);
+    for (i, v) in f.val.iter_mut().enumerate() {
+        let l = lab.label[i];
+        if l != u32::MAX && !has[l as usize] {
+            *v = empty;
+        }
+    }
+    (true, kept)
+}
+
+/// Раскладок больше, чем свободных слотов (`max_new`). Теты «хвоста» НЕ
+/// выбрасываются: они дописываются в ближайшую по центроиду оставшуюся
+/// раскладку, у которой пересчитываются объём, центроид и бокс поля.
+///
+/// Так объём частей равен объёму родителя (инвариант массы), но тело снова
+/// составное — поэтому метка «уже разложено» с него снимается: оно честно
+/// разложится по компонентам, когда освободятся слоты.
+fn fold_overflow(
+    f: &crate::field::NodeField,
+    bakes: &mut Vec<crate::tet::ShardBake>,
+    from_parts: &mut [bool],
+    own_label: &mut Vec<Option<u32>>,
+    max_new: usize,
+) {
+    if max_new < 2 {
+        return;
+    }
+    while bakes.len() > max_new {
+        let Some(last) = bakes.pop() else { break };
+        own_label.pop();
+        let mut best = 0usize;
+        let mut bd = f64::MAX;
+        for (k, b) in bakes.iter().enumerate() {
+            let d: f64 = (0..3)
+                .map(|i| (b.centroid[i] as f64 - last.centroid[i] as f64).powi(2))
+                .sum();
+            if d < bd {
+                bd = d;
+                best = k;
+            }
+        }
+        let kept = &mut bakes[best];
+        let (v0, v1) = (kept.volume as f64, last.volume as f64);
+        let w = (v0 + v1).max(1e-12);
+        let c0 = kept.centroid;
+        let c1 = last.centroid;
+        kept.centroid = [
+            ((c0[0] as f64 * v0 + c1[0] as f64 * v1) / w) as f32,
+            ((c0[1] as f64 * v0 + c1[1] as f64 * v1) / w) as f32,
+            ((c0[2] as f64 * v0 + c1[2] as f64 * v1) / w) as f32,
+        ];
+        kept.volume = (v0 + v1) as f32;
+        kept.tets.extend(last.tets);
+        if let Some((lo, dims, step)) = shard_box_for_tets(f, &kept.planes, &kept.tets) {
+            kept.lo = lo;
+            kept.dims = dims;
+            kept.step = step;
+        }
+        if best < from_parts.len() {
+            from_parts[best] = false;
+        }
+        /* куски разных компонент в одной раскладке: маскировать нечем */
+        if let Some(l) = own_label.get_mut(best) {
+            *l = None;
+        }
+    }
+}
+
 /// Разложить РАСКЛАДКИ осколков на связные части по полю родителя.
 ///
 /// Нужно, когда осколок сам несвязный: поле родителя рвётся там, где детали
 /// тоньше шага сетки. Метки компонент считает устройство (`components.comp`),
 /// CPU только раскладывает теты по метке центроида — теты уходят один-к-одному,
 /// поэтому сумма объёмов раскладок равна объёму до деления (масса точная).
-/// Бокс поля и плоскости среза у под-раскладки те же, что у родительской: они
-/// описывают ту же ячейку Вороного, поле печётся тем же `shard_field.comp`.
+/// Плоскости среза у под-раскладки те же, что у родительской (та же ячейка
+/// Вороного), а БОКС поля — свой, по тетам под-раскладки (`shard_box_for_tets`):
+/// иначе поле осколка остаётся из двух компонент и тело делится снова.
 fn split_bakes_by_parts(
     gpu: &mut GpuSim,
     f: &crate::field::NodeField,
     bakes: Vec<crate::tet::ShardBake>,
     log_id: Option<u64>,
-) -> Vec<crate::tet::ShardBake> {
+) -> PartsSplit {
     let lab = match gpu.run_components(f, crate::parts::DEFAULT_ERODE) {
         Some(g) => g.labels,
         None => crate::parts::label_field(f, crate::parts::DEFAULT_ERODE),
     };
     if lab.count() < 2 {
-        return bakes;
+        return PartsSplit::untouched(bakes);
     }
     let mut out: Vec<crate::tet::ShardBake> = Vec::with_capacity(bakes.len());
+    let mut from_parts: Vec<bool> = Vec::with_capacity(bakes.len());
+    let mut own_label: Vec<Option<u32>> = Vec::with_capacity(bakes.len());
+    let mut counts: Vec<u32> = Vec::new();
+    let mut extra = 0u32;
     for b in bakes {
         let mut groups: Vec<(u32, Vec<Tet>)> = Vec::new();
         for t in &b.tets {
@@ -418,13 +648,19 @@ fn split_bakes_by_parts(
             }
         }
         if groups.len() < 2 {
+            /* раскладка из одной компоненты — но метку запоминаем: поле
+             * родителя всё равно маскируется, иначе в бокс попадёт чужой кусок */
+            own_label.push(Some(groups[0].0));
             out.push(b);
+            from_parts.push(false);
             continue;
         }
         if let Some(id) = log_id {
             println!("тело {id}: раскладка распалась на {} компонент", groups.len());
         }
-        for (_, tets) in groups {
+        counts.push(groups.len() as u32);
+        extra += groups.len() as u32 - 1;
+        for (label, tets) in groups {
             let mut vol = 0.0f64;
             let mut c = [0.0f64; 3];
             for t in &tets {
@@ -436,11 +672,15 @@ fn split_bakes_by_parts(
                 }
             }
             let vol = vol.max(1e-12);
+            /* Бокс — по СВОИМ тетам: ячейка Вороного шире компоненты, и бокс
+             * родительской раскладки затягивал в поле осколка соседний кусок. */
+            let (lo, dims, step) = shard_box_for_tets(f, &b.planes, &tets)
+                .unwrap_or((b.lo, b.dims, b.step));
             out.push(crate::tet::ShardBake {
                 tets,
-                lo: b.lo,
-                dims: b.dims,
-                step: b.step,
+                lo,
+                dims,
+                step,
                 planes: b.planes.clone(),
                 volume: vol as f32,
                 centroid: [
@@ -449,6 +689,45 @@ fn split_bakes_by_parts(
                     (c[2] / vol) as f32,
                 ],
             });
+            own_label.push(Some(label));
+            from_parts.push(true);
+        }
+    }
+    PartsSplit {
+        bakes: out,
+        from_parts,
+        own_label,
+        labels: Some(lab),
+        groups: counts,
+        extra,
+    }
+}
+
+/// Поле родителя с погашенными ЧУЖИМИ компонентами: узлы, которые не входят в
+/// компоненту `keep` и лежат ВНУТРИ (val < 0), становятся пустыми.
+///
+/// Зачем. Бокс раскладки — габарит её тетов, но непустой кусок родителя может
+/// лежать ВНУТРИ этого габарита: кольцо охватывает ядро, и любой крупный
+/// осколок кольца получал в своё поле ядро — фантом без единого тета. Тело
+/// считалось «распавшимся» и делилось заново на каждом ударе. Сузить бокс тут
+/// нельзя: габарит у кольца честно большой. Гасим не свою компоненту.
+///
+/// Пустые узлы (метка `u32::MAX`) НЕ трогаем: их значения — это расстояние до
+/// поверхности, по ним интерполируется срез; гасить их значило бы сдвинуть
+/// поверхность осколка.
+fn mask_field(
+    f: &crate::field::NodeField,
+    lab: &crate::parts::Labels,
+    keep: u32,
+) -> crate::field::NodeField {
+    let mut out = f.clone();
+    if lab.label.len() != out.val.len() {
+        return out;
+    }
+    let empty = (out.step * 4.0).max(0.05);
+    for (i, v) in out.val.iter_mut().enumerate() {
+        if *v < 0.0 && lab.label[i] != keep && lab.label[i] != u32::MAX {
+            *v = empty;
         }
     }
     out
@@ -513,6 +792,16 @@ pub struct Live {
     pub despawn_evicted: usize,
     /// Одноразовое предупреждение о потолке SDF-контактов (см. `SDF_BODY_WARN`).
     sdf_warned: bool,
+    /// Деление РАСКЛАДОК по компонентам поля родителя: сколько раз сработало
+    /// (событий), сколько лишних раскладок появилось и сколько раз тело,
+    /// которое уже делили, попытались разделить снова. Живые логи показывали
+    /// одно и то же тело по 2–3 раза подряд — счётчики и `split_parts_log`
+    /// нужны, чтобы это мерить числом, а не на глаз.
+    pub split_parts_events: u32,
+    pub split_parts_extra: u32,
+    pub split_parts_skipped: u32,
+    /// `(id родителя, число компонент)` по порядку событий.
+    pub split_parts_log: Vec<(u64, u32)>,
     pub last_log: String,
     pub lines_on: bool,
     pub near: f32,
@@ -582,6 +871,7 @@ fn scene_plate() -> (Params, LiveBody, Vec<GpuBody>) {
         lines: -1,
         kind: Kind::Target,
         alive: true,
+        parts_done: false,
     };
     body.rebuild();
     // Ставим плиту ровно на пол по ЛОКАЛЬНЫМ тетраэдрам (это и есть
@@ -606,6 +896,18 @@ fn scene_plate() -> (Params, LiveBody, Vec<GpuBody>) {
         gpu_bodies.push(g);
     }
     (params, body, gpu_bodies)
+}
+
+/// Заявка на раскол из события удара.
+///
+/// `id` — идентификатор тела НА МОМЕНТ заявки: слоты переиспользуются, и осколок
+/// предыдущей заявки того же прохода обязан остаться целым (`slot` совпадёт,
+/// `id` — нет).
+struct CrackJob {
+    slot: usize,
+    id: u64,
+    point: [f32; 3],
+    energy: f32,
 }
 
 impl Live {
@@ -703,6 +1005,10 @@ impl Live {
             despawn_sleep: 0,
             despawn_evicted: 0,
             sdf_warned: false,
+            split_parts_events: 0,
+            split_parts_extra: 0,
+            split_parts_skipped: 0,
+            split_parts_log: Vec::new(),
             last_log: String::new(),
             lines_on: false,
             near: 0.0,
@@ -1266,6 +1572,7 @@ impl Live {
                 lines: -1,
                 kind: Kind::Shard,
                 alive: false,
+                parts_done: false,
                 sdf: None,
                 sdf_shift: [0.0; 3],
             });
@@ -1494,7 +1801,7 @@ impl Live {
     }
 
     fn fracture(&mut self, contacts: &[Vec<collide::Contact>]) {
-        let mut jobs: Vec<(usize, [f32; 3], f32)> = Vec::new();
+        let mut jobs: Vec<CrackJob> = Vec::new();
         for (i, list) in contacts.iter().enumerate() {
             if i >= self.bodies.len() {
                 break;
@@ -1547,7 +1854,12 @@ impl Live {
                     (pi[1] - pn[1] * 0.2) as f32,
                     (pi[2] - pn[2] * 0.2) as f32,
                 ];
-                jobs.push((ti, point, e as f32));
+                jobs.push(CrackJob {
+                    slot: ti,
+                    id: self.bodies[ti].id,
+                    point,
+                    energy: e as f32,
+                });
             }
         }
         self.apply_jobs(jobs);
@@ -1558,7 +1870,7 @@ impl Live {
     /// Раскол по событиям из кольца на устройстве.
     /// Событие: (энергия, тело, партнёр), (нормаль), (точка) — 12 float.
     fn fracture_from_events(&mut self, ev: &[[f32; 12]]) {
-        let mut jobs: Vec<(usize, [f32; 3], f32)> = Vec::new();
+        let mut jobs: Vec<CrackJob> = Vec::new();
         for rec in ev {
             let (e, partner) = (rec[0], rec[2]);
             let i = rec[1] as usize;
@@ -1585,36 +1897,95 @@ impl Live {
             if self.frames < self.bodies[ti].crack_after {
                 continue;
             }
-            jobs.push((ti, [rec[8], rec[9], rec[10]], e));
+            jobs.push(CrackJob {
+                slot: ti,
+                id: self.bodies[ti].id,
+                point: [rec[8], rec[9], rec[10]],
+                energy: e,
+            });
         }
         self.apply_jobs(jobs);
         self.refresh_vmax();
     }
 
     /// Общая часть: разложить заявки на раскол с учётом свободных слотов.
-    fn apply_jobs(&mut self, jobs: Vec<(usize, [f32; 3], f32)>) {
+    ///
+    /// Заявки ДЕДУПЛИЦИРУЮТСЯ по слоту: один удар приходит несколькими
+    /// событиями (контакты в подшагах, CCD + SAT), а раскол — один. Раньше
+    /// вторая заявка колола не исходное тело, а ЕГО ЖЕ ОСКОЛОК, уже занявший
+    /// слот, — то самое повторное деление.
+    fn apply_jobs(&mut self, jobs: Vec<CrackJob>) {
         /* split() заливает буфер тел ЦЕЛИКОМ — значит зеркало обязано быть
          * свежим, иначе остальные тела уедут назад к моменту прошлого чтения.
          * Раскол — событие, поэтому полное чтение здесь допустимо. */
-        if !jobs.is_empty() {
+        let mut merged: Vec<CrackJob> = Vec::with_capacity(jobs.len());
+        /* порядок заявок — по слоту: раскол одного тела не должен зависеть от
+         * порядка прихода событий (детерминизм), и дубликаты идут подряд */
+        let mut jobs = jobs;
+        jobs.sort_by_key(|j| j.slot);
+        for j in jobs {
+            match merged.last_mut() {
+                Some(p) if p.slot == j.slot => {
+                    /* сильнейшая заявка перекрывает слабые */
+                    if j.energy > p.energy {
+                        *p = j;
+                    }
+                }
+                _ => merged.push(j),
+            }
+        }
+        if !merged.is_empty() {
             self.gpu.wait_idle();
             self.sync_all();
         }
-        for (ti, point, energy) in jobs {
-            if !self.bodies[ti].alive {
+        for j in merged {
+            let Some(b) = self.bodies.get(j.slot) else { continue };
+            /* Слот переиспользуется: если в нём уже НЕ то тело, что заявлено
+             * (осколок предыдущей заявки этого же прохода), — не колем. */
+            if !b.alive || b.id != j.id {
+                continue;
+            }
+            /* Свежий осколок: `crack_after` ставится при рождении, повторная
+             * проверка здесь нужна потому, что заявки могли прийти пачкой. */
+            if self.frames < b.crack_after || b.kind == Kind::Bullet || b.tets.len() < MIN_TETS {
                 continue;
             }
             let free = self.free_slots();
             if free < 2 {
                 continue;
             }
-            self.split(ti, point, energy, free.min(8));
+            self.split(j.slot, j.point, j.energy, free.min(8));
         }
     }
 
-    /// Разбить тело ti в точке point. Число осколков и разлёт — от энергии.
-    /// Подтянуть позу одного тела с устройства. Только по событию (раскол,
-    /// включение каркаса): в такте позы на CPU больше не нужны.
+    /// Залить в слот поле родителя, из которого будет печься группа осколков.
+    /// Если известна компонента группы — чужие куски поля погашены маской.
+    fn upload_parent_for_bake(
+        &mut self,
+        slot: usize,
+        f: &crate::field::NodeField,
+        shift: [f32; 3],
+        keep: Option<u32>,
+        labels: Option<&crate::parts::Labels>,
+    ) {
+        let dbg = std::env::var("VF_BAKE_DEBUG").is_ok();
+        let ok = match (keep, labels) {
+            (Some(k), Some(lab)) if lab.count() > 1 => {
+                let mf = mask_field(f, lab, k);
+                self.gpu.upload_sdf_one(slot, &mf, shift)
+            }
+            _ => self.gpu.upload_sdf_one(slot, f, shift),
+        };
+        if dbg {
+            eprintln!(
+                "[bake-dbg] upload_sdf_one слот {slot}: узлов {} lo {:?} шаг {:.4} компонента {keep:?} → {ok}",
+                f.val.len(),
+                f.lo,
+                f.step
+            );
+        }
+    }
+
     fn sync_body(&mut self, i: usize) {
         let Some(g) = self.gpu.read_body(i) else { return };
         if i >= self.bodies.len() || !self.bodies[i].alive {
@@ -1715,101 +2086,100 @@ impl Live {
         out
     }
 
-    /// Разложить ВСЕ живые тела на связные части: инициализация, загрузка и
-    /// ручной вызов. Возвращает число созданных новых тел.
+    /// Разложить ОДНО тело по компонентам ЕГО поля: вырезка поля (без
+    /// перезапекания), теты делятся по центроиду — масса точная. Слот `ti`
+    /// достаётся первой части, остальные получают свободные слоты.
     ///
-    /// Тело, чьё поле распалось на K несвязных кусков, заменяется K телами того
-    /// же материала: теты делятся по центроиду, поэтому масса и момент
-    /// сохраняются; скорость, поворот и признак берутся у родителя.
-    pub fn split_disconnected_bodies(&mut self) -> usize {
-        if !self.split_parts {
+    /// Нужно и при инициализации/загрузке, и при рождении осколка: ячейка
+    /// Вороного режет невыпуклое тело (кольцо) на два-три куска, и такой
+    /// осколок обязан стать НЕСКОЛЬКИМИ телами сразу — иначе он «распадётся»
+    /// на следующем ударе, то есть одно и то же поле будет делиться дважды.
+    fn split_body_parts(&mut self, ti: usize) -> usize {
+        let (id, tq, tpos, tvel, kind) = {
+            let b = &self.bodies[ti];
+            (b.id, b.quat, b.pos, b.vel, b.kind)
+        };
+        let tb = {
+            let tb = TetBody {
+                tets: self.bodies[ti].tets.clone(),
+                level_cap: self.bodies[ti].level_cap,
+                origin: self.bodies[ti].origin,
+                sdf: Default::default(),
+            };
+            if let Some(f) = &self.bodies[ti].sdf {
+                let _ = tb.sdf.set(f.clone());
+            }
+            tb
+        };
+        let parts = self.split_fragments_gpu(vec![tb.clone()], Some(id));
+        if parts.len() < 2 {
             return 0;
         }
-        /* Снимок списка: `free_slot()` дописывает тела в конец, и обход по
-         * живому vec сбился бы на них. */
-        let slots: Vec<usize> = (0..self.bodies.len())
-            .filter(|&i| self.bodies[i].alive && !matches!(self.bodies[i].kind, Kind::Bullet))
-            .collect();
-        let mut made = 0usize;
+        if std::env::var("VF_DEBUG").is_ok() {
+            let sizes: Vec<usize> = parts.iter().map(|p| p.tets.len()).collect();
+            println!("  [parts] тело {id}: {} частей, тетов {sizes:?}", parts.len());
+        }
+        let c = tb.world_centroid();
         let mut touched: Vec<usize> = Vec::new();
-        for ti in slots {
-            let (id, tq, tpos, tvel, kind) = {
-                let b = &self.bodies[ti];
-                (b.id, b.quat, b.pos, b.vel, b.kind)
-            };
-            let tb = {
-                let tb = TetBody {
-                    tets: self.bodies[ti].tets.clone(),
-                    level_cap: self.bodies[ti].level_cap,
-                    origin: self.bodies[ti].origin,
-                    sdf: Default::default(),
-                };
-                if let Some(f) = &self.bodies[ti].sdf {
-                    let _ = tb.sdf.set(f.clone());
-                }
-                tb
-            };
-            let parts = self.split_fragments_gpu(vec![tb.clone()], Some(id));
-            if parts.len() < 2 {
-                continue;
-            }
-            let c = tb.world_centroid();
-            for (k, fr) in parts.iter().enumerate() {
-                let slot = if k == 0 {
-                    ti
-                } else {
-                    match self.free_slot() {
-                        Some(s) => s,
-                        None => {
-                            eprintln!("DIAG split_disconnected: нет свободных слотов");
-                            break;
-                        }
+        let mut made = 0usize;
+        for (k, fr) in parts.iter().enumerate() {
+            let slot = if k == 0 {
+                ti
+            } else {
+                match self.free_slot() {
+                    Some(s) => s,
+                    None => {
+                        eprintln!("DIAG split_body_parts: нет свободных слотов");
+                        break;
                     }
-                };
-                /* Центр части — в координатах решётки; разница с центроидом
-                 * родителя даёт смещение в системе тела. */
-                let lc = fr.world_centroid();
-                let off = rot(
-                    tq,
-                    [
-                        (lc[0] - c[0]) as f64,
-                        (lc[1] - c[1]) as f64,
-                        (lc[2] - c[2]) as f64,
-                    ],
-                );
-                let mut body = LiveBody {
-                    id: self.new_id(),
-                    born: self.ticks,
-                    crack_after: self.frames + 30,
-                    pos: [off[0] + tpos[0], off[1] + tpos[1], off[2] + tpos[2]],
-                    quat: tq,
-                    vel: tvel,
-                    mass: DENSITY * fr.volume(),
-                    radius: 0.2,
-                    tets: fr.tets.clone(),
-                    origin: fr.origin,
-                    sdf: fr.sdf.get().cloned(),
-                    sdf_shift: [0.0; 3],
-                    level_cap: fr.level_cap,
-                    local: Vec::new(),
-                    mesh: -1,
-                    lines: -1,
-                    kind,
-                    alive: true,
-                };
-                body.rebuild();
-                body.radius = body.radius_of();
-                if !self.gpu_collide {
-                    self.mirror[slot] = gpu_body(&body);
                 }
-                if slot < self.bodies.len() {
-                    self.bodies[slot] = body;
-                } else {
-                    self.bodies.push(body);
-                }
-                touched.push(slot);
-                made += 1;
+            };
+            /* Центр части — в координатах решётки; разница с центроидом
+             * родителя даёт смещение в системе тела. */
+            let lc = fr.world_centroid();
+            let off = rot(
+                tq,
+                [
+                    (lc[0] - c[0]) as f64,
+                    (lc[1] - c[1]) as f64,
+                    (lc[2] - c[2]) as f64,
+                ],
+            );
+            let mut body = LiveBody {
+                id: self.new_id(),
+                born: self.ticks,
+                crack_after: self.frames + 30,
+                pos: [off[0] + tpos[0], off[1] + tpos[1], off[2] + tpos[2]],
+                quat: tq,
+                vel: tvel,
+                mass: DENSITY * fr.volume(),
+                radius: 0.2,
+                tets: fr.tets.clone(),
+                origin: fr.origin,
+                sdf: fr.sdf.get().cloned(),
+                sdf_shift: [0.0; 3],
+                level_cap: fr.level_cap,
+                local: Vec::new(),
+                mesh: -1,
+                lines: -1,
+                kind,
+                alive: true,
+                /* Часть получена делением по компонентам поля — повторно
+                 * это тело не делим. */
+                parts_done: true,
+            };
+            body.rebuild();
+            body.radius = body.radius_of();
+            if !self.gpu_collide {
+                self.mirror[slot] = gpu_body(&body);
             }
+            if slot < self.bodies.len() {
+                self.bodies[slot] = body;
+            } else {
+                self.bodies.push(body);
+            }
+            touched.push(slot);
+            made += 1;
         }
         if made > 0 {
             /* Слоты уезжают на устройство сразу: иначе снимок вернёт в слот
@@ -1821,6 +2191,35 @@ impl Live {
             self.gpu.write_slots(&items);
             self.refresh_vmax();
             self.geom_dirty = true;
+        }
+        made
+    }
+
+    /// Разложить ВСЕ живые тела на связные части: инициализация, загрузка и
+    /// ручной вызов. Возвращает число созданных новых тел.
+    ///
+    /// Тело, чьё поле распалось на K несвязных кусков, заменяется K телами того
+    /// же материала: теты делятся по центроиду, поэтому масса и момент
+    /// сохраняются; скорость, поворот и признак берутся у родителя.
+    pub fn split_disconnected_bodies(&mut self) -> usize {
+        if !self.split_parts {
+            return 0;
+        }
+        /* Снимок списка: `free_slot()` дописывает тела в конец, и обход по
+         * живому vec сбился бы на них. Новые тела в ЭТОТ проход не попадают —
+         * иначе одно деление шло бы по кругу (компонента → тело → снова
+         * компонента) в том же такте. */
+        let slots: Vec<usize> = (0..self.bodies.len())
+            .filter(|&i| {
+                let b = &self.bodies[i];
+                /* `parts_done` — поле уже разложено по компонентам: второй
+                 * проход ничего не найдёт, а тело с меткой повторно не делим. */
+                b.alive && !matches!(b.kind, Kind::Bullet) && !b.parts_done
+            })
+            .collect();
+        let mut made = 0usize;
+        for ti in slots {
+            made += self.split_body_parts(ti);
         }
         made
     }
@@ -1886,15 +2285,37 @@ impl Live {
          * родителя (`components.comp`): каждая компонента становится своей
          * раскладкой (свой объём/центроид), плоскости среза и бокс поля
          * наследуются. Масса при этом сохраняется: теты уходят один-к-одному. */
-        if self.split_parts {
+        let mut from_parts = vec![false; bakes.len()];
+        let mut own_label: Vec<Option<u32>> = vec![None; bakes.len()];
+        let mut part_labels: Option<crate::parts::Labels> = None;
+        /* Тело, которое уже делили по компонентам, повторно метками не делим:
+         * `parts_done` означает, что его поле осколка запечено по габариту ОДНОЙ
+         * компоненты. Повторная разметка такого тела — это либо лишний проход по
+         * всему полю на устройстве, либо (что и было багом) новые пары тел на
+         * каждом следующем ударе. */
+        if self.split_parts && !self.bodies[ti].parts_done {
             let parent_id = self.bodies[ti].id;
-            bakes = split_bakes_by_parts(&mut self.gpu, tb.sdf(), bakes, Some(parent_id));
+            let ps = split_bakes_by_parts(&mut self.gpu, tb.sdf(), bakes, Some(parent_id));
+            self.split_parts_extra += ps.extra;
+            self.split_parts_events += ps.groups.len() as u32;
+            for g in &ps.groups {
+                self.split_parts_log.push((parent_id, *g));
+            }
+            bakes = ps.bakes;
+            from_parts = ps.from_parts;
+            own_label = ps.own_label;
+            part_labels = ps.labels;
         }
-        bakes.truncate(max_new);
+        /* Слотов меньше, чем раскладок: ТЕТЫ «хвоста» терять нельзя — объём
+         * частей обязан равняться объёму родителя. Дописываем их в ближайшую
+         * оставшуюся раскладку (её бокс пересчитывается) и снимаем с неё
+         * `parts_done`: тело снова составное и разложится, когда освободятся
+         * слоты. Раньше `truncate(max_new)` просто выбрасывал теты вместе с
+         * массой. */
+        fold_overflow(tb.sdf(), &mut bakes, &mut from_parts, &mut own_label, max_new);
         if bakes.len() < 2 {
             return;
         }
-
         let mass_total: f64 = bakes.iter().map(|b| DENSITY * b.volume as f64).sum();
         let v_rms = (2.0 * 0.20 * energy as f64 / mass_total.max(1e-6))
             .sqrt()
@@ -2009,6 +2430,9 @@ impl Live {
                 lines: -1,
                 kind: Kind::Shard,
                 alive: true,
+                /* Осколок, родившийся делением раскладки по компонентам, уже
+                 * разложен по связности: повторно его не делим. */
+                parts_done: from_parts.get(k).copied().unwrap_or(false),
             };
             body.rebuild();
             body.radius = body.radius_of();
@@ -2037,41 +2461,54 @@ impl Live {
         /* Слот родителя уже занят осколком (`self.bodies[ti]` переписан), но
          * поле родителя живо в `tb` — его и заливаем. `tb.sdf()` — РОВНО то
          * поле, по которому CPU считал бокс и плоскости, поэтому шейдер и CPU
-         * видят одну геометрию. */
-        {
-            let f = tb.sdf();
-            let ok = self.gpu.upload_sdf_one(ti, f, parent_shift);
-            if std::env::var("VF_BAKE_DEBUG").is_ok() {
-                eprintln!(
-                    "[bake-dbg] upload_sdf_one слот {ti}: узлов {} lo {:?} шаг {:.4} → {ok}",
-                    f.val.len(),
-                    f.lo,
-                    f.step
-                );
-            }
-        }
-        /* Осколок, занявший слот родителя, печётся в служебный слот — это
-         * делает `bake_shard_fields`; здесь остаётся разложить отказы. */
-        let jobs: Vec<(usize, usize, &crate::tet::ShardBake)> = born
-            .iter()
-            .map(|(slot, k)| (ti, *slot, &bakes[*k]))
-            .collect();
+         * видят одну геометрию. Заливка — НА КАЖДУЮ КОМПОНЕНТУ: чужой кусок
+         * гасится маской (`mask_field`), иначе он попадает в поле осколка
+         * фантомом без массы, и тело «делится» снова на каждом ударе. */
+        let f_parent = tb.sdf();
         let mut with_field = 0usize;
         let mut lost: Vec<(usize, &'static str)> = Vec::new();
-        if !jobs.is_empty() {
-            let (own, rest): (Vec<_>, Vec<_>) = jobs
-                .into_iter()
-                .partition(|(_, slot, _)| *slot == ti);
-            let mut got: Vec<(usize, Result<crate::sim::BakedShard, crate::sim::BakeFail>)> =
-                Vec::with_capacity(born.len());
-            let v1 = self.gpu.bake_shard_fields(&rest, true);
-            for (i, (_p, slot, _)) in rest.iter().enumerate() {
-                got.push((*slot, v1[i].clone()));
+        /* Осколки, чьё поле всё-таки вышло из двух кусков: их раскладываем
+         * сразу после заливки слотов (см. `split_body_parts`). */
+        let mut to_parts: Vec<usize> = Vec::new();
+        let mut got: Vec<(usize, Result<crate::sim::BakedShard, crate::sim::BakeFail>)> =
+            Vec::with_capacity(born.len());
+        if !born.is_empty() {
+            /* Осколок, занявший слот родителя, печётся ПОСЛЕДНИМ: его
+             * запекание пишет в служебный слот, а в слот родителя перед каждой
+             * группой кладётся (маскированное) поле родителя. */
+            let mut own: Option<(usize, usize)> = None;
+            let mut groups: Vec<(Option<u32>, Vec<(usize, usize)>)> = Vec::new();
+            for (slot, k) in &born {
+                if *slot == ti {
+                    own = Some((*slot, *k));
+                    continue;
+                }
+                let key = own_label.get(*k).copied().flatten();
+                match groups.iter_mut().find(|(g, _)| *g == key) {
+                    Some((_, v)) => v.push((*slot, *k)),
+                    None => groups.push((key, vec![(*slot, *k)])),
+                }
             }
-            let v2 = self.gpu.bake_shard_fields(&own, true);
-            for (i, (_p, slot, _)) in own.iter().enumerate() {
-                got.push((*slot, v2[i].clone()));
+            for (key, g) in &groups {
+                self.upload_parent_for_bake(ti, f_parent, parent_shift, *key, part_labels.as_ref());
+                let jobs: Vec<(usize, usize, &crate::tet::ShardBake)> = g
+                    .iter()
+                    .map(|(slot, k)| (ti, *slot, &bakes[*k]))
+                    .collect();
+                let v = self.gpu.bake_shard_fields(&jobs, true);
+                for (i, (slot, _)) in g.iter().enumerate() {
+                    got.push((*slot, v[i].clone()));
+                }
             }
+            if let Some((slot, k)) = own {
+                let label = own_label.get(k).copied().flatten();
+                self.upload_parent_for_bake(ti, f_parent, parent_shift, label, part_labels.as_ref());
+                let jobs = [(ti, slot, &bakes[k])];
+                let v = self.gpu.bake_shard_fields(&jobs, true);
+                got.push((slot, v[0].clone()));
+            }
+        }
+        {
             for (slot, r) in got {
                 let b = match r {
                     Ok(b) if !b.vals.is_empty() => b,
@@ -2105,15 +2542,26 @@ impl Live {
                         continue;
                     }
                 };
-                self.bodies[slot].sdf = Some(crate::field::NodeField {
+                let mut f = crate::field::NodeField {
                     lo: b.lo,
                     dims: b.dims,
                     val: b.vals,
                     step: b.step,
-                });
+                };
+                /* Компоненты без тетов (гало соседней ячейки за срезом) гасим:
+                 * иначе поле осколка «распадается» навсегда и тело делится
+                 * снова на каждом ударе, а тела из фантома не рождается. */
+                let shift = self.bodies[slot].sdf_shift;
+                let (changed, kept) = drop_massless_parts(&mut f, &self.bodies[slot].tets);
+                if changed {
+                    self.gpu.upload_sdf_one(slot, &f, shift);
+                }
+                if kept >= 2 {
+                    to_parts.push(slot);
+                }
+                self.bodies[slot].sdf = Some(f);
                 /* Дескриптор слота уже на устройстве, но `shift` в нём нулевой
                  * (шейдер не знает центроида осколка). 64 байта вместо 250 КБ. */
-                let shift = self.bodies[slot].sdf_shift;
                 let f = self.bodies[slot].sdf.clone().unwrap();
                 self.gpu.upload_sdf_desc(slot, &f, shift);
                 with_field += 1;
@@ -2153,6 +2601,19 @@ impl Live {
             self.gpu.write_slots(&items);
             self.bodies[ti].crack_after = self.frames + 30;
         self.geom_dirty = true;
+        }
+        /* Осколок, чьё поле всё-таки вышло из двух кусков (ячейка Вороного
+         * режет невыпуклое тело), раскладываем СРАЗУ: иначе то же поле делилось
+         * бы второй раз на следующем ударе. Глубина — 1: у частей поле уже
+         * односвязное (вырезка по компоненте), они помечены `parts_done`. */
+        for slot in to_parts {
+            if slot < self.bodies.len() && self.bodies[slot].alive {
+                let extra = self.split_body_parts(slot);
+                if extra > 0 {
+                    self.split_parts_events += 1;
+                    self.shards_made += extra;
+                }
+            }
         }
         if created >= 2 {
             self.cracks += 1;
@@ -2286,6 +2747,7 @@ impl Live {
             lines: -1,
             kind: Kind::Bullet,
             alive: true,
+            parts_done: false,
         };
         body.rebuild();
         body.radius = body.radius_of();
@@ -2344,6 +2806,7 @@ impl Live {
             lines: -1,
             kind,
             alive: true,
+            parts_done: false,
             /* Возраст считается от такта спавна (TTL снаряда, деспавн). Поле
              * пришло из merge с jitter-веткой; у `spawn_tet` его не было, и
              * сборка падала на E0063 — тело-проба рождалось без возраста. */
@@ -2393,6 +2856,10 @@ impl Live {
         self.despawn_ttl = 0;
         self.despawn_sleep = 0;
         self.despawn_evicted = 0;
+        self.split_parts_events = 0;
+        self.split_parts_extra = 0;
+        self.split_parts_skipped = 0;
+        self.split_parts_log.clear();
         self.last_vmax = 0.0;
         self.last_awake = MAX_BODIES as u32;
         self.pending_vmax = 0.0;
@@ -2663,3 +3130,153 @@ mod parts_tests {
     }
 }
 
+
+#[cfg(test)]
+mod split_loop_tests {
+    //! Инварианты раскола, на которых держится «деление один раз»:
+    //! • поле осколка печётся только из СВОЕЙ компоненты (`mask_field`);
+    //! • компоненты без тетов в поле не остаются (`drop_massless_parts`);
+    //! • теты не теряются, когда раскладок больше, чем слотов (`fold_overflow`);
+    //! • бокс под-раскладки — по её тетам, а не по всей ячейке Вороного.
+    use super::*;
+    use crate::field::NodeField;
+
+    /// Поле из ДВУХ раздельных кусков вдоль X: узлы 1..=3 и 11..=13 заняты
+    /// (щель 7 узлов — шире запаса бокса в 4 узла), между ними пусто со
+    /// значением +0.02 (отличным от «погашенного» +4·шаг — так видно, что
+    /// пустые узлы маска не трогает).
+    fn two_blocks() -> NodeField {
+        let step = crate::tet::node_step(0);
+        let dims = [15usize, 3, 3];
+        let mut val = vec![0.02f32; dims[0] * dims[1] * dims[2]];
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    if (1..=3).contains(&x) || (11..=13).contains(&x) {
+                        val[(z * dims[1] + y) * dims[0] + x] = -0.05;
+                    }
+                }
+            }
+        }
+        NodeField {
+            lo: [0, 0, 0],
+            dims,
+            val,
+            step,
+        }
+    }
+
+    fn tet_near(x: i32) -> Tet {
+        Tet {
+            level: 0,
+            v: [(x, 1, 1), (x + 1, 1, 1), (x, 2, 1), (x, 1, 2)],
+        }
+    }
+
+    #[test]
+    fn mask_field_keeps_only_own_component() {
+        let f = two_blocks();
+        let lab = crate::parts::label_field(&f, crate::parts::DEFAULT_ERODE);
+        assert_eq!(lab.count(), 2, "поле из двух кусков должно дать 2 компоненты");
+        // метка узла 2 и узла 8
+        let a = lab.at(&f, [2, 1, 1]);
+        let b = lab.at(&f, [12, 1, 1]);
+        assert_ne!(a, b);
+        let m = mask_field(&f, &lab, a);
+        assert!(m.at([2, 1, 1]) < 0.0, "своя компонента обязана остаться");
+        assert!(m.at([12, 1, 1]) > 0.0, "чужая компонента должна быть погашена");
+        // пустые узлы не трогаем: иначе сдвинулась бы изоповерхность
+        assert_eq!(m.at([7, 1, 1]), 0.02);
+        // и суммарный объём поля не вырос
+        assert_eq!(m.val.len(), f.val.len());
+    }
+
+    #[test]
+    fn drop_massless_parts_removes_phantom_component() {
+        let mut f = two_blocks();
+        let tets = vec![tet_near(2), tet_near(3)];
+        // до правки: 2 компоненты, теты только в первой
+        assert_eq!(
+            crate::parts::label_field(&f, crate::parts::DEFAULT_ERODE).count(),
+            2
+        );
+        let (changed, kept) = drop_massless_parts(&mut f, &tets);
+        assert!(changed, "фантомная компонента обязана гаситься");
+        assert_eq!(kept, 1, "компонента с тетами одна");
+        assert!(
+            f.at([12, 1, 1]) > 0.0,
+            "узел фантомной компоненты должен стать пустым"
+        );
+        assert!(f.at([2, 1, 1]) < 0.0, "своя компонента не тронута");
+        assert_eq!(
+            crate::parts::label_field(&f, crate::parts::DEFAULT_ERODE).count(),
+            1,
+            "после гашения фантома поле односвязное"
+        );
+    }
+
+    #[test]
+    fn drop_massless_parts_keeps_both_real_pieces() {
+        let mut f = two_blocks();
+        // теты есть в ОБОИХ кусках — это настоящее двухчастное тело
+        let tets = vec![tet_near(2), tet_near(11)];
+        let (changed, kept) = drop_massless_parts(&mut f, &tets);
+        assert!(!changed, "гасить нечего: у обеих компонент есть масса");
+        assert_eq!(kept, 2);
+    }
+
+    fn bake(tets: Vec<Tet>, x: f32) -> crate::tet::ShardBake {
+        let vol: f32 = tets.iter().map(|t| t.volume()).sum();
+        crate::tet::ShardBake {
+            tets,
+            lo: [0; 3],
+            dims: [15, 3, 3],
+            step: crate::tet::node_step(0),
+            planes: Vec::new(),
+            volume: vol,
+            centroid: [x, 1.5, 1.5],
+        }
+    }
+
+    #[test]
+    fn fold_overflow_keeps_all_tets() {
+        let f = two_blocks();
+        let mut bakes = vec![bake(vec![tet_near(1)], 1.0), bake(vec![tet_near(2)], 2.0), bake(vec![tet_near(3)], 3.0)];
+        let vol: f32 = bakes.iter().map(|b| b.volume).sum();
+        let n_tets: usize = bakes.iter().map(|b| b.tets.len()).sum();
+        let mut from_parts = vec![true, true, true];
+        let mut own_label = vec![Some(0), Some(0), Some(0)];
+        fold_overflow(&f, &mut bakes, &mut from_parts, &mut own_label, 2);
+        assert_eq!(bakes.len(), 2, "раскладок не больше, чем слотов");
+        assert_eq!(
+            bakes.iter().map(|b| b.tets.len()).sum::<usize>(),
+            n_tets,
+            "теты хвоста обязаны переехать, а не потеряться"
+        );
+        let vol2: f32 = bakes.iter().map(|b| b.volume).sum();
+        assert!((vol - vol2).abs() < 1e-9, "объём частей = объём родителя");
+        assert!(own_label.iter().any(|l| l.is_none()), "слитая раскладка не маскируется");
+    }
+
+    #[test]
+    fn shard_box_covers_only_own_tets() {
+        let f = two_blocks();
+        // осколок в левом куске: бокс — его габарит плюс 4 узла, и до второго
+        // куска (узлы 7..=9) он не дотягивается
+        let tets = vec![tet_near(1)];
+        let (lo, dims, step) = shard_box_for_tets(&f, &[], &tets).expect("бокс считается");
+        /* границы бокса в УЗЛАХ ПОЛЯ РОДИТЕЛЯ: у бокса свой шаг (может быть
+         * мельче), поэтому метры переводим обратно в узлы родителя */
+        assert!(step > 0.0, "шаг бокса обязан быть положительным");
+        let k = step / f.step;
+        let (x0, x1) = (lo[0] as f32 * k, (lo[0] as f32 + dims[0] as f32) * k);
+        assert!(x0 >= 0.0, "бокс не уходит левее поля");
+        assert!(
+            x1 <= 9.0,
+            "бокс не должен дотягиваться до второго куска поля (x1 в узлах {x1})"
+        );
+        assert!(x1 >= 5.0, "запас 4 узла вокруг своих тетов обязан быть");
+        // и сам тет попадает внутрь
+        assert!(x0 <= 1.0 && x1 >= 4.0);
+    }
+}
