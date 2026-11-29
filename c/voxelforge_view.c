@@ -880,6 +880,26 @@ static int swapchain_size_ok(vf_view *v) {
     return e.width == v->extent.width && e.height == v->extent.height;
 }
 
+/* Бинарные семафоры «образ готов к показу» — свои на индекс образа (см.
+ * vf_view_end). При пересоздании swapchain их состояние НЕИЗВЕСТНО: если показ
+ * вернул OUT_OF_DATE, он мог не съесть ожидание, и семафор остался взведённым.
+ * Подать взведённый бинарный семафор в submit — нарушение (VUID-vkQueueSubmit-
+ * pSignalSemaphores-00066 и «semaphore already signaled»), поэтому набор
+ * создаётся заново: новый семафор заведомо не взведён. Стоит это 8
+ * vkCreateSemaphore на ресайз — дешевле, чем ловить это руками. */
+static int remake_image_semaphores(vf_view *v) {
+    VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (uint32_t i = 0; i < MAX_SWAP; i++) {
+        if (v->sem_done_img[i]) vkDestroySemaphore(v->dev, v->sem_done_img[i], NULL);
+        v->sem_done_img[i] = VK_NULL_HANDLE;
+        if (vkCreateSemaphore(v->dev, &si, NULL, &v->sem_done_img[i]) != VK_SUCCESS) {
+            fprintf(stderr, "[view] ресайз: семафоры образов не созданы — кадр пропущен\n");
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* Пересоздать swapchain под текущий размер окна.
  *
  * Всё, что от него зависит (образы, вьюхи, буферы глубины, framebuffers),
@@ -906,6 +926,10 @@ static int recreate_swapchain(vf_view *v) {
      * уничтоженным VkImageView из записанного command buffer. */
     vf_idle(v->core);
     drop_swapchain(v);
+    if (!remake_image_semaphores(v)) {
+        v->sc_stale = 1;
+        return 0;
+    }
     v->extent = ne;
     if (!make_swapchain(v) || !make_depth(v) || !make_framebuffers(v)) {
         /* Полусозданное снимаем сразу: иначе образы/память утекут, а кадр
