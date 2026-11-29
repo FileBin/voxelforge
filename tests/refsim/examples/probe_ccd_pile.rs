@@ -93,7 +93,7 @@ fn build_pile(w: &mut Live, want: usize) -> Vec<usize> {
      * остановил бы шар — сцена не различила бы правку), а 1.15 кг шар
      * прошивает насквозь по импульсу. 3 кг — ровно тот режим, где шар
      * останавливает ЦЕПОЧКА попаданий, а не первое. */
-    let shard_kg = env_f32("VF_SHARD_KG", 3.0).max(0.05);
+    let shard_kg = env_f32("VF_SHARD_KG", 4.0).max(0.05);
     let (sx, sy, sz) = (0.30f32, 0.30f32, 0.30f32);
     let (nx, ny, nz) = (9usize, 5usize, 1usize);
     let mut pile = Vec::new();
