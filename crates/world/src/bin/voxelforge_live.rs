@@ -485,6 +485,12 @@ enum Cmd {
     SetLines(bool),
     /// F3: включить/выключить диагностику стадий (таблица + оверлей).
     TogglePerf,
+    /// Остановить такт и подтвердить остановку. Пока такт стоит, он не трогает
+    /// Vulkan: окно можно освобождать, не гоняя `vkDeviceWaitIdle` против его
+    /// submit'а (валидатор: UNASSIGNED-Threading-MultipleThreads-Write).
+    Pause,
+    /// Выйти из потока. `Live` уничтожается в нём — девайс умирает ПОСЛЕ окна.
+    Quit,
 }
 
 struct SnapOut {
@@ -527,6 +533,10 @@ enum Sim {
     Thread {
         shared: std::sync::Arc<std::sync::Mutex<Shared>>,
         tx: std::sync::mpsc::Sender<Cmd>,
+        /// Подтверждение остановки такта (см. `Sim::pause`).
+        ack: std::sync::mpsc::Receiver<()>,
+        /// Поток такта: `Live` (и девайс Vulkan) умирает В НЁМ, после окна.
+        join: Option<std::thread::JoinHandle<()>>,
     },
 }
 
@@ -534,6 +544,16 @@ enum Sim {
 /// физическому потоку, поэтому передача владения потоком безопасна.
 struct LiveSend(Live);
 unsafe impl Send for LiveSend {}
+
+impl Drop for Sim {
+    fn drop(&mut self) {
+        /* Порядок выхода задаёт main (pause → окно → finish); здесь — страховка
+         * для путей, где main вернулся раньше: без неё поток такта пережил бы
+         * девайс и упал в submit'е. */
+        self.pause();
+        self.finish();
+    }
+}
 
 fn kind_code(k: voxelforge_world::live::Kind) -> u8 {
     match k {
@@ -659,8 +679,9 @@ impl Sim {
             log: String::new(),
         }));
         let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
+        let (ack_tx, ack) = std::sync::mpsc::channel::<()>();
         let sh = shared.clone();
-        std::thread::spawn(move || {
+        let join = std::thread::spawn(move || {
             // Мир с его девайсом уже создан в главном потоке и переехал сюда
             // целиком: девайс один на физику и окно.
             let mut live = live;
@@ -670,6 +691,7 @@ impl Sim {
             let start = std::time::Instant::now();
             let mut last = std::time::Instant::now();
             let mut acc = 0.0f32;
+            let mut paused = false;
             /* Снимок ПРОШЛОГО такта для двух очередей: кадр читает банк
              * прошлой публикации, и тела в нём — оттуда же. */
             let mut held_bodies: Option<Vec<BSnap>> = None;
@@ -685,7 +707,19 @@ impl Sim {
                             let on = live.gpu.perf_toggle();
                             sh.lock().unwrap().perf_on = on;
                         }
+                        /* Остановка: подтверждаем и больше не трогаем Vulkan.
+                         * Возвращение из замыкания уничтожает `Live` — уже
+                         * после того, как главный поток отпустил окно. */
+                        Cmd::Pause => {
+                            paused = true;
+                            let _ = ack_tx.send(());
+                        }
+                        Cmd::Quit => return,
                     }
+                }
+                if paused {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
                 }
                 let now = std::time::Instant::now();
                 let dt = now.duration_since(last).as_secs_f32().clamp(0.0005, 0.25);
@@ -812,7 +846,7 @@ impl Sim {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         });
-        Ok(Sim::Thread { shared, tx })
+        Ok(Sim::Thread { shared, tx, ack, join: Some(join) })
     }
 
     fn shoot(&mut self, from: [f64; 3], dir: [f64; 3], speed: f64) {
@@ -864,6 +898,27 @@ impl Sim {
             }
             Sim::Thread { tx, .. } => {
                 let _ = tx.send(Cmd::TogglePerf);
+            }
+        }
+    }
+
+    /// Остановить такт и дождаться подтверждения: после этого поток не трогает
+    /// Vulkan, и окно можно освобождать, не гоняя `vkDeviceWaitIdle` против его
+    /// submit'а. Девайс при этом ещё жив (он в `Live` внутри потока).
+    fn pause(&mut self) {
+        if let Sim::Thread { tx, ack, .. } = self {
+            let _ = tx.send(Cmd::Pause);
+            let _ = ack.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    }
+
+    /// Дождаться выхода потока такта. `Live` уничтожается В НЁМ — значит девайс
+    /// умирает после того, как окно отпустило свои объекты, и не раньше.
+    fn finish(&mut self) {
+        if let Sim::Thread { tx, join, .. } = self {
+            let _ = tx.send(Cmd::Quit);
+            if let Some(h) = join.take() {
+                let _ = h.join();
             }
         }
     }
@@ -1149,7 +1204,13 @@ fn main() {
 
     // В интерактивном режиме физика уходит в свой поток; в скриптовом
     // (--frames) она остаётся здесь, чтобы прогон был воспроизводимым.
-    let mut sim = if max_frames > 0 {
+    // VF_THREADED=1 — прогнать и скриптовый режим теми же ДВУМЯ потоками, что
+    // у живого окна. Нужно пробе scripts/validation-grow.sh: класс «буфер
+    // освобождён под записанными командами» по определению гонка такта и кадра,
+    // и в одном потоке её не увидеть (кадр не может записываться одновременно
+    // с ростом ёмкости).
+    let threaded = max_frames == 0 || std::env::var("VF_THREADED").is_ok();
+    let mut sim = if !threaded {
         Sim::direct(live, tets_at_start, sleep_on, fracture_on)
     } else {
         match Sim::threaded(live, tick, tets_at_start, sleep_on, fracture_on, substeps_arg, iterations_arg) {
@@ -1734,5 +1795,13 @@ fn main() {
         );
     }
 
+    /* Остановить такт ПЕРЕД разбором окна. Штатный порядок был обратный:
+     * vf_view_free зовёт vkDeviceWaitIdle, а поток такта в это время ещё
+     * работает и отправляет submit'ы — валидатор даёт
+     * UNASSIGNED-Threading-MultipleThreads-Write, а на живом RADV это падение
+     * в деструкторах (через 60 с после старта в dmesg — segfault в libc).
+     * Девайс после pause жив; он умирает в `finish`, когда окна уже нет. */
+    sim.pause();
     unsafe { vf_view_free(view) };
+    sim.finish();
 }

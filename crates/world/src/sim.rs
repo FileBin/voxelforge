@@ -53,11 +53,19 @@ unsafe extern "C" {
     pub fn vf_max_storage_range(c: *mut c_void) -> u64;
     pub fn vf_storage_offset_align(c: *mut c_void) -> u64;
     pub fn vf_idle(c: *mut c_void) -> VfStatus;
-    /// Сброс всех записанных команд: после уничтожения буферов записанные
-    /// команды держат ссылки на освобождённые VkBuffer, и их отправка — это
-    /// запись в освобождённую память (GPUVM fault → сброс устройства, KWin
-    /// теряет ring). Звать после vf_idle и ДО освобождения буферов.
+
+    /// Погасить записанные команды (обнулить command buffer'ы и пулы
+    /// дескрипторов), см. одноимённую функцию в `c/voxelforge_core.c`.
+    ///
+    /// Нужен до освобождения буферов: записанная команда продолжает ссылаться
+    /// на `VkBuffer` и после того, как fence закрылся, а отправка такой записи —
+    /// это запись в освобождённую память. Тогда валидатор говорит
+    /// `VUID-vkDestroyBuffer-buffer-00922`, RADV ловит GPUVM fault
+    /// (`PERMISSION_FAULTS: 3`), amdgpu сбрасывает устройство — и вместе с нами
+    /// умирает ring у KWin (рабочий стол в квадратах).
     pub fn vf_reset_cmds(c: *mut c_void) -> VfStatus;
+    /// То же для одного потока: рост ёмкости гасит команды только такта.
+    pub fn vf_reset_cmds_stream(c: *mut c_void, stream: u32) -> VfStatus;
     pub fn vf_shutdown(c: *mut c_void);
     pub fn vf_device_info(c: *mut c_void, name: *mut c_char, len: usize, api: *mut u32) -> VfStatus;
     pub fn vf_buffer_new(c: *mut c_void, bytes: usize, host: i32, out: *mut *mut c_void) -> VfStatus;
@@ -419,6 +427,29 @@ fn body_cap_override() -> Option<usize> {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&v| v > 0)
+}
+
+/// ПРОБА (`VF_PROBE_GROW_GAP_MS`), в обычном запуске 0: пауза между
+/// ожиданием такта (+`vf_reset_cmds_stream`) и первым `vkDestroyBuffer` при
+/// росте ёмкости.
+///
+/// `vkDeviceWaitIdle` НЕ барьер против submit'а из другого потока: кадр может
+/// отправить команды сразу после того, как idle вернулся, и до `free`. Тогда
+/// на момент `vkDestroyBuffer` у кадра висит незакрытый (pending) command
+/// buffer, который ссылается на освобождаемый буфер: валидатор —
+/// `VUID-vkDestroyBuffer-buffer-00922`, RADV — GPUVM fault. В обычном прогоне
+/// это окно микросекундное; пауза делает его воспроизводимым для
+/// `scripts/validation-grow.sh`, который и проверяет, что кадру не отдают
+/// буферы, которые сейчас освободят.
+fn probe_grow_gap() {
+    if let Some(ms) = std::env::var("VF_PROBE_GROW_GAP_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
 }
 
 /// Слотов в пуле SDF при ёмкости `cap`: по слоту на тело плюс служебный
@@ -915,10 +946,12 @@ pub struct GpuSim {
     /// ёмкости оба банка пусты, и первый сбор обязан покрыть и читаемый банк:
     /// иначе кадр до следующей публикации рисует пустые indirect-команды.
     mesh_bank_valid: [bool; 2],
-    /// Меш-буферы прошлых ёмкостей. Окно снимком кадра могло запомнить их
-    /// хэндлы ДО роста; освобождать сразу нельзя — vkCmdBindVertexBuffers на
+    /// Буферы прошлых ёмкостей, которые ЧИТАЕТ КАДР: меши и банки состояния.
+    /// Окно снимком кадра могло запомнить их хэндлы ДО роста; освобождать
+    /// сразу нельзя — vkCmdBindVertexBuffers/vkCmdBindDescriptorSets на
     /// освобождённый VkBuffer валит процесс (VUID-pBuffers-parameter,
-    /// «Invalid VkBuffer Object»). Доживают до Drop и освобождаются там.
+    /// «Invalid VkBuffer Object») либо даёт `VUID-vkDestroyBuffer-buffer-00922`
+    /// прямо на росте. Доживают до Drop и освобождаются там.
     mesh_retired: Vec<*mut c_void>,
     /// Готовность банков мешей: 2 u32, «сколько слотов с indexCount>0».
     /// Пишет марчер (atomicAdd); CPU читает 4 байта сразу после синхронной
@@ -1183,14 +1216,19 @@ impl GpuSim {
         let new_pool_tets = new_cap * 1024;
         let ctx = self.ctx;
         unsafe {
-            check_status(vf_idle(ctx), "grow/vf_idle");
-            /* Команды записаны со СТАРЫМИ дескрипторами. Освободить буфер, на
-             * который ссылается записанная команда, и потом её отправить —
-             * запись в освобождённую память: RADV ловит GPUVM fault, amdgpu
-             * сбрасывает устройство, KWin теряет ring (квадраты на экране).
-             * Сбрасываем команды, пока буферы ещё живы. */
-            check_status(vf_reset_cmds(ctx), "grow/vf_reset_cmds");
+
+            /* Ждём ТОЛЬКО свой поток. `vkDeviceWaitIdle` здесь — две ошибки:
+             * (1) это гонка с `vkQueuePresentKHR` кадра (валидатор:
+             * UNASSIGNED-Threading-MultipleThreads-Write — воспроизведено),
+             * (2) он не барьер против submit'а из ДРУГОГО потока, а значит не
+             * закрывает окно «idle вернулся → кадр отправил команды → free».
+             * Фенс последнего такта гарантирует, что все команды такта
+             * исполнены. Буферы, которые читает кадр, здесь не освобождаются —
+             * они уходят в `retired` (см. ниже). */
+            check_status(vf_wait_stream(ctx, 0, 0), "grow/wait_tick");
+            check_status(vf_reset_cmds_stream(ctx, 0), "grow/reset_cmds");
         }
+        probe_grow_gap();
         /* Все переносимые буферы host-visible: снимаем их содержимое в
          * память процесса (это событие, а не такт). */
         let read = |b: *mut c_void, bytes: usize| -> Vec<u8> {
@@ -1222,8 +1260,15 @@ impl GpuSim {
         };
         /* Старые буферы, зависящие от ёмкости, — освободить ДО аллокации
          * новых: пик памяти при росте не должен быть «старое + новое». */
-        free(self.bodies[0], old_cap * BODY_BYTES);
         free(self.bodies[1], old_cap * BODY_BYTES);
+        /* bodies[0] в ОДНООЧЕРЕДНОМ режиме — тот самый буфер тел, который
+         * читает кадр (`body_buffer()`). `vf_idle` не является барьером против
+         * submit'а из другого потока: кадр может отправить команды сразу после
+         * idle и ДО этого free, и тогда на момент `vkDestroyBuffer` у него
+         * висит pending command buffer → VUID-vkDestroyBuffer-buffer-00922,
+         * а на RADV — запись в освобождённую память (GPUVM fault). Поэтому он
+         * тоже уходит в `retired`; bodies[1] кадру не виден и освобождается. */
+        self.mesh_retired.push(self.bodies[0]);
         free(self.list, old_cap * CAP * 48);
         free(self.imp, old_cap * CAP * 32);
         free(self.tets, old_pool * 64);
@@ -1242,8 +1287,14 @@ impl GpuSim {
         free(self.part_tab, part_words);
         free(self.part_cnt, old_cap * 4);
         free(self.ccd_claim, (CCD_PAIR_SLOTS + old_cap) * 4);
-        free(self.bank[0], old_cap * BODY_BYTES);
-        free(self.bank[1], old_cap * BODY_BYTES);
+        /* Банки состояния ЧИТАЕТ КАДР: их хэндлы сидят в снимке, снятом до
+         * роста, и могут быть привязаны в ещё ЗАПИСЫВАЕМОМ command buffer
+         * окна. Уничтожить такой буфер — это VUID-vkDestroyBuffer-buffer-
+         * 00922 (in use by VkDescriptorSet … in use by VkCommandBuffer) и
+         * use-after-free на следующем кадре. Поэтому — в `retired`, вместе с
+         * мешами; освобождаются только в Drop, когда окна уже нет. */
+        self.mesh_retired.push(self.bank[0]);
+        self.mesh_retired.push(self.bank[1]);
         free(self.draw, old_cap * 32);
         /* Меш-буферы НЕ освобождаем: окно могло запомнить их хэндлы в снимке
          * кадра, снятом до роста. Освобождение здесь — это bind освобождённого
@@ -5287,6 +5338,11 @@ impl Drop for GpuSim {
              * буферы. Без этого драйвер падал на втором мире в одном процессе
              * (segfault в probe_fastshot после первого прогона). */
             check_status(vf_idle(self.ctx), "vf_idle");
+            /* И погасить записанные команды: без этого `vkDestroyBuffer`
+             * ниже попадает под уже записанные, но не исполняемые команды
+             * (VUID-vkDestroyBuffer-buffer-00922). В Drop это последняя
+             * точка, где буферы можно освободить безопасно. */
+            check_status(vf_reset_cmds(self.ctx), "vf_reset_cmds");
             for p in &self.pipes {
                 vf_pipeline_free(self.ctx, *p);
             }

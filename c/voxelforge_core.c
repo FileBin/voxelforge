@@ -800,16 +800,23 @@ vf_status vf_idle(vf_ctx *c) {
  * Звать только когда устройство затихло (`vf_idle`): сброс исполняющегося
  * командного буфера — это освобождение дескрипторов под работающим шейдером.
  */
-vf_status vf_reset_cmds(vf_ctx *c) {
+vf_status vf_reset_cmds_stream(vf_ctx *c, uint32_t s) {
     if (!c) return ERR(-1, "vf_reset_cmds: нет контекста");
+    if (s >= VF_STREAMS) return ERR(-2, "vf_reset_cmds: нет такого потока");
+    pthread_mutex_lock(&c->qlock[s]);
+    for (uint32_t i = 0; i < VF_FRAMES; i++) {
+        if (c->q[s].desc_pool[i])
+            vkResetDescriptorPool(c->dev, c->q[s].desc_pool[i], 0);
+        vkResetCommandBuffer(c->q[s].cb[i], 0);
+    }
+    pthread_mutex_unlock(&c->qlock[s]);
+    return OK;
+}
+
+vf_status vf_reset_cmds(vf_ctx *c) {
     for (uint32_t s = 0; s < VF_STREAMS; s++) {
-        pthread_mutex_lock(&c->qlock[s]);
-        for (uint32_t i = 0; i < VF_FRAMES; i++) {
-            if (c->q[s].desc_pool[i])
-                vkResetDescriptorPool(c->dev, c->q[s].desc_pool[i], 0);
-            vkResetCommandBuffer(c->q[s].cb[i], 0);
-        }
-        pthread_mutex_unlock(&c->qlock[s]);
+        vf_status st = vf_reset_cmds_stream(c, s);
+        if (st.code != 0) return st;
     }
     return OK;
 }

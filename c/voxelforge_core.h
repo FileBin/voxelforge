@@ -98,6 +98,9 @@ uint32_t vf_ctx_family(vf_ctx *c);
 vf_status vf_idle(vf_ctx *c);
 /* Сбросить все записанные команды (см. .c). Звать после vf_idle и перед освобождением буферов. */
 vf_status vf_reset_cmds(vf_ctx *c);
+/* То же для ОДНОГО потока: рост ёмкости трогает только команды такта —
+ * командные буферы кадра принадлежат другому потоку. */
+vf_status vf_reset_cmds_stream(vf_ctx *c, uint32_t stream);
 
 void vf_ctx_lock(vf_ctx *c);
 void vf_ctx_unlock(vf_ctx *c);
