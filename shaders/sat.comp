@@ -80,6 +80,8 @@ void main() {
     uint ia = span[ba].x + ta;
     uint ib = span[bb].x + tb;
     if (ta >= span[ba].y || tb >= span[bb].y) return;
+    /* Кламп на чтение: тет обязан лежать в пуле (см. TET_POOL_TETS). */
+    if (ia >= TET_POOL_TETS || ib >= TET_POOL_TETS) return;
 
     vec3 a[4];
     vec3 b[4];

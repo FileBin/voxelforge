@@ -55,6 +55,8 @@ void aabb(uint body, uint tet_in_body, out vec3 lo, out vec3 hi, out bool ok) {
     Body x = b[body];
     if (tet_in_body >= span[body].y) return;
     uint idx = (span[body].x + tet_in_body) * 4u;
+    /* Кламп на чтение: тет обязан лежать в пуле (см. TET_POOL_TETS). */
+    if (idx / 4u >= TET_POOL_TETS) return;
     vec3 v0 = qrot(x.quat, tets[idx + 0u].xyz) + x.pos_r.xyz;
     vec3 v1 = qrot(x.quat, tets[idx + 1u].xyz) + x.pos_r.xyz;
     vec3 v2 = qrot(x.quat, tets[idx + 2u].xyz) + x.pos_r.xyz;

@@ -70,6 +70,8 @@ void main() {
     if (x.misc.y > 0.5) return; /* спящее тело контакты не трогает */
     uint base = span[bi].x;
     if (t >= span[bi].y) return;
+    /* Кламп на чтение: работа пришла от CPU, но пул ей всё равно потолок. */
+    if (base >= TET_POOL_TETS || t >= TET_POOL_TETS - base) return;
 
     vec3 v[4];
     for (int k = 0; k < 4; k++) {

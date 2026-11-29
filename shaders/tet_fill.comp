@@ -41,6 +41,9 @@ void main() {
     uint cnt = span[body].y;
     if (cnt == 0u) return;
     uint base = span[body].x;
+    /* Кламп на чтение: пул — потолок и для span[] (см. TET_POOL_TETS). */
+    if (base >= TET_POOL_TETS) return;
+    cnt = min(cnt, TET_POOL_TETS - base);
 
     /* Клетка = params.cell (0.16). Мелкая клетка (0.08) утраивала число
      * ячеек сетки, а скан по ней однопоточный — на реальной карте это и был
