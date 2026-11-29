@@ -230,4 +230,21 @@ fn main() {
         w.alive_count(),
         w.gpu.alloc_bytes() >> 20
     );
+
+    /* Кто именно остался без меша: без этого «мешей 58 из 59» не отличить от
+     * догадки. Печатаем тетов и наличие поля у каждого такого слота. */
+    let empty: Vec<(usize, usize, bool)> = (0..w.bodies.len())
+        .filter(|&i| w.bodies[i].alive)
+        .map(|i| (i, w.bodies[i].tets.len(), w.bodies[i].sdf.is_some()))
+        .filter(|&(i, _, _)| w.gpu.mesh_index_count(i) == 0)
+        .collect();
+    if empty.is_empty() {
+        println!("без меша: 0 слотов — у всех живых тел есть геометрия");
+    } else {
+        println!(
+            "без меша: {} слотов {:?} — (слот, тетов, есть поле)",
+            empty.len(),
+            empty
+        );
+    }
 }
