@@ -240,6 +240,12 @@ pub struct LiveBody {
     pub lines: i32,
     pub kind: Kind,
     pub alive: bool,
+    /// Геометрия этого тела уже РАЗЛОЖЕНА по компонентам поля (раскладка
+    /// родителя делилась на связные куски). Такой осколок больше не делится:
+    /// поле, из которого он запечён, ещё может держать оба куска (бокс
+    /// запекания шире самого куска), и повторное деление рождало пару тел на
+    /// КАЖДОМ следующем ударе — одно и то же тело в логе по 2–3 раза.
+    pub parts_done: bool,
 }
 
 impl LiveBody {
@@ -379,6 +385,34 @@ fn split_into_parts(frags: Vec<TetBody>, log_id: Option<u64>) -> Vec<TetBody> {
     out
 }
 
+/// Итог деления раскладок по компонентам поля родителя.
+///
+/// Деление нужно не всем раскладкам: ячейка Вороного бывает пересекает границу
+/// между двумя связными кусками поля родителя. Такая раскладка заменяется
+/// несколькими — по одной на компоненту, теты уходят один-к-одному.
+struct PartsSplit {
+    /// Раскладки после деления; неделимые остаются как были.
+    bakes: Vec<crate::tet::ShardBake>,
+    /// Параллельно `bakes`: раскладка родилась делением другой раскладки.
+    from_parts: Vec<bool>,
+    /// Число частей у каждого деления (для счётчиков и лога).
+    groups: Vec<u32>,
+    /// Сколько ЛИШНИХ раскладок появилось (сумма «частей − 1»).
+    extra: u32,
+}
+
+impl PartsSplit {
+    fn untouched(bakes: Vec<crate::tet::ShardBake>) -> PartsSplit {
+        let n = bakes.len();
+        PartsSplit {
+            bakes,
+            from_parts: vec![false; n],
+            groups: Vec::new(),
+            extra: 0,
+        }
+    }
+}
+
 /// Разложить РАСКЛАДКИ осколков на связные части по полю родителя.
 ///
 /// Нужно, когда осколок сам несвязный: поле родителя рвётся там, где детали
@@ -392,15 +426,18 @@ fn split_bakes_by_parts(
     f: &crate::field::NodeField,
     bakes: Vec<crate::tet::ShardBake>,
     log_id: Option<u64>,
-) -> Vec<crate::tet::ShardBake> {
+) -> PartsSplit {
     let lab = match gpu.run_components(f, crate::parts::DEFAULT_ERODE) {
         Some(g) => g.labels,
         None => crate::parts::label_field(f, crate::parts::DEFAULT_ERODE),
     };
     if lab.count() < 2 {
-        return bakes;
+        return PartsSplit::untouched(bakes);
     }
     let mut out: Vec<crate::tet::ShardBake> = Vec::with_capacity(bakes.len());
+    let mut from_parts: Vec<bool> = Vec::with_capacity(bakes.len());
+    let mut counts: Vec<u32> = Vec::new();
+    let mut extra = 0u32;
     for b in bakes {
         let mut groups: Vec<(u32, Vec<Tet>)> = Vec::new();
         for t in &b.tets {
@@ -419,11 +456,14 @@ fn split_bakes_by_parts(
         }
         if groups.len() < 2 {
             out.push(b);
+            from_parts.push(false);
             continue;
         }
         if let Some(id) = log_id {
             println!("тело {id}: раскладка распалась на {} компонент", groups.len());
         }
+        counts.push(groups.len() as u32);
+        extra += groups.len() as u32 - 1;
         for (_, tets) in groups {
             let mut vol = 0.0f64;
             let mut c = [0.0f64; 3];
@@ -449,9 +489,15 @@ fn split_bakes_by_parts(
                     (c[2] / vol) as f32,
                 ],
             });
+            from_parts.push(true);
         }
     }
-    out
+    PartsSplit {
+        bakes: out,
+        from_parts,
+        groups: counts,
+        extra,
+    }
 }
 
 pub struct Live {
@@ -513,6 +559,16 @@ pub struct Live {
     pub despawn_evicted: usize,
     /// Одноразовое предупреждение о потолке SDF-контактов (см. `SDF_BODY_WARN`).
     sdf_warned: bool,
+    /// Деление РАСКЛАДОК по компонентам поля родителя: сколько раз сработало
+    /// (событий), сколько лишних раскладок появилось и сколько раз тело,
+    /// которое уже делили, попытались разделить снова. Живые логи показывали
+    /// одно и то же тело по 2–3 раза подряд — счётчики и `split_parts_log`
+    /// нужны, чтобы это мерить числом, а не на глаз.
+    pub split_parts_events: u32,
+    pub split_parts_extra: u32,
+    pub split_parts_skipped: u32,
+    /// `(id родителя, число компонент)` по порядку событий.
+    pub split_parts_log: Vec<(u64, u32)>,
     pub last_log: String,
     pub lines_on: bool,
     pub near: f32,
@@ -582,6 +638,7 @@ fn scene_plate() -> (Params, LiveBody, Vec<GpuBody>) {
         lines: -1,
         kind: Kind::Target,
         alive: true,
+        parts_done: false,
     };
     body.rebuild();
     // Ставим плиту ровно на пол по ЛОКАЛЬНЫМ тетраэдрам (это и есть
@@ -703,6 +760,10 @@ impl Live {
             despawn_sleep: 0,
             despawn_evicted: 0,
             sdf_warned: false,
+            split_parts_events: 0,
+            split_parts_extra: 0,
+            split_parts_skipped: 0,
+            split_parts_log: Vec::new(),
             last_log: String::new(),
             lines_on: false,
             near: 0.0,
@@ -1266,6 +1327,7 @@ impl Live {
                 lines: -1,
                 kind: Kind::Shard,
                 alive: false,
+                parts_done: false,
                 sdf: None,
                 sdf_shift: [0.0; 3],
             });
@@ -1796,6 +1858,7 @@ impl Live {
                     lines: -1,
                     kind,
                     alive: true,
+                    parts_done: false,
                 };
                 body.rebuild();
                 body.radius = body.radius_of();
@@ -1886,11 +1949,20 @@ impl Live {
          * родителя (`components.comp`): каждая компонента становится своей
          * раскладкой (свой объём/центроид), плоскости среза и бокс поля
          * наследуются. Масса при этом сохраняется: теты уходят один-к-одному. */
+        let mut from_parts = vec![false; bakes.len()];
         if self.split_parts {
             let parent_id = self.bodies[ti].id;
-            bakes = split_bakes_by_parts(&mut self.gpu, tb.sdf(), bakes, Some(parent_id));
+            let ps = split_bakes_by_parts(&mut self.gpu, tb.sdf(), bakes, Some(parent_id));
+            self.split_parts_extra += ps.extra;
+            self.split_parts_events += ps.groups.len() as u32;
+            for g in &ps.groups {
+                self.split_parts_log.push((parent_id, *g));
+            }
+            bakes = ps.bakes;
+            from_parts = ps.from_parts;
         }
         bakes.truncate(max_new);
+        from_parts.truncate(max_new);
         if bakes.len() < 2 {
             return;
         }
@@ -2009,6 +2081,9 @@ impl Live {
                 lines: -1,
                 kind: Kind::Shard,
                 alive: true,
+                /* Осколок, родившийся делением раскладки по компонентам, уже
+                 * разложен по связности: повторно его не делим. */
+                parts_done: from_parts.get(k).copied().unwrap_or(false),
             };
             body.rebuild();
             body.radius = body.radius_of();
@@ -2286,6 +2361,7 @@ impl Live {
             lines: -1,
             kind: Kind::Bullet,
             alive: true,
+            parts_done: false,
         };
         body.rebuild();
         body.radius = body.radius_of();
@@ -2344,6 +2420,7 @@ impl Live {
             lines: -1,
             kind,
             alive: true,
+            parts_done: false,
             /* Возраст считается от такта спавна (TTL снаряда, деспавн). Поле
              * пришло из merge с jitter-веткой; у `spawn_tet` его не было, и
              * сборка падала на E0063 — тело-проба рождалось без возраста. */
@@ -2393,6 +2470,10 @@ impl Live {
         self.despawn_ttl = 0;
         self.despawn_sleep = 0;
         self.despawn_evicted = 0;
+        self.split_parts_events = 0;
+        self.split_parts_extra = 0;
+        self.split_parts_skipped = 0;
+        self.split_parts_log.clear();
         self.last_vmax = 0.0;
         self.last_awake = MAX_BODIES as u32;
         self.pending_vmax = 0.0;
