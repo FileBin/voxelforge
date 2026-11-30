@@ -22,7 +22,7 @@ fn main() {
         if f == 10 || f == 25 {
             w.shoot([0.0, 3.8, 0.0], [0.0, -1.0, 0.0], 26.0);
         }
-        w.step(0.05, 8, 12);
+        w.step(0.05, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
         w.gpu.wait_idle();
         let snap = w.gpu.read_bodies();
         let bad = snap.iter().filter(|b| !b.pos_r[0].is_finite()).count();

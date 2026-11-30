@@ -27,7 +27,7 @@ fn main() {
         .split(',')
         .filter_map(|s| s.trim().parse().ok())
         .collect();
-    let substeps = env_u32("VF_SUBSTEPS", 8);
+    let substeps = env_u32("VF_SUBSTEPS", voxelforge_world::live::DEFAULT_SUBSTEPS);
     let iters = env_u32("VF_ITERS", 12);
     let ticks = env_u32("VF_TICKS", 12) as usize;
     let dbg = std::env::var("VF_DBG").is_ok();

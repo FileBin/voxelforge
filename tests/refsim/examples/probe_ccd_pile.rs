@@ -120,7 +120,7 @@ fn build_pile(w: &mut Live, want: usize) -> Vec<usize> {
      * каждый раз влетал бы в другую щель). VF_SETTLE=40 — как в живой куче. */
     let settle = env_usize("VF_SETTLE", 0);
     for _ in 0..settle {
-        w.step(1.0 / 20.0, 8, 12);
+        w.step(1.0 / 20.0, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
         w.gpu.wait_idle();
     }
     /* Масса осколков — как задано (и на CPU, и на устройстве: обратная масса
@@ -318,7 +318,7 @@ fn main() {
     let scene = std::env::var("VF_SCENE").unwrap_or_else(|_| "pile".into());
     let hz = env_f32("VF_HZ", 20.0).max(1.0);
     let dt = 1.0 / hz;
-    let substeps = env_usize("VF_SUBSTEPS", 8) as u32;
+    let substeps = env_usize("VF_SUBSTEPS", voxelforge_world::live::DEFAULT_SUBSTEPS as usize) as u32;
     let want = env_usize("VF_PILE", 24);
     let speed = env_f32("VF_SPEED", 26.0) as f64;
     let trace = std::env::var("VF_TRACE").is_ok();

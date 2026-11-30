@@ -30,7 +30,7 @@ struct Args {
 fn parse_args() -> Args {
     let mut a = Args {
         frames: 420,
-        substeps: 8,
+        substeps: voxelforge_world::live::DEFAULT_SUBSTEPS,
         iterations: 14,
         out: None,
         shaders: None,

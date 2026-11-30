@@ -316,7 +316,7 @@ fn run(
     w.gpu.wait_idle();
 
     /* Шаг: по подшагам (1/160) или как живой мир (1/20 и 8 подшагов). */
-    let sub_env: u32 = std::env::var("VF_SUBSTEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let sub_env: u32 = std::env::var("VF_SUBSTEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(voxelforge_world::live::DEFAULT_SUBSTEPS);
     let hz = env_f64("VF_HZ", 20.0).max(1.0);
     let (dt, substeps) = if live_dt { (1.0 / hz as f32, sub_env.max(1)) } else { (1.0 / 160.0, 1u32) };
     let fract = std::env::var("VF_FRACT").is_ok();
@@ -530,7 +530,7 @@ fn scene(w: &mut Live, ci: usize) -> Option<usize> {
      * а трещины не даёт — и это легко принять за «энергия не доходит». */
     if std::env::var("VF_FRACT").is_ok() {
         for _ in 0..36 {
-            w.step(1.0 / 20.0, 8, 12);
+            w.step(1.0 / 20.0, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
             w.gpu.wait_idle();
         }
     }
@@ -623,7 +623,7 @@ fn main() {
     w.params.gravity = 0.0;
     w.gpu.params.gravity = 0.0;
     for _ in 0..3 {
-        w.step(1.0 / 20.0, 8, 12);
+        w.step(1.0 / 20.0, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
         w.gpu.wait_idle();
     }
     let s = solid(&w.bodies[0]).unwrap();
@@ -643,7 +643,7 @@ fn main() {
             w.params.gravity = 0.0;
             w.gpu.params.gravity = 0.0;
             for _ in 0..3 {
-                w.step(1.0 / 20.0, 8, 12);
+                w.step(1.0 / 20.0, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
                 w.gpu.wait_idle();
             }
         }

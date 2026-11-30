@@ -268,7 +268,7 @@ fn main() {
         /* Медленному снаряду нужно больше тактов, чтобы вообще долететь. */
         let n_ticks = (((3.5 / (speed * dt as f64)) as usize) + 2).max(ticks);
         for t in 0..n_ticks {
-            w.step(dt, 8, 12);
+            w.step(dt, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
             w.gpu.wait_idle();
             let snap = w.gpu.read_bodies();
             let b = snap[slot];
@@ -357,7 +357,7 @@ fn main() {
                 sync_mirror(&mut w);
                 poke_vmax(&mut w);
                 for _ in 0..ticks {
-                    w.step(dt, 8, 12);
+                    w.step(dt, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
                     w.gpu.wait_idle();
                 }
                 let y = w.gpu.read_bodies()[slot].pos_r[1];
@@ -380,7 +380,7 @@ fn main() {
             poke_vmax(&mut w);
             w.last_awake = 8;
             for _ in 0..ticks {
-                w.step(dt, 8, 12);
+                w.step(dt, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
                 w.gpu.wait_idle();
             }
             let y = w.gpu.read_bodies()[ti].pos_r[1];
@@ -424,7 +424,7 @@ fn main() {
         let (mut min_gap, mut ccd, mut ccd_ms) = (f32::MAX, 0u32, 0.0f32);
         let (mut dv_max, mut crossed) = (0.0f32, false);
         for _ in 0..ticks {
-            w.step(dt, 8, 12);
+            w.step(dt, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
             w.gpu.wait_idle();
             let snap = w.gpu.read_bodies();
             if let Some((c, h)) = bb {

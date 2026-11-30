@@ -48,7 +48,10 @@ fn run(split: bool, shaders: &PathBuf, ticks: u32, frames_per_tick: u32) -> Run 
 
     let split_ok = live.gpu.queues().4;
     let tick = 0.05f32;
-    let (substeps, iterations) = (8u32, 12u32);
+    let (substeps, iterations) = (
+        voxelforge_world::live::DEFAULT_SUBSTEPS,
+        voxelforge_world::live::DEFAULT_ITERATIONS,
+    );
 
     let mut shots = 0u64;
     let mut spawn_submits: Vec<u64> = Vec::new();
