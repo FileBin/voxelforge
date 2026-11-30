@@ -55,14 +55,15 @@ pub struct VfStep {
     pub pipeline: usize,
     pub buffers: [usize; 5],
     pub n_buffers: u32,
-    /// Push-константы как есть (80 Б максимум) — POD, без выравниваний Rust.
-    pub push: [u32; 20],
+    /// Push-константы как есть (96 Б максимум = 6 × vec4: добавился `prm2`
+    /// маржи контакта) — POD, без выравниваний Rust.
+    pub push: [u32; 24],
     pub groups: [u32; 3],
     pub buf_off: [u64; 5],
     pub buf_range: [u64; 5],
 }
 
-const _: () = assert!(std::mem::size_of::<VfStep>() == 224);
+const _: () = assert!(std::mem::size_of::<VfStep>() == 240);
 
 unsafe extern "C" {
     pub fn vf_init(out: *mut *mut c_void) -> VfStatus;
@@ -277,6 +278,23 @@ struct Push {
     grid: [i32; 4], // nx, ny, nz, n_bodies
     lo: [f32; 4],
     hi: [f32; 4],
+    /// x — маржа контакта в шагах узла (`VF_MARG_STEPS`, дефолт 3). Общая на
+    /// `sdf_contact.comp` и `sdf_pairs_parts.comp`: отсев широкой фазы обязан
+    /// видеть ту же маржу, что и перебор, иначе он съест пару, чьи узлы
+    /// контакт ещё нашёл бы.
+    prm2: [f32; 4],
+}
+
+/// МАРЖА КОНТАКТА ИЗ `VF_MARG_STEPS`: шагов узла на запас. Дефолт — 3.
+///
+/// Не разбирается значение, нет его или оно неположительно — берём 3: маржа
+/// 0 отключила бы перебор вовсе (годным стал бы только узел с зазором < 0),
+/// и тела проходили бы сквозь друг друга. Функция отдельная, а не строка в
+/// инициализаторе, чтобы правило (дефолт/мусор) проверялось тестом без GPU.
+pub fn marg_steps_of(raw: Option<&str>) -> f32 {
+    raw.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| *v > 0.0)
+        .unwrap_or(3.0)
 }
 
 const P_INTEGRATE: usize = 0;
@@ -819,11 +837,11 @@ fn mesh_slots_per_buf(limit: u64) -> u32 {
     (limit.min(MESH_BUF_BUDGET) / MESH_SLOT_VERTS).max(1) as u32
 }
 
-/// Push-константы как массив слов для `VfStep`: раскладка уже POD (5 × vec4),
-/// копируем байты как есть — C-ядро получает ровно те же 80 байт.
-fn push_words(p: Push) -> [u32; 20] {
-    let mut w = [0u32; 20];
-    let src = unsafe { std::slice::from_raw_parts(&p as *const Push as *const u32, 20) };
+/// Push-константы как массив слов для `VfStep`: раскладка уже POD (6 × vec4),
+/// копируем байты как есть — C-ядро получает ровно те же 96 байт.
+fn push_words(p: Push) -> [u32; 24] {
+    let mut w = [0u32; 24];
+    let src = unsafe { std::slice::from_raw_parts(&p as *const Push as *const u32, 24) };
     w.copy_from_slice(src);
     w
 }
@@ -1105,6 +1123,12 @@ pub struct GpuSim {
     /// `floor(log2(1+узлов))` на пару + шаги трейсинга. Наблюдаемость: ни на
     /// что не влияет, без флага шейдер не делает ни одного лишнего атомика.
     pub pair_hist: bool,
+    /// МАРЖА КОНТАКТА В ШАГАХ УЗЛА (`VF_MARG_STEPS`, дефолт 3). Уходит в
+    /// push-константу `prm2.x` и читается ОБОИМИ проходами: перебором
+    /// `sdf_contact.comp` и отсевом `sdf_pairs_parts.comp`. Параметр, а не
+    /// константа, потому что это политика (запас на дискретность затравок), и
+    /// её цена меряется сравнением двух колонок на ОДНОМ бинаре.
+    pub marg_steps: f32,
     /// AABB тел для префильтра пар (2 vec4 на тело).
     baabb: *mut c_void,
     /// Пары и их число известны только устройству (SAT берёт число из буфера).
@@ -1432,7 +1456,7 @@ impl GpuSim {
             buffers: bufs.as_ptr() as *mut *mut c_void,
             n_buffers: 2,
             push: &p as *const Push as *const c_void,
-            push_bytes: 80,
+            push_bytes: std::mem::size_of::<Push>() as u32,
             groups: [g_body.max(1), 1, 1],
             stage: P_PUBLISH as u32,
             buf_off: std::ptr::null(),
@@ -2322,6 +2346,9 @@ impl GpuSim {
             par_scan: !matches!(std::env::var("VF_SCAN").as_deref(), Ok("serial")),
             pair_stats: matches!(std::env::var("VF_PAIR_STATS").as_deref(), Ok(v) if v != "0"),
             pair_hist: matches!(std::env::var("VF_PAIR_HIST").as_deref(), Ok(v) if v != "0"),
+            /* Маржа контакта в шагах узла: VF_MARG_STEPS (дефолт 3). Одно
+             * значение на оба прохода — см. поле `marg_steps`. */
+            marg_steps: marg_steps_of(std::env::var("VF_MARG_STEPS").ok().as_deref()),
             baabb,
             pairs_on_gpu: false,
             inline_pairs: false,
@@ -2612,6 +2639,10 @@ impl GpuSim {
                 (if self.ccd { 1.0 } else { 0.0 }) + (if self.pair_stats { 2.0 } else { 0.0 })
                     + (if self.pair_hist { 4.0 } else { 0.0 }),
             ],
+            /* x — маржа контакта в шагах узла: ОДНО значение на перебор
+             * (`sdf_contact.comp`) и на отсев широкой фазы
+             * (`sdf_pairs_parts.comp`). */
+            prm2: [self.marg_steps, 0.0, 0.0, 0.0],
         }
     }
 
@@ -2783,7 +2814,7 @@ impl GpuSim {
             buffers: bufs.as_ptr() as *mut *mut c_void,
             n_buffers: 2,
             push: &p as *const Push as *const c_void,
-            push_bytes: 80,
+            push_bytes: std::mem::size_of::<Push>() as u32,
             groups: [((self.n as u32) + WG - 1) / WG, 1, 1],
             stage: P_FRAMEREAD as u32,
                     buf_off: std::ptr::null(),
@@ -3352,7 +3383,7 @@ impl GpuSim {
                 buffers: keep[k].as_mut_ptr(),
                 n_buffers: s.bufs.len() as u32,
                 push: &push_keep[k] as *const Push as *const c_void,
-                push_bytes: 80,
+                push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: s.groups,
                 /* Три прохода контактов со статикой (work/tie/emit) помечаем
                  * стадией `static_contacts`, чтобы таблица F3/VF_PERF=1
@@ -3583,7 +3614,7 @@ impl GpuSim {
                 buffers: bufs_keep[i].as_mut_ptr(),
                 n_buffers: s.bufs.len() as u32,
                 push: &push_keep[i] as *const Push as *const c_void,
-                push_bytes: 80,
+                push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: s.groups,
                 /* Три прохода контактов со статикой (work/tie/emit) помечаем
                  * стадией `static_contacts`, чтобы таблица F3/VF_PERF=1
@@ -4032,7 +4063,7 @@ impl GpuSim {
             buffers: bufs.as_mut_ptr(),
             n_buffers: 5,
             push: &push as *const Push as *const c_void,
-            push_bytes: 80,
+            push_bytes: std::mem::size_of::<Push>() as u32,
             groups: [scan_groups, nj as u32, 1],
             stage: P_SHARDFIELD as u32,
                     buf_off: std::ptr::null(),
@@ -4187,7 +4218,7 @@ impl GpuSim {
             buffers: bufs2.as_mut_ptr(),
             n_buffers: 5,
             push: &push2 as *const Push as *const c_void,
-            push_bytes: 80,
+            push_bytes: std::mem::size_of::<Push>() as u32,
             groups: [bake_groups, keep.len() as u32, 1],
             stage: P_SHARDFIELD as u32,
                     buf_off: std::ptr::null(),
@@ -4449,7 +4480,7 @@ impl GpuSim {
                 buffers: bufs[i].as_mut_ptr(),
                 n_buffers: s.n_buffers,
                 push: s.push.as_ptr() as *const c_void,
-                push_bytes: 80,
+                push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: s.groups,
                 stage: P_MESH as u32,
                 buf_off: s.buf_off.as_ptr(),
@@ -4576,7 +4607,7 @@ impl GpuSim {
         let mut offs: Vec<[u64; 5]> = Vec::with_capacity(steps.len());
         let mut lens: Vec<[u64; 5]> = Vec::with_capacity(steps.len());
         let mut bufs: Vec<[*mut c_void; 5]> = Vec::with_capacity(steps.len());
-        let mut pushes: Vec<[u32; 20]> = Vec::with_capacity(steps.len());
+        let mut pushes: Vec<[u32; 24]> = Vec::with_capacity(steps.len());
         for st in &steps {
             offs.push(st.buf_off);
             lens.push(st.buf_range);
@@ -4593,7 +4624,7 @@ impl GpuSim {
                 buffers: bufs[k].as_mut_ptr(),
                 n_buffers: st.n_buffers,
                 push: pushes[k].as_ptr() as *const c_void,
-                push_bytes: 80,
+                push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: st.groups,
                 stage: st.pipeline as u32,
                 buf_off: offs[k].as_ptr(),
@@ -5401,7 +5432,7 @@ impl GpuSim {
                 buffers: keep[k].as_mut_ptr(),
                 n_buffers: keep[k].len() as u32,
                 push: &push_keep[k] as *const Push as *const c_void,
-                push_bytes: 80,
+                push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: s.groups,
                 /* Три прохода контактов со статикой (work/tie/emit) помечаем
                  * стадией `static_contacts`, чтобы таблица F3/VF_PERF=1
@@ -5502,7 +5533,7 @@ impl GpuSim {
                 buffers: keep[k].as_mut_ptr(),
                 n_buffers: keep[k].len() as u32,
                 push: &push_keep[k] as *const Push as *const c_void,
-                push_bytes: 80,
+                push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: s.groups,
                 /* Три прохода контактов со статикой (work/tie/emit) помечаем
                  * стадией `static_contacts`, чтобы таблица F3/VF_PERF=1
@@ -5560,7 +5591,7 @@ impl GpuSim {
                     buffers: keep[k].as_mut_ptr(),
                     n_buffers: keep[k].len() as u32,
                     push: &push_keep[k] as *const Push as *const c_void,
-                    push_bytes: 80,
+                    push_bytes: std::mem::size_of::<Push>() as u32,
                     groups: s.groups,
                     stage: s.pipe as u32,
                                     buf_off: std::ptr::null(),
@@ -5744,7 +5775,7 @@ impl GpuSim {
                 buffers: keep[k].as_mut_ptr(),
                 n_buffers: keep[k].len() as u32,
                 push: &push_keep[k] as *const Push as *const c_void,
-                push_bytes: 80,
+                push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: s.groups,
                 /* Четыре шага статики идут под одним номером `static_contacts`;
                  * всё остальное (включая `components`=36 и новые
@@ -6144,7 +6175,7 @@ impl GpuSim {
             buffers: bufs.as_mut_ptr(),
             n_buffers: 3,
             push: &push as *const Push as *const c_void,
-            push_bytes: 80,
+            push_bytes: std::mem::size_of::<Push>() as u32,
             groups: [((n as u32) + 15) / 16, 1, 1],
             stage: P_BODYINIT as u32,
                     buf_off: std::ptr::null(),
@@ -7526,16 +7557,17 @@ mod shader_caps {
             "sdf_pairs_parts.comp: угловые отсевы не считаются (SDF_PAIR_CORNER)"
         );
 
-        /* Пад пары — константа того же вида, что берёт контакт: 3 шага узла
-         * плюс полураздутие (min по двум телам), без скорости. */
+        /* Пад пары — того же вида, что берёт контакт: `M` шагов узла (общая
+         * push-константа `pc_marg_steps()`) плюс полураздутие (min по двум
+         * телам), без скорости. */
         let pad_line = text
             .lines()
             .find(|l| l.trim_start().starts_with("float pad ="))
             .expect("нет строки `float pad =`");
         assert!(
-            pad_line.contains("3.0 * min(step_a, descs[j].step_pad.x)")
+            pad_line.contains("pc_marg_steps() * min(step_a, descs[j].step_pad.x)")
                 && text.contains("min(infl_a, 0.5 * sdf_thick_of(descs[j]))"),
-            "пад пары разошёлся с контактом (3·шаг + 0.5·толщины): {pad_line}"
+            "пад пары разошёлся с контактом (M·шаг + 0.5·толщины): {pad_line}"
         );
 
         /* Свойство: gap ≥ max положительного зазора по осям, поэтому точный
@@ -7694,10 +7726,10 @@ mod shader_caps {
          *
          * ВРЕМЯ (`pc.prm0.x`) в ЭТОМ шейдере теперь читается, но только тестом
          * «у пары есть узлы» (`pair_has_nodes`, шаг 3 плана): там маржа обязана
-         * совпадать с контактом (`3·шаг + путь за подшаг`), иначе отсев
-         * разойдётся с перебором. Пад пары (`pad = ...`) по-прежнему константа
-         * тела — это и проверяем: строка `pad` не смеет видеть ни скорость, ни
-         * время. */
+         * совпадать с контактом (`M·шаг + путь за подшаг`, M — общая
+         * push-константа `pc_marg_steps()`), иначе отсев разойдётся с
+         * перебором. Пад пары (`pad = ...`) по-прежнему константа тела — это и
+         * проверяем: строка `pad` не смеет видеть ни скорость, ни время. */
         let parts = read("sdf_pairs_parts.comp");
         assert!(
             parts.contains("infl_a"),
@@ -7714,9 +7746,22 @@ mod shader_caps {
         /* Маржа отсева пустых пар обязана совпадать с контактом — иначе отсев
          * срежет пару, у которой узлы есть (`sdf_contact.comp`, `marg`). */
         assert!(
-            parts.contains("3.0 * ds.step_pad.x") && parts.contains("* pc.prm0.x"),
+            parts.contains("pc_marg_steps() * ds.step_pad.x") && parts.contains("* pc.prm0.x"),
             "sdf_pairs_parts.comp: маржа `pair_has_nodes` разошлась с контактом \
-             (`3·шаг + путь за подшаг`) — отсев пустых пар съест настоящие"
+             (`M·шаг + путь за подшаг`) — отсев пустых пар съест настоящие"
+        );
+        /* ПАД ПАРЫ НЕ МЕНЬШЕ МАРЖИ КОНТАКТА: оба берут ОДНО число шагов из
+         * `pc_marg_steps()`. Своя константа в паде (или `3.0` в марже) снова
+         * развела бы внешнюю границу с перебором. */
+        assert!(
+            pad_line.contains("pc_marg_steps()"),
+            "sdf_pairs_parts.comp: пад пары считает шаги НЕ из pc_marg_steps() — \
+             при VF_MARG_STEPS=2 широкая фаза отсечёт пары, которые контакт ловит: {pad_line}"
+        );
+        let contact = read("sdf_contact.comp");
+        assert!(
+            contact.contains("pc_marg_steps() * ds_step(da, db)"),
+            "sdf_contact.comp: маржа перебора больше не берёт шаги из pc_marg_steps()"
         );
 
         /* 3. ccd.comp: порог пары — по подшагу (pc.lo.w), путь — по такту. */
@@ -7746,6 +7791,52 @@ mod shader_caps {
             cand.contains("pcnt[SDF_PAIRS]"),
             "sdf_ccd_pairs.comp: пары пишутся не в общий счётчик"
         );
+    }
+
+    /// МАРЖА КОНТАКТА — ПАРАМЕТР (`VF_MARG_STEPS`), а не литерал в шейдере.
+    ///
+    /// Смысл правила: маржу меняют ради ЦЕНЫ перебора (бокс пары расширен на
+    /// `marg`), и решение «3 или 2 шага» принимается замером на ОДНОМ бинаре.
+    /// Стоит вернуть в шейдер `3.0 * step` — и второй режим станет отдельной
+    /// сборкой, а сравнение колонок перестанет быть честным; стоит завести в
+    /// паде широкой фазы своё число — и она начнёт отсекать пары, которые
+    /// контакт с меньшей маржой ещё ловит (пропавший контакт, а не экономия).
+    #[test]
+    fn contact_margin_steps_is_a_parameter_not_a_literal() {
+        let read = |f: &str| std::fs::read_to_string(shader_dir().join(f)).unwrap();
+
+        /* 1. Значение по умолчанию — 3 шага; мусор и ноль не отключают маржу. */
+        assert_eq!(marg_steps_of(None), 3.0, "дефолт маржи контакта съехал с 3");
+        assert_eq!(marg_steps_of(Some("2")), 2.0, "VF_MARG_STEPS=2 не читается");
+        assert_eq!(marg_steps_of(Some(" 2.5 ")), 2.5, "пробелы/дробь не читаются");
+        assert_eq!(marg_steps_of(Some("0")), 3.0, "нулевая маржа отключила бы перебор");
+        assert_eq!(marg_steps_of(Some("-2")), 3.0, "отрицательная маржа — не маржа");
+        assert_eq!(marg_steps_of(Some("два")), 3.0, "мусор обязан падать в дефолт");
+
+        /* 2. Поле в push-константах объявлено на обеих сторонах и заполняется. */
+        let common = read("common.glsl");
+        assert!(
+            common.contains("vec4 prm2;") && common.contains("float pc_marg_steps()"),
+            "common.glsl: нет push-поля prm2/хелпера pc_marg_steps()"
+        );
+        assert_eq!(
+            std::mem::size_of::<Push>() % 4,
+            0,
+            "раскладка Push не кратна 4 байтам"
+        );
+        assert!(
+            std::mem::size_of::<Push>() <= 128,
+            "Push больше гарантированного maxPushConstantsSize (128 Б)"
+        );
+
+        /* 3. Ни один SDF-проход не считает маржу/пад литералом шагов. */
+        for f in ["sdf_contact.comp", "sdf_pairs_parts.comp"] {
+            let text = read(f);
+            assert!(
+                !text.contains("3.0 * ds.step_pad.x") && !text.contains("3.0 * ds_step("),
+                "{f}: маржа снова литерал `3.0 * шаг` — режим перестал быть параметром"
+            );
+        }
     }
 
     /// Счётчики дропа обязаны помещаться в свои буферы и не залезать на
@@ -8063,19 +8154,22 @@ mod layout_tests {
     #[test]
     fn vf_step_layout_matches_c() {
         use std::mem::{align_of, offset_of, size_of};
-        assert_eq!(size_of::<VfStep>(), 224);
+        assert_eq!(size_of::<VfStep>(), 240);
         assert_eq!(align_of::<VfStep>(), 8);
         assert_eq!(offset_of!(VfStep, pipeline), 0);
         assert_eq!(offset_of!(VfStep, buffers), 8);
         assert_eq!(offset_of!(VfStep, n_buffers), 48);
         assert_eq!(offset_of!(VfStep, push), 52);
-        assert_eq!(offset_of!(VfStep, groups), 132);
-        assert_eq!(offset_of!(VfStep, buf_off), 144);
-        assert_eq!(offset_of!(VfStep, buf_range), 184);
+        assert_eq!(offset_of!(VfStep, groups), 148);
+        assert_eq!(offset_of!(VfStep, buf_off), 160);
+        assert_eq!(offset_of!(VfStep, buf_range), 200);
         /* 5 буферов — столько у марчера (sdf_desc, sdf_vals, вершины,
          * индексы, команды), и ровно столько ядро принимает в vf_step. */
         assert_eq!(std::mem::size_of::<[usize; 5]>(), 40);
-        assert_eq!(std::mem::size_of::<[u32; 20]>(), 80);
+        /* Push-константы — 6 × vec4 (в `prm2.x` едет маржа контакта): массив
+         * обязан совпадать и с `vf_step.push[24]` в C, и с `size_of::<Push>()`. */
+        assert_eq!(std::mem::size_of::<[u32; 24]>(), 96);
+        assert_eq!(std::mem::size_of::<[u32; 24]>(), std::mem::size_of::<Push>());
     }
 
     /// Раскладка пула: слот тела не выходит за свой буфер, а первый индекс
@@ -8093,16 +8187,22 @@ mod layout_tests {
         }
     }
 
-    /// Push-константы едут в C словами: ровно 80 байт, без перестановок.
+    /// Push-константы едут в C словами: ровно 96 байт, без перестановок.
     #[test]
     fn push_words_keeps_the_bytes() {
+        assert_eq!(std::mem::size_of::<[u32; 24]>(), 96);
         let mut p = Push::default();
         p.grid = [7, -3, 11, 5];
         p.hi = [1.5, 2.5, 3.5, -0.5];
+        p.prm2 = [2.0, 0.0, 0.0, 0.0];
         let w = push_words(p);
-        let raw = unsafe { std::slice::from_raw_parts(&p as *const Push as *const u32, 20) };
+        let raw = unsafe { std::slice::from_raw_parts(&p as *const Push as *const u32, 24) };
         assert_eq!(w, *raw);
         assert_eq!(w[8], 7u32);
         assert_eq!(w[9], (-3i32) as u32);
+        /* prm2.x — последний vec4 в конце раскладки: маржа контакта обязана
+         * доехать до шейдера теми же байтами, иначе режим «2 шага» станет
+         * нулём и перебор отключится. */
+        assert_eq!(w[20], 2.0f32.to_bits());
     }
 }
