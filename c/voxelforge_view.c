@@ -134,6 +134,10 @@ struct vf_view {
     int perf_mesh_ok;
     int ccd_ok;                /* есть строка CCD (CPU-время прохода) */
     char ccd_line[128];
+    /* Строка работы по парам SDF (гистограмма): готовая строка от хоста,
+     * обновляется раз в такт, а не каждый кадр. */
+    int pairs_ok;
+    char pairs_line[192];
     /* Оверлей запрошен этим кадром (F3 / VF_PERF), даже если данных ещё нет:
      * тогда панель показывает «ждём такт», а не исчезает молча. */
     int perf_show;
@@ -2125,7 +2129,7 @@ static void draw_perf_overlay(vf_view *v) {
     const float sc = 2.0f, lh = 18.0f;
     /* Панель шире прежней: «мин / сред / макс» идут одной группой — три числа
      * рядом читаются как разброс стадии, а не как три несвязанных колонки. */
-    const float x0 = 10.0f, y0 = 10.0f, w = 620.0f;
+    const float x0 = 10.0f, y0 = 10.0f, w = 820.0f;
     /* Верх панели: заголовок, строка работы кадра, строка работы такта,
      * подписи и два графика (250x40 каждый). Таблица стадий идёт под ними. */
     const float yrate1 = y0 + 30.0f;
@@ -2147,6 +2151,7 @@ static void draw_perf_overlay(vf_view *v) {
             + lh * (float)(nrows ? nrows + 2 + (v->perf_scene_ok ? 1 : 0)
                                       + (v->perf_mesh_ok ? 1 : 0)
                                       + (v->ccd_ok ? 1 : 0)
+                                      + (v->pairs_ok ? 1 : 0)
                             : 2)
             + 8.0f;
     /* Фазы кадра рисуются только вместе с таблицей стадий: при nrows == 0
@@ -2319,6 +2324,13 @@ static void draw_perf_overlay(vf_view *v) {
         ui_text(v, x0 + 12, y_after_body + 4, sc, text, cl);
         y_after_body += lh;
     }
+    /* Строка пар SDF (гистограмма работы): сразу под CCD — это тоже про такт. */
+    if (v->pairs_ok) {
+        char pl[192];
+        snprintf(pl, sizeof pl, "%.150s", v->pairs_line);
+        ui_text(v, x0 + 12, y_after_body + 4, sc, text, pl);
+        y_after_body += lh;
+    }
 
     /* Фазы кадра на CPU: где стоит главный поток. Строка interval — фактический
      * ритм кадров; gpu idle — сколько GPU простаивал между кадрами (метки
@@ -2424,6 +2436,18 @@ void vf_view_ccd(vf_view *v, const char *line) {
         return;
     }
     snprintf(v->ccd_line, sizeof(v->ccd_line), "%s", line);
+}
+
+/* Строка работы по парам SDF: готовая строка от хоста (собирается раз в такт,
+ * см. `GpuSim::sdf_hist_line`). Рисуется под строкой CCD. */
+void vf_view_pairs_line(vf_view *v, const char *line) {
+    if (!v) return;
+    v->pairs_ok = line != NULL;
+    if (!line) {
+        v->pairs_line[0] = '\0';
+        return;
+    }
+    snprintf(v->pairs_line, sizeof(v->pairs_line), "%s", line);
 }
 
 /* Мигание мешей: счётчики кадра от главного потока. Копируются внутрь окна —

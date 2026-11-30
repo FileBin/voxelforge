@@ -4891,34 +4891,34 @@ impl GpuSim {
         h
     }
 
-    /// Одна готовая строка про пары — для оверлея F3 и лога: `[pairs] всего … ·
-    /// 90% работы в … парах (…) · узлы макс … / медиана … · contact … мс`.
+    /// Одна готовая строка про пары — для оверлея F3 и лога.
+    ///
+    /// ТОЛЬКО ASCII: шрифт оверлея — растровый 5×7 без кириллицы, и русские
+    /// слова в панели превратились бы в «?????». Формат:
+    /// `[pairs] 2537 · 90% in 1391 (54.9%) · nodes 35k/med 6144 · contact 83.4 ms`
     ///
     /// Пока гистограмма выключена (`VF_PAIR_HIST` не задан), доля 90 % и узлы
-    /// не выдумываются: в строке прочерки, а «всего пар» и «contact» остаются —
-    /// эти числа есть всегда.
+    /// не выдумываются: прочерки, а «всего пар» и «contact» остаются — эти
+    /// числа есть всегда.
     pub fn sdf_hist_line(&self) -> String {
         let h = self.sdf_pair_hist();
         let contact = self.stage_ms_last("sdf_contact");
         let pairs = self.read_sdf_pair_sum();
         let cut = if h.enabled && h.cut_empty > 0 {
-            format!(" · срезано пустых {}", h.cut_empty)
+            format!(" · cut {}", h.cut_empty)
         } else {
             String::new()
         };
         if !h.enabled || h.pairs == 0 {
-            return format!(
-                "[pairs] всего {pairs} · 90% работы — · узлы — / — · contact {contact:.1} мс{cut}"
-            );
+            return format!("[pairs] {pairs} · 90% -- · nodes --/-- · contact {contact:.1} ms{cut}");
         }
         format!(
-            "[pairs] всего {pairs} · 90% работы в {} парах ({:.1}%) · узлы макс {} / медиана {} · contact {:.1} мс{}{cut}",
+            "[pairs] {pairs} · 90% in {} ({:.1}%) · nodes {}/med {} · contact {:.1} ms{cut}",
             h.pairs_top90,
             h.share_top90,
             fmt_nodes(h.max_nodes),
             fmt_nodes(h.median_nodes),
             contact,
-            if h.empty > 0 { format!(" · пустых {}", h.empty) } else { String::new() },
         )
     }
 
@@ -7588,15 +7588,33 @@ mod shader_caps {
              цена контактов снова будет расти со скоростью"
         );
 
-        /* 2. sdf_pairs_parts: пад пары — та же константа, не |Δv|·путь. */
+        /* 2. sdf_pairs_parts: пад пары — та же константа, не |Δv|·путь.
+         *
+         * ВРЕМЯ (`pc.prm0.x`) в ЭТОМ шейдере теперь читается, но только тестом
+         * «у пары есть узлы» (`pair_has_nodes`, шаг 3 плана): там маржа обязана
+         * совпадать с контактом (`3·шаг + путь за подшаг`), иначе отсев
+         * разойдётся с перебором. Пад пары (`pad = ...`) по-прежнему константа
+         * тела — это и проверяем: строка `pad` не смеет видеть ни скорость, ни
+         * время. */
         let parts = read("sdf_pairs_parts.comp");
         assert!(
             parts.contains("infl_a"),
             "sdf_pairs_parts.comp: пад пары потерял полураздутие своего тела"
         );
+        let pad_line = parts
+            .lines()
+            .find(|l| l.trim_start().starts_with("float pad ="))
+            .expect("sdf_pairs_parts.comp: нет строки `float pad = ...`");
         assert!(
-            !parts.contains("* pc.prm0.x"),
-            "sdf_pairs_parts.comp: в пад пары вернулся путь (скорость)"
+            !pad_line.contains("prm0") && !pad_line.contains("vel_m"),
+            "sdf_pairs_parts.comp: в пад пары вернулся путь (скорость): {pad_line}"
+        );
+        /* Маржа отсева пустых пар обязана совпадать с контактом — иначе отсев
+         * срежет пару, у которой узлы есть (`sdf_contact.comp`, `marg`). */
+        assert!(
+            parts.contains("3.0 * ds.step_pad.x") && parts.contains("* pc.prm0.x"),
+            "sdf_pairs_parts.comp: маржа `pair_has_nodes` разошлась с контактом \
+             (`3·шаг + путь за подшаг`) — отсев пустых пар съест настоящие"
         );
 
         /* 3. ccd.comp: порог пары — по подшагу (pc.lo.w), путь — по такту. */
