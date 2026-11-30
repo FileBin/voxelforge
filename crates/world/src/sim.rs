@@ -623,6 +623,11 @@ pub const SDF_HIST_EMPTY: usize = 40;    /* пары с пустым перес�
 /// Пары, отсеянные широкой фазой как «бокс перебора пуст» (шаг 3): группа на
 /// них не поднимается вовсе.
 pub const SDF_PAIR_EMPTY: usize = 41;
+/// «Угловые» отсевы широкой фазы: пара прошла бы покомпонентный тест (по
+/// каждой оси зазор ≤ пада), но ТОЧНОЕ расстояние между AABB частей больше
+/// пада — боксы разнесены диагональю. Ровно те пары, которые старый тест
+/// пропускал, а контакт для них работы не находил.
+pub const SDF_PAIR_CORNER: usize = 42;
 /// Слов в `sdf_paircnt` (1:1 с `SDF_CNT_WORDS` в `common.glsl`).
 ///
 /// Было 4 (пары, дроп, покрытие, сумма). Выросло под гистограмму пар: 32
@@ -651,6 +656,9 @@ pub struct SdfPairHist {
     pub steps_max: u32,
     /// Пары, отсеянные широкой фазой как «узлов нет» (шаг 3).
     pub cut_empty: u32,
+    /// Пары, отсеянные широкой фазой по ТОЧНОМУ расстоянию AABB там, где
+    /// покомпонентный тест их пропускал (диагональный зазор).
+    pub cut_corner: u32,
     pub total_work: f64,
     pub buckets: [u32; SDF_HIST_BUCKETS],
 }
@@ -4846,6 +4854,7 @@ impl GpuSim {
             steps_sum: w[SDF_HIST_STEPS - SDF_HIST_BASE],
             steps_max: w[SDF_HIST_STEPS_MAX - SDF_HIST_BASE],
             cut_empty: w[SDF_PAIR_EMPTY - SDF_HIST_BASE],
+            cut_corner: w[SDF_PAIR_CORNER - SDF_HIST_BASE],
             ..Default::default()
         };
         for b in 0..SDF_HIST_BUCKETS {
@@ -4904,8 +4913,8 @@ impl GpuSim {
         let h = self.sdf_pair_hist();
         let contact = self.stage_ms_last("sdf_contact");
         let pairs = self.read_sdf_pair_sum();
-        let cut = if h.enabled && h.cut_empty > 0 {
-            format!(" · cut {}", h.cut_empty)
+        let cut = if h.enabled && (h.cut_empty > 0 || h.cut_corner > 0) {
+            format!(" · cut {}/corner {}", h.cut_empty, h.cut_corner)
         } else {
             String::new()
         };
@@ -7467,6 +7476,78 @@ mod shader_caps {
         );
     }
 
+    /// ШИРОКАЯ ФАЗА ОТСЕИВАЕТ ПАРЫ ПО ТОЧНОМУ РАССТОЯНИЮ МЕЖДУ AABB ЧАСТЕЙ.
+    ///
+    /// Покомпонентный тест (`по каждой оси зазор ≤ пада`) недоотсеивает: два
+    /// бокса, разнесённых по диагонали, ближе пада по каждой оси, но по
+    /// евклиду дальше. Группа контакта поднималась на такую пару и умирала на
+    /// пустом пересечении боксов. Точное расстояние между AABB — длина вектора
+    /// положительных зазоров — строго сильнее: отсекает надмножество и
+    /// истинных пар не теряет (расстояние между боксами — нижняя оценка
+    /// расстояния между поверхностями).
+    ///
+    /// Проверяем и текст шейдера (правило живёт только там), и само свойство
+    /// на переборе боксов: покомпонентный максимум не превышает точного
+    /// расстояния, значит `gap > pad` влечёт отсев и в старом тесте.
+    #[test]
+    fn pair_cull_uses_exact_aabb_distance() {
+        let text = std::fs::read_to_string(shader_dir().join("sdf_pairs_parts.comp"))
+            .expect("нет shaders/sdf_pairs_parts.comp");
+        assert!(
+            text.contains("max(vec3(0.0), max(alo_p - bhi_p, blo_p - ahi_p))")
+                && text.contains("float gap = length(gapv)")
+                && text.contains("gap > pad"),
+            "sdf_pairs_parts.comp: отсев пар частей больше не по точному \
+             расстоянию AABB (`gap = length(max(0, max(alo_p-bhi_p, blo_p-ahi_p)))`)"
+        );
+        assert!(
+            !text.contains("any(greaterThan(alo_p - vec3(pad)"),
+            "sdf_pairs_parts.comp: вернулся покомпонентный тест пар частей — он \
+             пропускает пары, разнесённые по диагонали"
+        );
+        assert!(
+            text.contains("SDF_PAIR_CORNER"),
+            "sdf_pairs_parts.comp: угловые отсевы не считаются (SDF_PAIR_CORNER)"
+        );
+
+        /* Пад пары — константа того же вида, что берёт контакт: 3 шага узла
+         * плюс полураздутие (min по двум телам), без скорости. */
+        let pad_line = text
+            .lines()
+            .find(|l| l.trim_start().starts_with("float pad ="))
+            .expect("нет строки `float pad =`");
+        assert!(
+            pad_line.contains("3.0 * min(step_a, descs[j].step_pad.x)")
+                && text.contains("min(infl_a, 0.5 * sdf_thick_of(descs[j]))"),
+            "пад пары разошёлся с контактом (3·шаг + 0.5·толщины): {pad_line}"
+        );
+
+        /* Свойство: gap ≥ max положительного зазора по осям, поэтому точный
+         * отсев — надмножество покомпонентного. */
+        let mut worst = f32::MIN;
+        for a in 0..6 {
+            for b in 0..8 {
+                let pad = 0.005 * (1 + a) as f32;
+                let sep = pad * (0.2 + 0.3 * b as f32);
+                /* зазор по x и по y — диагональ */
+                let (gx, gy, gz) = (sep, sep, 0.0f32);
+                let gap = (gx * gx + gy * gy + gz * gz).sqrt();
+                let comp_max = gx.max(gy).max(gz);
+                worst = worst.max(comp_max - gap); /* всегда ≤ 0 */
+                assert!(
+                    gap >= comp_max - 1e-6,
+                    "точное расстояние {gap} меньше покомпонентного {comp_max}"
+                );
+            }
+        }
+        assert!(worst <= 1e-6, "перебор: {worst}");
+        /* Диагональ 0.9·пада по двум осям: старый тест пропускает, точный режет. */
+        let pad = 0.05f32;
+        let s = 0.9 * pad;
+        let gap = (s * s + s * s).sqrt();
+        assert!(s <= pad && gap > pad, "угловой случай перестал быть угловым");
+    }
+
     #[test]
     fn shader_caps_match_sim() {
         /* Каждая пара — «буфер в Rust ↔ потолок в шейдере». Без пары в этой
@@ -7476,7 +7557,7 @@ mod shader_caps {
          * МЕШЕВЫЕ лимиты здесь были ОТСУТСТВОВАЛИ: MAX_VERTS (вершин на тело),
          * потолок событий CCD, претензии CCD и точный бюджет поля —
          * ровно те числа, которые при правке одной стороны разъезжаются. */
-        let cases: [(&str, &str, usize); 33] = [
+        let cases: [(&str, &str, usize); 34] = [
             ("common.glsl", "MAX_SDF_PAIRS", MAX_SDF_PAIRS),
             ("common.glsl", "MAX_EVENTS", MAX_EVENTS),
             ("common.glsl", "CAP", CAP),
@@ -7515,6 +7596,7 @@ mod shader_caps {
             ("common.glsl", "SDF_HIST_STEPS_MAX", SDF_HIST_STEPS_MAX),
             ("common.glsl", "SDF_HIST_EMPTY", SDF_HIST_EMPTY),
             ("common.glsl", "SDF_PAIR_EMPTY", SDF_PAIR_EMPTY),
+            ("common.glsl", "SDF_PAIR_CORNER", SDF_PAIR_CORNER),
             ("common.glsl", "SDF_CNT_WORDS", SDF_CNT_WORDS),
         ];
         let mut bad = Vec::new();
