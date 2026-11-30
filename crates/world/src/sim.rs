@@ -623,6 +623,10 @@ pub const SDF_HIST_EMPTY: usize = 40;    /* пары с пустым перес�
 /// Пары, отсеянные широкой фазой как «бокс перебора пуст» (шаг 3): группа на
 /// них не поднимается вовсе.
 pub const SDF_PAIR_EMPTY: usize = 41;
+/// УЗЛОВ ПРОЧИТАНО за такт: сумма по парам и подшагам того, что точный проход
+/// реально перебрал (не объём бокса, а число обработанных узлов). Пишется
+/// только при `VF_PAIR_HIST=1` — наблюдаемость, как и остальная гистограмма.
+pub const SDF_HIST_VISITED: usize = 42;
 /// Слов в `sdf_paircnt` (1:1 с `SDF_CNT_WORDS` в `common.glsl`).
 ///
 /// Было 4 (пары, дроп, покрытие, сумма). Выросло под гистограмму пар: 32
@@ -649,6 +653,10 @@ pub struct SdfPairHist {
     pub share_top90: f32,
     pub steps_sum: u32,
     pub steps_max: u32,
+    /// Узлов, которые точный проход РЕАЛЬНО обработал (за такт, по всем парам
+    /// и подшагам). Это объём перебора; отличается от объёма бокса
+    /// (`total_work`) на то, что срезал клип строк (91 % бокса на куче 45).
+    pub visited: u32,
     /// Пары, отсеянные широкой фазой как «узлов нет» (шаг 3).
     pub cut_empty: u32,
     pub total_work: f64,
@@ -4845,6 +4853,7 @@ impl GpuSim {
             max_nodes: w[SDF_HIST_MAX - SDF_HIST_BASE],
             steps_sum: w[SDF_HIST_STEPS - SDF_HIST_BASE],
             steps_max: w[SDF_HIST_STEPS_MAX - SDF_HIST_BASE],
+            visited: w[SDF_HIST_VISITED - SDF_HIST_BASE],
             cut_empty: w[SDF_PAIR_EMPTY - SDF_HIST_BASE],
             ..Default::default()
         };
@@ -4913,11 +4922,12 @@ impl GpuSim {
             return format!("[pairs] {pairs} · 90% -- · nodes --/-- · contact {contact:.1} ms{cut}");
         }
         format!(
-            "[pairs] {pairs} · 90% in {} ({:.1}%) · nodes {}/med {} · contact {:.1} ms{cut}",
+            "[pairs] {pairs} · 90% in {} ({:.1}%) · nodes {}/med {} · vis {} · contact {:.1} ms{cut}",
             h.pairs_top90,
             h.share_top90,
             fmt_nodes(h.max_nodes),
             fmt_nodes(h.median_nodes),
+            fmt_nodes(h.visited),
             contact,
         )
     }
@@ -4933,6 +4943,12 @@ impl GpuSim {
         out.push(format!(
             "гист: пар {} · пустых {} · макс узлов {} · 90% работы в {} парах ({:.1}%) · медиана {}",
             h.pairs, h.empty, h.max_nodes, h.pairs_top90, h.share_top90, h.median_nodes
+        ));
+        out.push(format!(
+            "перебор: узлов прочитано {} (бокс {} · {:.1}%)",
+            h.visited,
+            h.total_work as u64,
+            100.0 * h.visited as f64 / h.total_work.max(1.0)
         ));
         out.push(format!(
             "трейсинг: шагов сумма {} · макс на пару {}",
@@ -7476,7 +7492,7 @@ mod shader_caps {
          * МЕШЕВЫЕ лимиты здесь были ОТСУТСТВОВАЛИ: MAX_VERTS (вершин на тело),
          * потолок событий CCD, претензии CCD и точный бюджет поля —
          * ровно те числа, которые при правке одной стороны разъезжаются. */
-        let cases: [(&str, &str, usize); 33] = [
+        let cases: [(&str, &str, usize); 34] = [
             ("common.glsl", "MAX_SDF_PAIRS", MAX_SDF_PAIRS),
             ("common.glsl", "MAX_EVENTS", MAX_EVENTS),
             ("common.glsl", "CAP", CAP),
@@ -7515,6 +7531,7 @@ mod shader_caps {
             ("common.glsl", "SDF_HIST_STEPS_MAX", SDF_HIST_STEPS_MAX),
             ("common.glsl", "SDF_HIST_EMPTY", SDF_HIST_EMPTY),
             ("common.glsl", "SDF_PAIR_EMPTY", SDF_PAIR_EMPTY),
+            ("common.glsl", "SDF_HIST_VISITED", SDF_HIST_VISITED),
             ("common.glsl", "SDF_CNT_WORDS", SDF_CNT_WORDS),
         ];
         let mut bad = Vec::new();
