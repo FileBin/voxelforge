@@ -225,9 +225,19 @@ fn main() {
                     .expect("шар не создан");
                 w.gpu.wait_idle();
                 let (mut pen, mut hits, mut pairs) = (0.0f32, 0usize, 0.0f32);
-                for _ in 0..14 {
+                for k in 0..14 {
                     w.step(DT, SUBSTEPS, ITERS);
                     w.gpu.wait_idle();
+                    if env("PROBE_DBG").is_some() {
+                        let b = w.gpu.read_bodies();
+                        let ev = w.gpu.read_impact_events();
+                        let pc = w.gpu.read_sdf_paircnt();
+                        println!(
+                            "PC|   такт {k:2}: шар x {:6.3} vx {:7.2} · пар/подшаг {} · сумм {} · событий {}",
+                            b[slot].pos_r[0], b[slot].vel_m[0], pc[0], w.gpu.read_sdf_pair_sum(),
+                            ev.iter().filter(|e| e[3] > 0.0).count()
+                        );
+                    }
                     let cs = w.gpu.read_contacts();
                     for c in cs.iter().flatten() {
                         pen = pen.max(c.pen);
