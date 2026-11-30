@@ -297,42 +297,84 @@ fn main() {
             w.set_fracture(true);
             let cracks0 = w.cracks;
             let a0 = alive(&w);
-            let (mut v20, mut v200) = (0.0f64, 0.0f64);
+            let (mut v20, mut v40, mut v200) = (0.0f64, 0.0f64, 0.0f64);
             let (mut ccd, mut tk) = (0usize, Vec::new());
             let mut min_y = f32::MAX;
+            /* ПОКОЙ — ЭТО НЕ ТОЛЬКО |v|max. «Не ползёт ли» проверяется двумя
+             * разностями между снимками: смена скоростей за 20 тактов
+             * (|Δv| 20→40) и смещение поз за 180 (дрейф 20→200). Толчок,
+             * который контакт не поймал, виден именно в них, а |v|max в одной
+             * точке — только в момент попадания. */
+            let snap_at = |w: &mut Live| -> (f32, f32, Vec<[f32; 6]>) {
+                w.gpu.wait_idle();
+                let snap = w.gpu.read_bodies();
+                let mut vmax = 0.0f32;
+                let mut ymin = f32::MAX;
+                let mut rows = Vec::new();
+                for g in snap.iter().take(w.gpu.n) {
+                    let v = (g.vel_m[0] * g.vel_m[0]
+                        + g.vel_m[1] * g.vel_m[1]
+                        + g.vel_m[2] * g.vel_m[2])
+                        .sqrt();
+                    vmax = vmax.max(v);
+                    ymin = ymin.min(g.pos_r[1]);
+                    rows.push([
+                        g.pos_r[0], g.pos_r[1], g.pos_r[2],
+                        g.vel_m[0], g.vel_m[1], g.vel_m[2],
+                    ]);
+                }
+                (vmax, ymin, rows)
+            };
+            let mut s20: Option<Vec<[f32; 6]>> = None;
+            let (mut dv40, mut drift) = (0.0f32, 0.0f32);
             for t in 0..200 {
                 let t0 = Instant::now();
                 w.step(DT, substeps, ITERS);
                 tk.push(t0.elapsed().as_secs_f32() * 1e3);
                 ccd += w.last_ccd as usize;
-                if t == 19 || t == 199 {
-                    w.gpu.wait_idle();
-                    let snap = w.gpu.read_bodies();
-                    let m = snap
-                        .iter()
-                        .take(w.gpu.n)
-                        .map(|g| {
-                            (g.vel_m[0] * g.vel_m[0] + g.vel_m[1] * g.vel_m[1] + g.vel_m[2] * g.vel_m[2])
-                                .sqrt()
-                        })
-                        .fold(0.0f32, f32::max);
-                    let y = snap
-                        .iter()
-                        .take(w.gpu.n)
-                        .map(|g| g.pos_r[1])
-                        .fold(f32::MAX, f32::min);
-                    min_y = min_y.min(y);
-                    if t == 19 {
-                        v20 = m as f64;
-                    } else {
-                        v200 = m as f64;
+                if t == 19 || t == 39 || t == 199 {
+                    let (vmax, ymin, rows) = snap_at(&mut w);
+                    min_y = min_y.min(ymin);
+                    match t {
+                        19 => {
+                            v20 = vmax as f64;
+                            s20 = Some(rows);
+                        }
+                        39 => {
+                            v40 = vmax as f64;
+                            if let Some(a) = &s20 {
+                                for (k, r) in rows.iter().enumerate() {
+                                    if k >= a.len() {
+                                        break;
+                                    }
+                                    let d = [
+                                        r[3] - a[k][3],
+                                        r[4] - a[k][4],
+                                        r[5] - a[k][5],
+                                    ];
+                                    dv40 = dv40.max((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+                                }
+                            }
+                        }
+                        _ => {
+                            v200 = vmax as f64;
+                            if let Some(a) = &s20 {
+                                for (k, r) in rows.iter().enumerate() {
+                                    if k >= a.len() {
+                                        break;
+                                    }
+                                    let d = [r[0] - a[k][0], r[1] - a[k][1], r[2] - a[k][2]];
+                                    drift = drift.max((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+                                }
+                            }
+                        }
                     }
                 }
             }
             w.gpu.wait_idle();
             let mut tkm = tk.clone();
             println!(
-                "PC| самоколется ли куча: трещин {} за 200 тактов · тел {a0} → {} · |v|max такт 20 = {v20:.4} м/с · такт 200 = {v200:.4} м/с · min y {min_y:.3} · ccd {ccd} · такт мс {:.1}",
+                "PC| самоколется ли куча: трещин {} за 200 тактов · тел {a0} → {} · |v|max такт 20 = {v20:.4} · 40 = {v40:.4} · 200 = {v200:.4} м/с · max|Δv| 20→40 = {dv40:.4} м/с · дрейф 20→200 = {drift:.4} м · min y {min_y:.3} · ccd {ccd} · такт мс {:.1}",
                 w.cracks - cracks0,
                 alive(&w),
                 median(&mut tkm)
