@@ -7573,7 +7573,10 @@ mod shader_caps {
          * МЕШЕВЫЕ лимиты здесь были ОТСУТСТВОВАЛИ: MAX_VERTS (вершин на тело),
          * потолок событий CCD, претензии CCD и точный бюджет поля —
          * ровно те числа, которые при правке одной стороны разъезжаются. */
-        let cases: [(&str, &str, usize); 34] = [
+        /* Срез, а не массив фиксированной длины: каждый новый счётчик раньше
+         * требовал править число и падал на этом (34 → 35), хотя суть теста
+         * не менялась. */
+        let cases: &[(&str, &str, usize)] = &[
             ("common.glsl", "MAX_SDF_PAIRS", MAX_SDF_PAIRS),
             ("common.glsl", "MAX_EVENTS", MAX_EVENTS),
             ("common.glsl", "CAP", CAP),
@@ -7619,7 +7622,7 @@ mod shader_caps {
         let mut bad = Vec::new();
         for (file, name, want) in cases {
             match const_uint(file, name) {
-                Some(got) if got == want => {}
+                Some(got) if got == *want => {}
                 Some(got) => bad.push(format!("{file}: {name} = {got}, в sim.rs {want}")),
                 None => bad.push(format!("{file}: {name} не найден (ожидалось {want})")),
             }
