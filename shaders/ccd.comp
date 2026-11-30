@@ -10,19 +10,32 @@
  * гасит нормальную скорость и пишет наружу СОБЫТИЕ (48 Б). CPU читает только
  * событие — из него берётся энергия удара для раскола.
  *
- * Раскладка диспатча: одна рабочая группа (64 потока) на тело. Потоки вместе
- * собирают пробные точки тела (узлы поля у поверхности, как `probe_points`),
- * вместе ищут минимум зазора вдоль пути и вместе ведут бисекцию; решение и
+ * Раскладка диспатча: одна рабочая группа (64 потока) на тело. Поток 0 ведёт
+ * скалярный поиск касания (два-три десятка выборок поля), все потоки вместе
+ * считают support тела (край, которым оно упирается в препятствие), решение и
  * запись делает поток 0.
  *
+ * МЕРА КАСАНИЯ — МИНИМУМ ПОЛЯ ПРЕПЯТСТВИЯ ВДОЛЬ ТРАЕКТОРИИ (см. path_d/path_grad):
+ *     d(s) = SDF_партнёра(pos(s)),   s — доля шага,
+ * брекет из грубых сэмплов вокруг лучшей копии пути (её уже нашёл префильтр),
+ * 2–3 шага Ньютона по d'(s) = dot(∇d, v_rel·dt) с откатом на бисекцию, затем
+ * корень d(s) = support (край тела, а не центр, доходит до поверхности).
+ * Раньше зазор мерился по облаку из 256 пробных точек — и у плоской грани
+ * (клин, пластина) пробы садятся на КРОМКУ, где значение поля ≈ 0: шар,
+ * бьющий в грань посередине, не видел касания и проходил сквозь (замер:
+ * пластина 2 см, 120/240 м/с — пролёт при нулевых событиях CCD).
+ *
+ * Стоимость вместо «до 64 шагов трейсинга + 48 скан + 12 бисекций по 256
+ * пробным точкам» — 4 сэмпла брекета, 3×(1+2) выборки градиента и 8 бисекций
+ * на корень: на сцене 28 тел / 37 осколков стадия `ccd` 0.69 → 0.38 мс
+ * (среднее), 8.2 → 3.6 мс (максимум).
+ *
  * Тот же закон, что на CPU:
- *   * проба берётся с тела с МЕНЬШИМ полем (у него точки плотнее), и пара
- *     считается ровно один раз — в группе этого тела;
- *   * зазор g(s) = min по пробным точкам (f_партнёра(w) - глубина точки), s —
- *     доля шага; g < 0 значит поверхности пересеклись;
- *   * сферный трейсинг вперёд шагом g, потолок 64 шага; не сошёлся — грубый
- *     равномерный проход (48 проб);
- *   * бисекция найденного отрезка до 1e-3 шага, но не больше 12 итераций.
+ *   * проба (для support) берётся с тела с МЕНЬШИМ полем — у него точки
+ *     плотнее, и пара считается ровно один раз;
+ *   * нормаль — в ТОЧКЕ КАСАНИЯ (снаружи поля градиент честный; внутри
+ *     тонкого среза он врёт), а не в самой глубокой точке;
+ *   * поза двигается на `support(n) − d` вдоль n: край встаёт на поверхность.
  *
  * ПАРА ОБРАБАТЫВАЕТСЯ ОДИН РАЗ — в группе ЛЕТЯЩЕГО тела (быстрейшего из двух):
  * иначе два тела, летящих навстречу, применили бы импульс дважды. Но «одна
@@ -39,11 +52,11 @@ const uint SDF_STRIDE = 65024u;
 /* Пробных точек на тело: столько же, сколько PROBE_POINTS на CPU. */
 const uint PROBES = 256u;
 const uint PER_LANE = PROBES / 64u;
-/* Потолки шагов — из ccd.rs: TRACE_STEPS = 48 (брифа — 64), SCAN_STEPS = 48. */
-const uint TRACE_STEPS = 64u;
-const uint SCAN_STEPS = 48u;
-const uint MAX_BISECT = 12u;
-const float T_TOL = 1e-3;
+/* Поиск минимума поля на отрезке: 4 внутренних сэмпла брекета, 3 шага
+ * Ньютона и 8 бисекций на корень d(s) = край. Было: до 64 шагов трейсинга +
+ * 48 скан + 12 бисекций по 256 пробным точкам. */
+const uint NEWTON_STEPS = 3u;
+const uint ROOT_STEPS = 8u;
 /* КАНДИДАТОВ на тело за такт (префильтр развёрнутого пути) и РЕШЕНИЙ на тело
  * за такт. Кандидаты — потолок списка в разделяемой памяти: у 512 тел пар
  * больше, но в путь одного такта физически попадает единицы. Решений — 8:
@@ -76,13 +89,19 @@ layout(std430, set = 0, binding = 4) buffer EventCount { uint nevents; };
 layout(std430, set = 0, binding = 5) buffer Claims { uint claim[]; };
 
 shared vec4 s_probe[PROBES];   /* xyz — точка в системе тела, w — глубина м */
-shared vec4 s_pt[64];          /* мир: точка минимума зазора (w — зазор) */
+shared vec4 s_pt[64];          /* буфер редукций (support) */
 shared float s_val[8];
 shared uint s_cand[MAX_CAND];  /* индексы тел-кандидатов (префильтр пути) */
-shared float s_cdist[MAX_CAND];/* минимальный зазор до копии пути, м (для отсева
-                                * при переполнении списка: держим БЛИЖНИЕ) */
-shared vec4 s_hit[MAX_CAND];   /* x — s первого касания, y — зазор, z — тело */
-shared vec4 s_wp[MAX_CAND];    /* точка мира, где зазор минимален */
+shared vec4 s_cdist[MAX_CAND]; /* (зазор до копии, s лучшей копии, шаг копий, 0) */
+shared vec4 s_hit[MAX_CAND];   /* x — s касания, y — перекрытие, z — тело */
+shared vec4 s_wp[MAX_CAND];    /* точка касания (на поверхности партнёра) */
+/* Результат поиска касания для ТЕКУЩЕЙ пары (поток 0 → все): */
+shared vec4 s_res;             /* x — s касания, y — d, z — перекрытие, w — край */
+shared vec3 s_nrm;             /* нормаль поверхности партнёра в точке касания */
+shared vec4 s_q;               /* точка касания, мир */
+shared vec4 s_push;            /* сдвиг позы тела, м */
+shared vec4 s_hp[MAX_CAND];    /* сдвиг позы на попадание */
+shared vec4 s_hn[MAX_CAND];    /* нормаль партнёра на попадание */
 
 vec3 qrot(vec4 q, vec3 v) {
     vec3 u = q.yzw;
@@ -233,44 +252,98 @@ void build_probes(SdfDesc d, uint base) {
     }
 }
 
-/* Зазор вдоль пути: минимум по пробным точкам (f_партнёра - глубина).
- * Возвращает зазор в метрах и точку мира, где он минимален. base_j — слот
- * партнёра в пуле значений. */
-void deepest(Body me, Body other, SdfDesc dj, uint base_j, float s,
-             out float over, out vec3 wp_out) {
+/* ===== МЕРА КАСАНИЯ: МИНИМУМ SDF ПРЕПЯТСТВИЯ ВДОЛЬ ТРАЕКТОРИИ ==========
+ *
+ * Почему не прежнее облако пробных точек (`deepest`): зазор мерился по 256
+ * узлам поля с НАИМЕНЬШЕЙ глубиной. У плоской грани/клина такие узлы садятся
+ * на КРОМКУ (там значение поля ≈ 0, глубина минимальна), а шар бьёт в грань
+ * посередине: ближайшая проба оказывается в десятках сантиметров, зазор нигде
+ * не становится отрицательным — касания «нет», шар проходит сквозь (замер:
+ * пластина 2 см, 120/240 м/с — пролёт при нулевых событиях CCD и нулевом Δv).
+ * Мера зависела от того, КУДА легли пробы, а не от расстояния до поверхности.
+ *
+ * Теперь мера — значение ПОЛЯ партнёра в центре пробного тела вдоль пути:
+ *     d(s) = SDF_партнёра(pos(s)),   s — доля такта.
+ * Это же и есть «общая SDF» пары, только без буфера: min по кандидатам в
+ * точке стоит несколько выборок поля.
+ *
+ * Минимум d ищется так (стоимость — десятки выборок, а не 112×256, как было):
+ *   1) брекет из грубых сэмплов вокруг копии пути, ближайшей к препятствию
+ *      (её уже нашёл префильтр `gather`, поэтому траектория невыпуклая не
+ *      страшна: локальный минимум ищется в своём брекете, а не по всему пути);
+ *   2) 3 шага Ньютона по d'(s) = dot(∇d, v_rel·dt) с брекетом и откатом на
+ *      бисекцию, когда вторая производная вырождена;
+ *   3) касание — КОРЕНЬ d(s) = support: до поверхности доходит КРАЙ тела
+ *      (support по нормали), а не центр. Корень ищется бисекцией на участке
+ *      [левая граница брекета, минимум] — там d убывает, знак один;
+ *   4) нормаль берётся В ТОЧКЕ КАСАНИЯ (снаружи поля — градиент честный), по
+ *      ней же пересчитывается support, и поза двигается на
+ *      `support(n) − d` вдоль n: край встаёт на поверхность.
+ *
+ * Защиты: шаг Ньютона зажат в брекет [0,1] (поле определено только внутри
+ * грида, выборка вне блока — расстояние до блока, а не значение); вырожденный
+ * градиент (|∇| ≈ 0 на срезе max()-поля) даёт нормаль по направлению движения
+ * (−v_rel), а не NaN; нет корня — касания нет. */
+
+/* d(s), м: расстояние от ЦЕНТРА пробного тела до поверхности партнёра. */
+float path_d(Body p, Body o, SdfDesc dj, uint bj, float s) {
+    vec3 pp = p.pos_r.xyz + p.vel_m.xyz * (pc.prm0.x * s);
+    vec3 op = o.pos_r.xyz + o.vel_m.xyz * (pc.prm0.x * s);
+    return surf_at(dj, bj, o.quat, op, pp);
+}
+
+/* ∇ поля партнёра в мировой точке, ЕДИНИЧНЫЙ (метры-на-метр).
+ * Вне блока — направление на блок: это и есть градиент расстояния до блока.
+ * ok=false — направления нет (вырожденное поле), вызывающий берёт откат. */
+vec3 path_grad(Body p, Body o, SdfDesc dj, uint bj, float s, out bool ok) {
+    vec3 pp = p.pos_r.xyz + p.vel_m.xyz * (pc.prm0.x * s);
+    vec3 op = o.pos_r.xyz + o.vel_m.xyz * (pc.prm0.x * s);
+    vec3 n = (qinv_rot(o.quat, pp - op) - dj.shift.xyz) / dj.step_pad.x;
+    vec3 lo = vec3(dj.lo_dims.xyz);
+    vec3 hi = lo + vec3(dims_of(dj) - ivec3(1));
+    vec3 outd = max(max(lo - n, n - hi), vec3(0.0));
+    if (dot(outd, outd) > 0.0) {
+        ok = true;
+        return qrot(o.quat, normalize(outd));
+    }
+    vec3 g = gradient_node(dj, bj, n);
+    float gl = length(g);
+    ok = gl > 1e-5;
+    return ok ? qrot(o.quat, g / gl) : vec3(0.0);
+}
+
+/* Support тела вдоль −dir, м: насколько КРАЙ тела выступает навстречу
+ * препятствию (максимум dot(p, −dir) по пробным точкам). Параллельно по 64
+ * потокам, с барьерами; вызывать в однородном потоке. */
+float support_along(vec4 quat, vec3 dir) {
     uint lane = gl_LocalInvocationID.x;
-    vec3 pp = me.pos_r.xyz + me.vel_m.xyz * (pc.prm0.x * s);
-    /* ПАРТНЁР ТОЖЕ ДВИЖЕТСЯ. Здесь стояло `surf_at(other, …)` с ПОЗОЙ НА НАЧАЛО
-     * такта: зазор считался только по движению пробного тела. Пока владельцем
-     * пары был сам снаряд, это было незаметно; когда пару владеет покоящийся
-     * осколок (меньше поле), поле шара читалось в его СТАРТОВОЙ позе, зазор не
-     * менялся вовсе (замер: 26 м/с — g=0.8487 м на всём пути, 0 событий CCD,
-     * шар внутри/за осколком). */
-    vec3 op = other.pos_r.xyz + other.vel_m.xyz * (pc.prm0.x * s);
-    float best = 1e30;
-    vec3 bestw = pp;
+    float best = -1e30;
     for (uint k = 0u; k < PER_LANE; k++) {
         vec4 pr = s_probe[lane * PER_LANE + k];
         if (pr.w >= 1e29) continue;
-        vec3 wp = pp + qrot(me.quat, pr.xyz);
-        float ov = surf_at(dj, base_j, other.quat, op, wp) - pr.w;
-        if (ov < best) { best = ov; bestw = wp; }
+        best = max(best, -dot(qrot(quat, pr.xyz), dir));
     }
-    s_pt[lane] = vec4(bestw, best);
+    s_pt[lane] = vec4(best, 0.0, 0.0, 0.0);
     barrier();
     for (uint st = 32u; st > 0u; st >>= 1u) {
-        if (lane < st && s_pt[lane + st].w < s_pt[lane].w) s_pt[lane] = s_pt[lane + st];
+        if (lane < st && s_pt[lane + st].x > s_pt[lane].x) s_pt[lane] = s_pt[lane + st];
         barrier();
     }
-    over = s_pt[0].w;
-    wp_out = s_pt[0].xyz;
+    float r = s_pt[0].x;
     barrier();
+    return r;
 }
 
 /* Решение по найденному касанию — только поток 0, без барьеров: все ранние
- * выходы здесь локальные (иначе следующий barrier() встретит не все потоки). */
-void resolve(Body me, Body other, uint i, uint j, SdfDesc dj, float hi_s, vec3 w0,
-             float over0) {
+ * выходы здесь локальные (иначе следующий barrier() встретит не все потоки).
+ *
+ * Всё геометрическое (s касания, нормаль, точка касания, сдвиг позы) уже
+ * посчитано поиском; здесь только поза + импульс, математика прежняя.
+ * `q` — точка на поверхности ПАРТНЁРА (её ближайшая к центру пробного тела
+ * точка на момент касания), `push` — сдвиг, которым КРАЙ тела ставится на
+ * поверхность, `over` — перекрытие по нормали (глубина события). */
+void resolve(Body me, Body other, uint i, uint j, SdfDesc dj, float ds, vec3 q,
+             vec3 push, vec3 n_out, float over) {
     Body a = b[i];
     Body c = b[j];
     float ima = a.misc.y > 0.5 ? a.misc.z : a.vel_m.w;
@@ -279,26 +352,15 @@ void resolve(Body me, Body other, uint i, uint j, SdfDesc dj, float hi_s, vec3 w
     float iib = c.misc.y > 0.5 ? c.misc.w : c.ang_i.w;
     if (ima <= 0.0 && imb <= 0.0) return;
 
-    /* поза пробного тела — в момент касания */
-    vec3 pos_a = a.pos_r.xyz + a.vel_m.xyz * (pc.prm0.x * hi_s);
-    vec3 pos_b = c.pos_r.xyz + c.vel_m.xyz * (pc.prm0.x * hi_s);
+    /* поза пробного тела — в момент касания, край уже на поверхности */
+    vec3 pos_a = a.pos_r.xyz + a.vel_m.xyz * (pc.prm0.x * ds) + push;
+    vec3 pos_b = c.pos_r.xyz + c.vel_m.xyz * (pc.prm0.x * ds);
 
-    /* нормаль — из поля партнёра в точке, куда упёрлась поверхность пробного
-     * тела (не в его центре: центр может быть вне сетки) */
-    vec3 nd = (qinv_rot(c.quat, w0 - pos_b) - dj.shift.xyz) / dj.step_pad.x;   /* поза КАСАНИЯ */
-    vec3 g = qrot(c.quat, gradient_node(dj, j * SDF_STRIDE, nd));
-    if (dot(g, g) < 1e-12) {
-        vec3 d = w0 - pos_b;
-        g = dot(d, d) > 1e-12 ? normalize(d) : vec3(0.0, 1.0, 0.0);
-    }
-    g = normalize(g);
-    vec3 nrm = -g;   /* от пробного тела к партнёру */
-
-    /* точка касания — центр пробного тела, спроецированный на поверхность
-     * партнёра вдоль нормали (4 шага Ньютона) */
-    vec3 q = pos_a;
-    for (int k = 0; k < 4; k++) {
-        q -= g * surf_at(dj, j * SDF_STRIDE, c.quat, pos_b, q);
+    vec3 nrm = n_out;   /* уже в конвенции «от a к c» — см. запись попадания */
+    if (dot(nrm, nrm) < 0.25) {
+        /* откат: направление от a к c (поле не дало градиента) */
+        vec3 dc_ = c.pos_r.xyz - a.pos_r.xyz;
+        nrm = dot(dc_, dc_) > 1e-12 ? normalize(dc_) : vec3(0.0, 1.0, 0.0);
     }
 
     /* импульс — та же математика, что contact_impulse/solve.comp */
@@ -350,8 +412,8 @@ void resolve(Body me, Body other, uint i, uint j, SdfDesc dj, float hi_s, vec3 w
 
     uint slot = atomicAdd(nevents, 1u);
     if (slot < uint(MAX_EVENTS)) {
-        ev[slot * 3u] = vec4(energy, float(i), float(j), hi_s);
-        ev[slot * 3u + 1u] = vec4(nrm, -over0);
+        ev[slot * 3u] = vec4(energy, float(i), float(j), ds);
+        ev[slot * 3u + 1u] = vec4(nrm, over);
         ev[slot * 3u + 2u] = vec4(q, jmag);
     }
 }
@@ -359,16 +421,22 @@ void resolve(Body me, Body other, uint i, uint j, SdfDesc dj, float hi_s, vec3 w
 /* КАНДИДАТЫ: тела, чьё поле пересекает РАЗВЁРНУТЫЙ ПУТЬ тела `me`.
  *
  * Это только ПРЕФИЛЬТР — он отбирает, с кем тело в принципе может столкнуться
- * за такт, и ничего больше не решает. Само касание по-прежнему считает
- * deepest/бисекция по паре; сэмплы пути в решении не участвуют.
+ * за такт, и ничего больше не решает. Само касание считает поиск минимума
+ * поля вдоль траектории (см. path_d/path_grad выше) — сэмплы пути в решении
+ * не участвуют, но точка минимума ищется в брекете вокруг ЛУЧШЕЙ КОПИИ.
  *
  * Путь представляется цепочкой КОПИЙ тела, соседние копии отстоят не больше
- * чем на ПОЛОВИНУ СОБСТВЕННОЙ толщины `me` (`thick_of` — минимальный полуразмер
- * габарита поля). Шаг берётся от ЛЕТЯЩЕГО тела, а не от цели: префильтр
- * консервативен по движущемуся, уточнять его по толщине осколка не нужно.
+ * чем на ПОЛОВИНУ СОБСТВЕННОГО РАЗМЕРА `me` (`half_of` — максимальный
+ * полуразмер габарита поля). Раньше шаг брался от ТОЛЩИНЫ (`thick_of`,
+ * минимальный полуразмер): у плоского клина/пластины он почти ноль, копий
+ * нужно в разы больше (потолок 64 упирался, копии становились редкими —
+ * отбор вёл себя нестабильно), а у толстого тела — наоборот, лишняя работа.
+ * От РАЗМЕРА сэмплов МЕНЬШЕ: пара не пропускается, если шаг ≤ 2·(half_i+half_j)
+ * (при шаге half_i это выполнено всегда), а кромки большой цели между копиями
+ * не проваливаются. Шаг берётся от ЛЕТЯЩЕГО тела, а не от цели.
  * Копии идут по ОТНОСИТЕЛЬНОМУ пути, поэтому движение цели учтено: на доле s
  * оба тела стоят в своей позе s. Пересечение — по сферам габаритов (радиус =
- * сумма полуразмеров + 5 см): это дешёвая и заведомо НЕдоотсеивающая проверка
+ * сумма полуразмеров + 5 см): дешёвая и заведомо НЕдоотсеивающая проверка
  * (сферы покрывают весь отрезок пути, щелей между копиями нет).
  *
  * `threat` — в меня летит тело БЫСТРЕЕ меня (по тому же порогу пары): вести
@@ -379,7 +447,8 @@ uint gather(Body me, uint i, uint nbody, float half_i, float th_i, out bool thre
     uint cnt = 0u;
     threat = false;
     float mi = dot(me.vel_m.xyz, me.vel_m.xyz);
-    float step = max(0.5 * th_i, 1e-4);
+    /* шаг копий — ПОЛОВИНА РАЗМЕРА, не толщины (см. шапку выше) */
+    float step = max(0.5 * half_i, 1e-4);
     for (uint j = 0u; j < nbody; j++) {
         if (j == i) continue;
         SdfDesc dj = descs[j];
@@ -398,31 +467,34 @@ uint gather(Body me, uint i, uint nbody, float half_i, float th_i, out bool thre
          * одно тело за такт (потерянный импульс). */
         float mj = dot(other.vel_m.xyz, other.vel_m.xyz);
         bool faster = mj > mi + 1e-6 || (abs(mj - mi) <= 1e-6 && j < i);
-        /* Цепочка копий: потолок 64 — это 64 шага по половине своей толщины,
-         * то есть путь длиной 32 толщины за такт (у шара r=0.14 — 4.5 м). */
+        /* Цепочка копий: потолок 64. При шаге от размера это путь длиной
+         * 32 размера тела за такт (у шара r=0.14 — 4.5 м). */
         uint n = uint(clamp(ceil(rmove / step), 1.0, 64.0));
         float dmin = 1e30;
+        float sbest = 0.0;
         for (uint k = 0u; k <= n; k++) {
             float s = float(k) / float(n);
             vec3 cp = me.pos_r.xyz + me.vel_m.xyz * (pc.prm0.x * s);
             vec3 op = other.pos_r.xyz + other.vel_m.xyz * (pc.prm0.x * s);
-            dmin = min(dmin, distance(cp, op));
+            float d = distance(cp, op);
+            if (d < dmin) { dmin = d; sbest = s; }
         }
         if (faster && dmin <= (half_i + half_j) * 1.5 + 0.05) threat = true;
         if (dmin > half_i + half_j + 0.05) continue;
         if (cnt < MAX_CAND) {
             s_cand[cnt] = j;
-            s_cdist[cnt] = dmin;
+            /* s лучшей копии и шаг копий — брекет для поиска минимума */
+            s_cdist[cnt] = vec4(dmin, sbest, 1.0 / float(n), 0.0);
             cnt++;
         } else {
             /* Список полон: держим БЛИЖНИЕ к пути, а не первые по индексу. */
             uint worst = 0u;
             for (uint k = 1u; k < MAX_CAND; k++) {
-                if (s_cdist[k] > s_cdist[worst]) worst = k;
+                if (s_cdist[k].x > s_cdist[worst].x) worst = k;
             }
-            if (dmin < s_cdist[worst]) {
+            if (dmin < s_cdist[worst].x) {
                 s_cand[worst] = j;
-                s_cdist[worst] = dmin;
+                s_cdist[worst] = vec4(dmin, sbest, 1.0 / float(n), 0.0);
             }
         }
     }
@@ -442,26 +514,33 @@ void resolve_chain(uint i, uint nhit) {
     for (uint a = 1u; a < nhit; a++) {
         vec4 h = s_hit[a];
         vec4 p = s_wp[a];
+        vec4 hp = s_hp[a];
+        vec4 hn = s_hn[a];
         uint k = a;
         while (k > 0u && s_hit[k - 1u].x > h.x) {
             s_hit[k] = s_hit[k - 1u];
             s_wp[k] = s_wp[k - 1u];
+            s_hp[k] = s_hp[k - 1u];
+            s_hn[k] = s_hn[k - 1u];
             k--;
         }
         s_hit[k] = h;
         s_wp[k] = p;
+        s_hp[k] = hp;
+        s_hn[k] = hn;
     }
     /* ПУТЬ СЧИТАЕТСЯ ОТ ПОЗЫ КАЖДОГО ПРЕДЫДУЩЕГО КАСАНИЯ, а не от начала
      * такта: resolve() сам прибавляет `a.vel · dt · s` к ТЕКУЩЕЙ позе b[i], и
      * абсолютный s на каждом шаге увёз бы тело вперёд на сумму s — шар
      * «телепортировался» на 4 м за такт (замерено). Поэтому в resolve уходит
      * доля пути ОТ ПРОШЛОГО КАСАНИЯ (s_k − s_{k−1}), а поза основания — та,
-     * что resolve записал в b[i] на прошлом шаге. Сам resolve не тронут. */
+     * что resolve записал в b[i] на прошлом шаге. */
     float s_prev = 0.0;
     for (uint k = 0u; k < nhit; k++) {
         uint j = uint(s_hit[k].z + 0.5);
         float ds = max(s_hit[k].x - s_prev, 1e-5);
-        resolve(b[i], b[j], i, j, descs[j], ds, s_wp[k].xyz, s_hit[k].y);
+        resolve(b[i], b[j], i, j, descs[j], ds, s_wp[k].xyz, s_hp[k].xyz,
+                s_hn[k].xyz, s_hit[k].y);
         s_prev = s_hit[k].x;
     }
 }
@@ -516,6 +595,7 @@ void main() {
      * нормаль): тот же закон, что был в 58c6a9b, только теперь он выполняется
      * ВНУТРИ группы ведущего, а не в отдельной группе пары. Пробы пересобираются
      * только при смене пробного тела (в куче одинаковых тел — один раз).
+     * Здесь пробы нужны для support (край тела), а не для поиска зазора.
      * Без этого закона шар, ставший пробным, брал нормаль из ГРУБОГО поля
      * осколка в своей же точке пробы: на 120 м/с в мелкий осколок нормаль
      * выходила поперёк пути ([0.15, 0.53, 0.84] вместо [-0.96, -0.28, 0]),
@@ -550,58 +630,136 @@ void main() {
         Body probe = b[pi];
         Body other = b[pj];
         SdfDesc do_ = descs[pj];
+        uint bj = pj * SDF_STRIDE;
 
         float path = length(probe.vel_m.xyz - other.vel_m.xyz) * pc.prm0.x;
-        float over0;
-        vec3 w0;
-        deepest(probe, other, do_, pj * SDF_STRIDE, 0.0, over0, w0);
-        if (path <= 1e-9 || over0 < 0.0) continue;   /* уже в контакте */
+        if (path <= 1e-9) continue;
+        vec3 vrel = probe.vel_m.xyz - other.vel_m.xyz;
 
-        float lo_s = 0.0, hi_s = 0.0;
-        bool bracket = false;
-        float s = 0.0, prev = 0.0;
-        for (uint k = 0u; k < TRACE_STEPS; k++) {
-            float g;
-            vec3 ww;
-            deepest(probe, other, do_, pj * SDF_STRIDE, s, g, ww);
-            if (g < 0.0) { lo_s = prev; hi_s = s; bracket = true; break; }
-            /* шаг в долях пути: g метров — гарантированный запас до касания */
-            prev = s;
-            s += max(max(g, 1e-3) / path, 1e-6);
-            if (s >= 1.0) break;
-        }
-        if (!bracket) {
-            prev = 0.0;
-            for (uint k = 1u; k <= SCAN_STEPS; k++) {
-                s = float(k) / float(SCAN_STEPS);
-                float g;
-            vec3 ww;
-                deepest(probe, other, do_, pj * SDF_STRIDE, s, g, ww);
-                if (g < 0.0) { lo_s = prev; hi_s = s; bracket = true; break; }
-                prev = s;
+        /* КРАЙ тела навстречу препятствию (support по −v_rel): до поверхности
+         * доходит он, а не центр, поэтому корень ищется по d(s) = край. */
+        float e_path = support_along(probe.quat, normalize(vrel));
+
+        /* --- поиск точки касания: поток 0, без барьеров -------------------- */
+        if (lane == 0u) {
+            float d0 = path_d(probe, other, do_, bj, 0.0);
+            s_val[5] = 0.0;
+            /* уже в контакте на начало такта — не наша пара (обычные контакты) */
+            if (d0 - e_path > 0.0) {
+                /* брекет из префильтра: лучшая копия и её шаг */
+                float sb = s_cdist[c].y;
+                float sd = max(s_cdist[c].z, 1.0 / 64.0);
+                float lo = max(sb - sd, 0.0);
+                float hi = min(sb + sd, 1.0);
+                if (hi - lo < 1e-3) { hi = 1.0; lo = 0.0; }
+                const uint NS = 4u;
+                float ss[5];
+                float dd[5];
+                for (uint k = 0u; k <= NS; k++) {
+                    ss[k] = mix(lo, hi, float(k) / float(NS));
+                    dd[k] = path_d(probe, other, do_, bj, ss[k]);
+                }
+                uint bi = 0u;
+                for (uint k = 1u; k <= NS; k++) if (dd[k] < dd[bi]) bi = k;
+                float s = ss[bi];
+                float d = dd[bi];
+                float a = ss[bi > 0u ? bi - 1u : 0u];
+                float bnd = ss[bi < NS ? bi + 1u : NS];
+                vec3 vdt = vrel * pc.prm0.x;
+
+                /* 2–3 шага Ньютона по d'(s) с брекетом; вырожденная вторая
+                 * производная или отсутствие градиента — откат на бисекцию */
+                float best_s = s, best_d = d;
+                for (uint it = 0u; it < NEWTON_STEPS; it++) {
+                    bool ok;
+                    vec3 g = path_grad(probe, other, do_, bj, s, ok);
+                    if (!ok) {
+                        s = 0.5 * (a + bnd);
+                        d = path_d(probe, other, do_, bj, s);
+                    } else {
+                        float dp = dot(g, vdt);
+                        if (dp < 0.0) a = s; else bnd = s;
+                        float h = max(0.25 * (bnd - a), 1e-3);
+                        bool o1, o2;
+                        float g1 = dot(path_grad(probe, other, do_, bj, clamp(s - h, a, bnd), o1), vdt);
+                        float g2 = dot(path_grad(probe, other, do_, bj, clamp(s + h, a, bnd), o2), vdt);
+                        float d2 = (o1 && o2) ? (g2 - g1) / (2.0 * h) : 0.0;
+                        float sn = (d2 > 1e-4) ? s - dp / d2 : 0.5 * (a + bnd);
+                        sn = clamp(sn, a, bnd);
+                        s = sn;
+                        d = path_d(probe, other, do_, bj, s);
+                    }
+                    if (d < best_d) { best_d = d; best_s = s; }
+                    if (bnd - a < 1e-3) break;
+                }
+
+                if (best_d - e_path <= 0.0) {
+                    /* КАСАНИЕ: ПЕРВЫЙ корень d(s) = край на [0, минимум].
+                     * Левый конец — 0, а не граница брекета: на скорости шар
+                     * проскакивает цель целиком, и внутри брекета d уже
+                     * отрицательно — бисекция от границы брекета сошлась бы
+                     * к точке ВНУТРИ тела (нормаль оттуда смотрит назад,
+                     * импульс нулевой, шар летит дальше). */
+                    float rl = 0.0, rh = best_s;
+                    for (uint k = 0u; k < ROOT_STEPS; k++) {
+                        float m = 0.5 * (rl + rh);
+                        if (path_d(probe, other, do_, bj, m) - e_path <= 0.0) rh = m; else rl = m;
+                    }
+                    float sc = 0.5 * (rl + rh);
+                    float dc = path_d(probe, other, do_, bj, sc);
+                    bool okn;
+                    vec3 nn = path_grad(probe, other, do_, bj, sc, okn);
+                    if (!okn) {
+                        /* вырожденный градиент: нормаль плоскости среза —
+                         * берём направление движения (поле дало ноль) */
+                        nn = -normalize(vrel);
+                    }
+                    s_res = vec4(sc, dc, 0.0, e_path);
+                    s_nrm = nn;
+                    s_val[5] = 1.0;
+                }
             }
         }
-        if (!bracket) continue;
+        barrier();
+        if (s_val[5] < 0.5) continue;
 
-        for (uint k = 0u; k < MAX_BISECT && (hi_s - lo_s) > T_TOL; k++) {
-            float mid = 0.5 * (lo_s + hi_s);
-            float g;
-            vec3 ww;
-            deepest(probe, other, do_, pj * SDF_STRIDE, mid, g, ww);
-            if (g < 0.0) hi_s = mid; else lo_s = mid;
-        }
-
-        /* зазор и точка минимума на найденной позе — глубина события */
-        float overh;
-        vec3 wh;
-        deepest(probe, other, do_, pj * SDF_STRIDE, hi_s, overh, wh);
-
-        /* попадание — в СПИСОК, а не сразу в физику: применяются они по
-         * порядку s (решение — за потоком 0 после цикла). */
-        if (lane == 0u && nhit < MAX_HITS) {
-            s_hit[nhit] = vec4(hi_s, overh, float(j), 0.0);
-            s_wp[nhit] = vec4(wh, 0.0);
-            s_val[3] = float(nhit + 1u);
+        /* support ПО НАЙДЕННОЙ НОРМАЛИ (все потоки): сдвиг = support − d */
+        vec3 nn = s_nrm;
+        float sup = support_along(probe.quat, nn);
+        barrier();
+        if (lane == 0u) {
+            float sc = s_res.x;
+            float dc = s_res.y;
+            float ov = sup - dc;
+            if (ov < 0.0) ov = 0.0;
+            /* точка касания — на поверхности партнёра под центром тела */
+            vec3 pp = probe.pos_r.xyz + probe.vel_m.xyz * (pc.prm0.x * sc);
+            vec3 q = pp - nn * dc;
+            /* НОРМАЛЬ В КОНВЕНЦИИ resolve(): от a=b[i] к c=b[j]. nn — ∇ поля
+             * партнёра, то есть «от партнёра к пробному телу»; если пробное
+             * тело и есть a, знак обратный. Без этой развилки на быстром
+             * ударе nrm смотрел ПО ХОДУ шара: vn > 0, импульс не применялся,
+             * событие писалось с нулевой энергией (замер: пластина 120 м/с). */
+            vec3 nrm_ac = (pi == i) ? -nn : nn;
+            /* САНИТАРНАЯ ПРОВЕРКА НАПРАВЛЕНИЯ: нормаль обязана смотреть от a к
+             * c. Удар в ОСТРЫЙ КЛИН даёт градиент его поля в точке внутри
+             * клина (там производная почти поперёк среза), и нормаль уезжает в
+             * сторону: vn > 0, импульса нет, событие с нулевой энергией — шар
+             * (или сам клин) летит дальше (замер: клин-снаряд 240 м/с, E=0).
+             * Если поле дало направление больше 72° от линии центров, берём
+             * линию центров: она всегда от a к c. */
+            vec3 c2c = b[j].pos_r.xyz - b[i].pos_r.xyz;
+            float cl = length(c2c);
+            if (cl > 1e-9 && dot(nrm_ac, c2c / cl) < 0.3) nrm_ac = c2c / cl;
+            if (cl <= 1e-9) nrm_ac = vec3(0.0, 1.0, 0.0);
+            if (nhit < MAX_HITS) {
+                s_hit[nhit] = vec4(sc, ov, float(j), 0.0);
+                s_wp[nhit] = vec4(q, 0.0);
+                /* поза двигается ПРОТИВ нормали a→c: тело отходит от касания */
+                s_hp[nhit] = vec4(-nrm_ac * ov, 0.0);
+                s_hn[nhit] = vec4(nrm_ac, 0.0);
+                s_val[3] = float(nhit + 1u);
+            }
         }
         barrier();
         nhit = uint(s_val[3]);
