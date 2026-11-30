@@ -1123,6 +1123,15 @@ pub struct GpuSim {
     /// `floor(log2(1+узлов))` на пару + шаги трейсинга. Наблюдаемость: ни на
     /// что не влияет, без флага шейдер не делает ни одного лишнего атомика.
     pub pair_hist: bool,
+    /// СНИМОК гистограммы ПРОШЛОГО такта. Счётчики `sdf_paircnt` обнуляются
+    /// проходом `clear` в НАЧАЛЕ каждого такта, поэтому читать их из кадра
+    /// бессмысленно: чаще всего кадр попадает на уже очищенные слова и видит
+    /// `pairs 0` — ровно это и было видно в F3 (`[pairs] 0 · 90% --` при 44
+    /// контактах). Снимок берётся в такте сразу после `wait_idle`, когда
+    /// прошлый такт закрыт, а `clear` нового ещё не отправлен.
+    hist_snap: Option<SdfPairHist>,
+    pair_sum_snap: u32,
+
     /// МАРЖА КОНТАКТА В ШАГАХ УЗЛА (`VF_MARG_STEPS`, дефолт 3). Уходит в
     /// push-константу `prm2.x` и читается ОБОИМИ проходами: перебором
     /// `sdf_contact.comp` и отсевом `sdf_pairs_parts.comp`. Параметр, а не
@@ -2346,6 +2355,8 @@ impl GpuSim {
             par_scan: !matches!(std::env::var("VF_SCAN").as_deref(), Ok("serial")),
             pair_stats: matches!(std::env::var("VF_PAIR_STATS").as_deref(), Ok(v) if v != "0"),
             pair_hist: matches!(std::env::var("VF_PAIR_HIST").as_deref(), Ok(v) if v != "0"),
+            hist_snap: None,
+            pair_sum_snap: 0,
             /* Маржа контакта в шагах узла: VF_MARG_STEPS (дефолт 3). Одно
              * значение на оба прохода — см. поле `marg_steps`. */
             marg_steps: marg_steps_of(std::env::var("VF_MARG_STEPS").ok().as_deref()),
@@ -4946,13 +4957,33 @@ impl GpuSim {
     /// слова в панели превратились бы в «?????». Формат:
     /// `[pairs] 2537 · 90% in 1391 (54.9%) · nodes 35k/med 6144 · contact 83.4 ms`
     ///
+    /// Снимок счётчиков пар для кадра — брать В ТАКТЕ сразу после
+    /// `wait_idle` и ДО отправки `clear` нового такта; иначе кадр читает уже
+    /// очищенные слова и показывает `pairs 0` (см. `hist_snap`).
+    pub fn snapshot_hist(&mut self) {
+        if !self.perf_on() {
+            self.hist_snap = None;
+            self.pair_sum_snap = 0;
+            return;
+        }
+        self.hist_snap = Some(self.sdf_pair_hist());
+        self.pair_sum_snap = self.read_sdf_pair_sum();
+    }
+
     /// Пока гистограмма выключена (`VF_PAIR_HIST` не задан), доля 90 % и узлы
     /// не выдумываются: прочерки, а «всего пар» и «contact» остаются — эти
     /// числа есть всегда.
     pub fn sdf_hist_line(&self) -> String {
-        let h = self.sdf_pair_hist();
+        let h = match self.hist_snap.clone() {
+            Some(h) => h,
+            None => self.sdf_pair_hist(),
+        };
         let contact = self.stage_ms_last("sdf_contact");
-        let pairs = self.read_sdf_pair_sum();
+        let pairs = if self.hist_snap.is_some() {
+            self.pair_sum_snap
+        } else {
+            self.read_sdf_pair_sum()
+        };
         let cut = if h.enabled && (h.cut_empty > 0 || h.cut_corner > 0) {
             format!(" · cut {}/corner {}", h.cut_empty, h.cut_corner)
         } else {
