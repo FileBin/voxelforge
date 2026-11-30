@@ -178,6 +178,8 @@ void main() {
                 if (reach > 0.0 && distance(ac, bc) > reach) continue;
 
                 uint slot = atomicAdd(pcnt[SDF_PAIRS], 1u);
+                /* сумма за такт: список живёт ОДИН подшаг (см. SDF_PAIR_SUM) */
+                atomicAdd(pcnt[SDF_PAIR_SUM], 1u);
                 if (slot >= MAX_SDF_PAIRS) {
                     /* буфер пар переполнен: пишем мимо — нельзя, считаем */
                     atomicAdd(pcnt[SDF_PAIR_DROP], 1u);

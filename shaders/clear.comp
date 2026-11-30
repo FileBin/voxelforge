@@ -4,6 +4,17 @@
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) buffer Counts { uint cnt[]; };
 layout(std430, set = 0, binding = 1) buffer Cells { uint cellcnt[]; };
+/* ЧИСЛО ПАР SDF. Список пар строится на КАЖДОМ подшаге (см.
+ * `frame_gpu_contacts_impl`: широкий проход внутри цикла подшагов), поэтому
+ * его счётчик обязан обнуляться тоже на каждом подшаге — иначе к паре
+ * текущего подшага добавились бы пары прошлых, и контакт решал бы по списку,
+ * которого уже нет.
+ *
+ * Сброс идёт ЗДЕСЬ, а не записью хоста: все записи CPU уходят в mapped-память
+ * ДО submit'а такта, то есть последняя стёрла бы работу всех подшагов сразу.
+ * Слова 1..3 (дроп по буферу, дроп по покрытию и СУММА пар за такт) НЕ
+ * трогаем: их копит диагностика на весь такт. */
+layout(std430, set = 0, binding = 2) buffer PairCount { uint pcnt[]; };
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -11,4 +22,5 @@ void main() {
     uint nc = uint(pc.grid.x * pc.grid.y * pc.grid.z);
     if (i < nb) cnt[i] = 0u;
     if (i < nc) cellcnt[i] = 0u;
+    if (i == 0u) pcnt[SDF_PAIRS] = 0u;
 }

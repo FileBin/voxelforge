@@ -104,10 +104,17 @@ const uint PC_CELL_WIN = 10u;   /* дроп по окну ячейки (в но�
 const uint PC_CELL_DISP = 11u;  /* записи вне покрытия диспатча пар */
 const uint PC_PAIR_DROP = 12u;  /* пары сверх MAX_PAIRS */
 
-/* SDF-ПУТЬ — буфер `sdf_paircnt` (sim.rs, 8 слов). */
-const uint SDF_PAIRS = 0u;      /* число пар — его читает sdf_contact.comp */
-const uint SDF_PAIR_DROP = 1u;  /* пары сверх MAX_SDF_PAIRS */
-const uint SDF_PAIR_DISP = 2u;  /* пары вне покрытия диспатча контакта */
+/* SDF-ПУТЬ — буфер `sdf_paircnt` (sim.rs, 4 слова). */
+const uint SDF_PAIRS = 0u;      /* число пар ТЕКУЩЕГО подшага — его читает
+                                 * sdf_contact.comp; обнуляет clear.comp на
+                                 * каждом подшаге (списку жить один подшаг) */
+const uint SDF_PAIR_DROP = 1u;  /* пары сверх MAX_SDF_PAIRS (за такт) */
+const uint SDF_PAIR_DISP = 2u;  /* пары вне покрытия диспатча контакта (за такт) */
+/* СУММА пар по подшагам за такт: списка пар больше нет «одного на такт»,
+ * поэтому прежнее «пар за такт» — это именно сумма, а не SDF_PAIRS (тот после
+ * такта равен числу пар ПОСЛЕДНЕГО подшага). Копит широкая фаза, обнуляет
+ * такт. */
+const uint SDF_PAIR_SUM = 3u;
 
 /* ---------- ТЕТОВЫЙ ПУЛ ----------
  * Потолок пула в тетах берётся ИЗ САМОГО БУФЕРА (`tets.length() / 4`), а не из

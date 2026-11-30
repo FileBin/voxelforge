@@ -407,7 +407,7 @@ pub const PIPE_NAMES: [&str; 44] = [
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
 const PIPE_BUFNS: [u32; 44] = [
-    1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4,
+    1, 3, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4,
     7, 3, 2, 4, 3, 8, 8, 6, 5, 1, 2, 3,
     2, 2, 4, 9, 1, 9, 5, 6, 5, 6, 2, 2,
     12, 6, 5, 5, 8, 7, 2, 1,
@@ -593,13 +593,18 @@ pub const PC_CELL_DISP: usize = 11;
 pub const PC_PAIR_DROP: usize = 12;
 /// Сколько слов `pair_count` занято счётчиками (буфер — 64 слова).
 pub const PAIR_CNT_WORDS: usize = 13;
-/// Раскладка счётчиков в буфере `sdf_paircnt` (SDF-путь): [0] — число пар,
-/// его читает `sdf_contact.comp`, дальше дроп. Пары `SDF_*` — в `common.glsl`.
+/// Раскладка счётчиков в буфере `sdf_paircnt` (SDF-путь): [0] — число пар
+/// ТЕКУЩЕГО подшага (его читает `sdf_contact.comp` и обнуляет `clear.comp` на
+/// каждом подшаге), дальше дроп и сумма за такт. Пары `SDF_*` — в `common.glsl`.
 pub const SDF_PAIRS: usize = 0;
 pub const SDF_PAIR_DROP: usize = 1;
 pub const SDF_PAIR_DISP: usize = 2;
+/// СУММА пар по подшагам за такт (диагностика). Список пар строится на каждом
+/// подшаге, поэтому «пар за такт» — это сумма, а `SDF_PAIRS` после такта равен
+/// числу пар ПОСЛЕДНЕГО подшага. Среднее = сумма / число подшагов.
+pub const SDF_PAIR_SUM: usize = 3;
 /// Слов в `sdf_paircnt`. Было одно (только число пар) — расширено под
-/// счётчики дропа; лишние слова шейдеры не читают.
+/// счётчики дропа и сумму; лишние слова шейдеры не читают.
 pub const SDF_CNT_WORDS: usize = 4;
 /// Потолок числа ВЫПУКЛЫХ частей на тело в постоянной таблице частей
 /// (совпадает с `MAX_PARTS` в `convex.comp` / `convex::MAX_PARTS`).
@@ -2835,6 +2840,11 @@ impl GpuSim {
         let pairs_now = ((self.n * self.n.saturating_sub(1) / 2) as u32).min(MAX_SDF_PAIRS as u32);
         let g_sdf = pairs_now.max(1);
         let push = self.push(h, g_body);
+        /* Запас пути широкого прохода (`body_aabb`) и пада пары
+         * (`sdf_pairs_parts`): `h` — путь ОДНОГО подшага, потому что список
+         * пар теперь живёт ровно один подшаг (см. ниже). Раньше здесь стоял
+         * полный `dt`, и AABB тела на 240 м/с раздувался на 12 м за такт. */
+        let push_ab = self.push(h, g_body);
         {
             let zero = vec![0u8; self.cap * 32];
             unsafe {
@@ -2859,9 +2869,12 @@ impl GpuSim {
                     );
                 }
                 if self.sdf_collide {
-                    /* счётчик пар тел — 4 Б; пары строятся один раз на такт
-                     * (внутри такта позы меняются, но пересборка пар каждый
-                     * кусок стоила бы дороже, чем сами контакты) */
+                    /* Счётчики широкого прохода SDF — в ноль НА ТАКТ: дроп по
+                     * буферу/покрытию и СУММА пар (`SDF_PAIR_SUM`) копятся по
+                     * подшагам, поэтому обнуляются только здесь. Само число
+                     * пар (`SDF_PAIRS`) обнуляет P_CLEAR на каждом подшаге:
+                     * списку пар жить один подшаг, иначе пары прошлого
+                     * подшага остались бы в буфере. */
                     vf_buffer_write(
                         self.ctx,
                         self.sdf_paircnt,
@@ -2927,141 +2940,154 @@ impl GpuSim {
             push,
             groups: [g_body, 1, 1],
         });
-        if self.sdf_collide {
-            /* Широкий проход по ТЕЛАМ (не по тетам): AABB с запасом на путь за
-             * ВЕСЬ такт и пары тел. Пары строятся ОДИН раз на такт, а живут
-             * до следующей пересборки — весь такт. Поэтому запас пути у обоих
-             * шейдеров пары обязан покрывать ВЕСЬ такт, а не подшаг.
-             *
-             * Здесь стоял `push` с h = dt/substeps: при восьми подшагах список
-             * пар покрывал 1/8 пути, и шар на 26 м/с (1.3 м за такт при 20 Гц)
-             * пролетал осколок ЦЕЛИКОМ между пересборками пар — контакта не
-             * было вовсе. Замер (катящийся шар в осколок, E при 20/26 м/с):
-             * подшагов 8 → 0/0 Дж (нет попадания), подшагов 2 → 1300/1592 Дж,
-             * dt 1/160 (пары каждые 0.16 м) → 1252/2121 Дж. Оба шейдера пары
-             * читают pc.prm0.x ТОЛЬКО как запас пути (`infl` в body_aabb.comp,
-             * `pad` в sdf_pairs_parts.comp), поэтому им и уходит полный dt. */
-            let push_ab = self.push(dt, g_body);
-            steps.push(Step {
-                indirect: None,
-                pipe: P_BODYAABB,
-                bufs: vec![a, self.tets, self.span, self.baabb, self.sdf_desc],
-                push: push_ab,
-                groups: [g_body, 1, 1],
-            });
-            steps.push(Step {
-                indirect: None,
-                pipe: if self.sdf_parts { P_SDFPAIRSP } else { P_SDFPAIRS },
-                bufs: if self.sdf_parts {
-                    /* Пары ЧАСТЕЙ: габарит части по занятым узлам уже габарита
-                     * поля, поэтому у осколка перебор контакта режется в разы. */
-                    vec![
-                        a,
-                        self.baabb,
-                        self.sdf_desc,
-                        self.part_tab,
-                        self.part_cnt,
-                        self.sdf_pairs,
-                        self.sdf_paircnt,
-                    ]
-                } else {
-                    vec![a, self.baabb, self.sdf_pairs, self.sdf_paircnt, self.sdf_desc]
-                },
-                push: push_ab,
-                groups: [g_body, 1, 1],
-            });
-            if self.sdf_indirect {
-                /* Команда индиректного диспатча контактов: x = РЕАЛЬНОЕ число
-                 * пар из счётчика (его только что заполнил широкий проход),
-                 * y = z = 1. Одна нить, три слова — дешевле, чем 89 % пустых
-                 * групп контакта на сцене из 105 тел. */
-                steps.push(Step {
-                    indirect: None,
-                    pipe: P_SDFCMD,
-                    bufs: vec![self.sdf_paircnt, self.sdf_cmd],
-                    push,
-                    groups: [1, 1, 1],
-                });
-            }
-        }
-
+        /* --- СПИСОК ПАР СТРОИТСЯ НА КАЖДОМ ПОДШАГЕ ---------------------------
+         * Раньше широкий проход (AABB тел + пары тел/частей) шёл ОДИН раз на
+         * такт, а запас пути у обоих шейдеров пары покрывал ВЕСЬ такт:
+         * `|v|·dt` в `body_aabb.comp` и `|v_отн|·dt` в `sdf_pairs_parts.comp`.
+         * Отсюда цена контактов, растущая со СКОРОСТЬЮ, а не с объёмом сцены:
+         * тело, летящее В СТОРОНЕ, раздувало свой AABB на весь путь за такт
+         * (при 240 м/с это 12 м!), и широкий проход отдавал десятки пар «на
+         * всякий случай» — их контакт потом перебирал впустую.
+         *
+         * Теперь список строится на КАЖДОМ подшаге, а запас пути — путь
+         * ОДНОГО подшага (`h`, см. `push_ab`). Корректности это не убавляет:
+         * подшаг — ровно тот шаг, на котором контакт и решается.
+         *
+         * ЁМКОСТЬ: счётчик пар (`sdf_paircnt[SDF_PAIRS]`) обнуляется на
+         * каждом подшаге проходом P_CLEAR (CPU-запись тут не годится: все
+         * записи хоста уходят ДО submit'а, и последняя стёрла бы работу всех
+         * подшагов). Без сброса пары прошлого подшага остались бы в списке.
+         * Счётчики дропа и СУММА пар за такт (`SDF_PAIR_SUM`) копятся по
+         * подшагам — их читает только диагностика, и сумма по такту сравнима
+         * с прежним «пар за такт»; `SDF_PAIRS` же после такта равен числу пар
+         * ПОСЛЕДНЕГО подшага, а не суммы.
+         */
         for _group in 0..groups {
             let n_steps = per_group.min(left);
             if n_steps == 0 {
                 break;
             }
             left -= n_steps;
-            // контакты — раз на кусок
-            steps.push(Step {
-                indirect: None,
-                pipe: P_CLEAR,
-                bufs: vec![self.lcount, self.cellcnt],
-                push,
-                groups: [g_body, 1, 1],
-            });
-            self.push_static(&mut steps, a, push, g_body);
-            if self.sdf_collide {
-                /* Контакты по полям: пары тел уже лежат в буфере, число пар
-                 * шейдер читает сам — CPU его не знает и не ждёт.
-                 * Индирект: групп ровно столько, сколько пар в счётчике;
-                 * прямой путь (VF_INDIRECT=0) запускает n(n−1)/2 групп, и
-                 * почти все они выходят первой проверкой. */
-                steps.push(Step {
-                    indirect: if self.sdf_indirect {
-                        Some((self.sdf_cmd, 0u64))
-                    } else {
-                        None
-                    },
-                    pipe: P_SDFCONTACT,
-                    bufs: vec![
-                        a,
-                        self.sdf_desc,
-                        self.sdf_vals,
-                        self.sdf_pairs,
-                        self.list,
-                        self.lcount,
-                        self.sdf_paircnt,
-                        self.part_tab,
-                        self.part_cnt,
-                    ],
-                    push,
-                    groups: [g_sdf.max(1), 1, 1],
-                });
-            } else {
+            /* Куски больше НЕ пересобирают контакты: список пар строится ниже,
+             * на каждом подшаге. Цикл по кускам оставлен только ради раскладки
+             * подшагов (`left`/`per_group`): число подшагов за такт по-прежнему
+             * не зависит ни от скорости, ни от `chunks`. */
+            for _ in 0..n_steps {
+                /* 1. Сброс счётчиков: списки контактов и СЧЁТЧИК ПАР. */
                 steps.push(Step {
                     indirect: None,
-                    pipe: P_SAT,
-                    bufs: vec![a, self.tets, self.span, self.pairs, self.list, self.lcount, self.pair_count],
+                    pipe: P_CLEAR,
+                    bufs: vec![self.lcount, self.cellcnt, self.sdf_paircnt],
                     push,
-                    groups: [g_pairs.max(1), 1, 1],
+                    groups: [g_body, 1, 1],
                 });
-            }
-            steps.push(Step {
-                indirect: None,
-                pipe: P_SELECT,
-                bufs: vec![self.list, self.lcount],
-                push,
-                groups: [g_body, 1, 1],
-            });
-            /* Энергия удара — по снимку скоростей куска; проход идёт на каждом
-             * куске и копит максимум (снаряд долетает не в первом). */
-            steps.push(Step {
-                indirect: None,
-                pipe: P_IMPACT,
-                bufs: vec![a, self.list, self.lcount, self.impact, self.impact_ring, self.impact_cnt],
-                push,
-                groups: [g_body, 1, 1],
-            });
-
-            steps.push(Step {
-                indirect: None,
-                pipe: P_DEP,
-                bufs: vec![a, self.list, self.lcount],
-                push,
-                groups: [g_body, 1, 1],
-            });
-            // подшаги внутри куска — по тому же списку контактов
-            for _ in 0..n_steps {
+                /* 2. Широкий проход по позам НАЧАЛА подшага. `push_ab` несёт
+                 * путь, который обязан покрыть запас (см. `pair_path`). */
+                if self.sdf_collide {
+                    steps.push(Step {
+                        indirect: None,
+                        pipe: P_BODYAABB,
+                        bufs: vec![a, self.tets, self.span, self.baabb, self.sdf_desc],
+                        push: push_ab,
+                        groups: [g_body, 1, 1],
+                    });
+                    steps.push(Step {
+                        indirect: None,
+                        pipe: if self.sdf_parts { P_SDFPAIRSP } else { P_SDFPAIRS },
+                        bufs: if self.sdf_parts {
+                            /* Пары ЧАСТЕЙ: габарит части по занятым узлам уже
+                             * габарита поля, поэтому у осколка перебор контакта
+                             * режется в разы. */
+                            vec![
+                                a,
+                                self.baabb,
+                                self.sdf_desc,
+                                self.part_tab,
+                                self.part_cnt,
+                                self.sdf_pairs,
+                                self.sdf_paircnt,
+                            ]
+                        } else {
+                            vec![a, self.baabb, self.sdf_pairs, self.sdf_paircnt, self.sdf_desc]
+                        },
+                        push: push_ab,
+                        groups: [g_body, 1, 1],
+                    });
+                    if self.sdf_indirect {
+                        /* Команда индиректного диспатча контактов: x = РЕАЛЬНОЕ
+                         * число пар из счётчика (его только что заполнил широкий
+                         * проход), y = z = 1. Одна нить, три слова. */
+                        steps.push(Step {
+                            indirect: None,
+                            pipe: P_SDFCMD,
+                            bufs: vec![self.sdf_paircnt, self.sdf_cmd],
+                            push,
+                            groups: [1, 1, 1],
+                        });
+                    }
+                }
+                /* 3. Статика и пары полей — в ТОТ ЖЕ список контактов. */
+                self.push_static(&mut steps, a, push, g_body);
+                if self.sdf_collide {
+                    /* Контакты по полям: пары уже лежат в буфере, число пар
+                     * шейдер читает сам — CPU его не знает и не ждёт.
+                     * Индирект: групп ровно столько, сколько пар в счётчике;
+                     * прямой путь (VF_INDIRECT=0) запускает n(n−1)/2 групп, и
+                     * почти все они выходят первой проверкой. */
+                    steps.push(Step {
+                        indirect: if self.sdf_indirect {
+                            Some((self.sdf_cmd, 0u64))
+                        } else {
+                            None
+                        },
+                        pipe: P_SDFCONTACT,
+                        bufs: vec![
+                            a,
+                            self.sdf_desc,
+                            self.sdf_vals,
+                            self.sdf_pairs,
+                            self.list,
+                            self.lcount,
+                            self.sdf_paircnt,
+                            self.part_tab,
+                            self.part_cnt,
+                        ],
+                        push,
+                        groups: [g_sdf.max(1), 1, 1],
+                    });
+                } else {
+                    steps.push(Step {
+                        indirect: None,
+                        pipe: P_SAT,
+                        bufs: vec![a, self.tets, self.span, self.pairs, self.list, self.lcount, self.pair_count],
+                        push,
+                        groups: [g_pairs.max(1), 1, 1],
+                    });
+                }
+                steps.push(Step {
+                    indirect: None,
+                    pipe: P_SELECT,
+                    bufs: vec![self.list, self.lcount],
+                    push,
+                    groups: [g_body, 1, 1],
+                });
+                /* Энергия удара — по снимку скоростей ПОДШАГА; проход идёт на
+                 * каждом подшаге и копит максимум (снаряд долетает не сразу). */
+                steps.push(Step {
+                    indirect: None,
+                    pipe: P_IMPACT,
+                    bufs: vec![a, self.list, self.lcount, self.impact, self.impact_ring, self.impact_cnt],
+                    push,
+                    groups: [g_body, 1, 1],
+                });
+                steps.push(Step {
+                    indirect: None,
+                    pipe: P_DEP,
+                    bufs: vec![a, self.list, self.lcount],
+                    push,
+                    groups: [g_body, 1, 1],
+                });
+                /* 4. Подшаг: интеграция → итерации → позиции. */
                 steps.push(Step {
                     indirect: None,
                     pipe: P_INTEGRATE,
@@ -3287,7 +3313,7 @@ impl GpuSim {
             steps.push(Step {
                 indirect: None,
                 pipe: P_CLEAR,
-                bufs: vec![self.lcount, self.cellcnt],
+                bufs: vec![self.lcount, self.cellcnt, self.sdf_paircnt],
                 push,
                 groups: [g_cell, 1, 1],
             });
@@ -4612,6 +4638,10 @@ impl GpuSim {
     }
 
     /// Счётчики широкого прохода SDF: `[пары, дроп по буферу, дроп по покрытию]`.
+    ///
+    /// ВНИМАНИЕ: пары здесь — число пар ПОСЛЕДНЕГО подшага такта, а не за такт:
+    /// список пар строится на каждом подшаге и счётчик обнуляется на каждом
+    /// (`clear.comp`). За такт копится `read_sdf_pair_sum()`.
     pub fn read_sdf_paircnt(&self) -> [u32; 3] {
         let mut w = [0u32; 3];
         unsafe {
@@ -4621,6 +4651,26 @@ impl GpuSim {
             );
         }
         [w[SDF_PAIRS], w[SDF_PAIR_DROP], w[SDF_PAIR_DISP]]
+    }
+
+    /// СУММА пар широкого прохода SDF по подшагам ЗА ТАКТ (`SDF_PAIR_SUM`).
+    /// Прежнее «пар за такт» сравнивать надо с этим числом; среднее на подшаг —
+    /// сумма / число подшагов (счётчик такта пробы знают из `step`).
+    pub fn read_sdf_pair_sum(&self) -> u32 {
+        let mut w = [0u32; 1];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_paircnt,
+                    SDF_PAIR_SUM * 4,
+                    w.as_mut_ptr() as *mut c_void,
+                    4,
+                ),
+                "read_sdf_pair_sum",
+            );
+        }
+        w[0]
     }
 
     /// Сырые дескрипторы полей по слотам — для проб и сверки: «есть ли у слота
@@ -7142,7 +7192,7 @@ mod shader_caps {
          * МЕШЕВЫЕ лимиты здесь были ОТСУТСТВОВАЛИ: MAX_VERTS (вершин на тело),
          * потолок событий CCD, претензии CCD и точный бюджет поля —
          * ровно те числа, которые при правке одной стороны разъезжаются. */
-        let cases: [(&str, &str, usize); 23] = [
+        let cases: [(&str, &str, usize); 24] = [
             ("common.glsl", "MAX_SDF_PAIRS", MAX_SDF_PAIRS),
             ("common.glsl", "MAX_EVENTS", MAX_EVENTS),
             ("common.glsl", "CAP", CAP),
@@ -7170,6 +7220,7 @@ mod shader_caps {
             ("common.glsl", "SDF_PAIRS", SDF_PAIRS),
             ("common.glsl", "SDF_PAIR_DROP", SDF_PAIR_DROP),
             ("common.glsl", "SDF_PAIR_DISP", SDF_PAIR_DISP),
+            ("common.glsl", "SDF_PAIR_SUM", SDF_PAIR_SUM),
         ];
         let mut bad = Vec::new();
         for (file, name, want) in cases {

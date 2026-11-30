@@ -1,0 +1,365 @@
+// ЦЕНА СПИСКА ПАР SDF ОТ СКОРОСТИ — «куча в стороне + шар летит В СТОРОНУ».
+//
+//   VF_PERF=1 PROBE_SPEEDS=0,26,120,240 PROBE_TICKS=8 \
+//     cargo run --release -p voxelforge-refsim --example probe_pair_cost
+//
+// Сцены (`PROBE_SCENE`):
+//   fly      куча осколков в центре + шар, который КАЖДЫЙ такт возвращается в
+//            одну и ту же точку (7.9, 9.9, 0) со скоростью S В СТОРОНУ от кучи
+//            (по −x, НАД кучей). Точка выбрана так, чтобы путь за такт
+//            (`S·dt` = 12 м при 240 м/с) целиком остался в ящике мира: тело,
+//            вылетевшее за ящик, снимается `cull`, и такт теряет метки стадий. Позы кучи от этого не меняются, поэтому все скорости
+//            меряются на ОДНОЙ геометрии, а разница — только в раздутии AABB.
+//   impact   шар летит В кучу с `PROBE_SPEED`; считается раскол (трещины,
+//            осколки), проникновение и что стало со скоростью шара.
+//   rest     куча стоит 200 тактов с включённым расколом: самоколется ли и
+//            ползут ли осколки (|v| на 20-м и 200-м такте).
+//   boundary шар-мишень (толщина th) и шар-снаряд на 0.4/0.5/0.6 порога CCD
+//            (`|v_отн|·h = 0.5·min(th)`): ниже порога пару обязан найти обычный
+//            AABB, выше — CCD; ни там, ни там пролёта быть не должно.
+//
+// Числа пар: `пар/такт` — СУММА по подшагам за такт (`SDF_PAIR_SUM`). В
+// варианте «список один на такт» это ровно прежнее число пар за такт.
+use std::time::Instant;
+use voxelforge_world::live::{Kind, Live};
+use voxelforge_world::sim::find_shaders;
+use voxelforge_world::tet::TetBody;
+
+const DT: f32 = 1.0 / 20.0;
+const SUBSTEPS: u32 = 8;
+const ITERS: u32 = 12;
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+fn env_f32(name: &str, def: f32) -> f32 {
+    env(name).and_then(|v| v.parse().ok()).unwrap_or(def)
+}
+
+fn alive(w: &Live) -> usize {
+    w.bodies.iter().filter(|b| b.alive).count()
+}
+
+fn sync(w: &mut Live) {
+    let snap = w.gpu.read_bodies();
+    for (i, g) in snap.iter().enumerate() {
+        if i < w.mirror.len() {
+            w.mirror[i] = *g;
+        }
+    }
+}
+
+/// Поставить тело в позу и скорость — БЕЗ submit'а в тактовый поток.
+///
+/// `write_slots` (путь «событие изменения») добавляет в тактовый поток свой
+/// submit, и кольцо таймстемпов съезжает: `vf_perf_read` читает слот с другим
+/// id и отдаёт пустые метки — таблица стадий становится «0.00 мс». Поэтому
+/// здесь: читаем позы, правим нужный слот, пишем буфер тел целиком (это
+/// обычная запись в mapped-память, submit'ов не добавляет).
+fn pin(w: &mut Live, i: usize, pos: [f32; 3], vel: [f32; 3]) {
+    if i < w.bodies.len() {
+        w.bodies[i].pos = [pos[0] as f64, pos[1] as f64, pos[2] as f64];
+        w.bodies[i].vel = [vel[0] as f64, vel[1] as f64, vel[2] as f64];
+    }
+    let mut m = w.gpu.read_bodies();
+    if i < m.len() {
+        m[i].pos_r = [pos[0], pos[1], pos[2], m[i].pos_r[3]];
+        m[i].prev_pos_r = [pos[0], pos[1], pos[2], m[i].prev_pos_r[3]];
+        m[i].vel_m = [vel[0], vel[1], vel[2], m[i].vel_m[3]];
+        m[i].misc[1] = 0.0;
+        m[i].anchor = [pos[0], pos[1], pos[2], 0.0];
+    }
+    w.gpu.write_bodies(&m);
+    for (k, g) in m.iter().enumerate() {
+        if k < w.mirror.len() {
+            w.mirror[k] = *g;
+        }
+    }
+}
+
+/// Плита → куча из `want` тел (дробим крупнейшее, пока не наберём).
+fn pile(w: &mut Live, want: usize) {
+    let mut guard = 0;
+    while alive(w) < want && guard < 200 {
+        guard += 1;
+        let mut big: Vec<usize> = (0..w.bodies.len()).filter(|&i| w.bodies[i].alive).collect();
+        big.sort_by_key(|&i| std::cmp::Reverse(w.bodies[i].tets.len()));
+        let Some(&bi) = big.first() else { break };
+        if w.bodies[bi].tets.len() < 64 {
+            break;
+        }
+        let p = w.bodies[bi].pos;
+        let before = alive(w);
+        w.split(bi, [p[0] as f32 + 0.03, p[1] as f32 + 0.05, p[2] as f32 + 0.02], 9000.0, 3);
+        sync(w);
+        if alive(w) == before {
+            break;
+        }
+    }
+    w.gpu.wait_idle();
+    /* Осадка: куча должна стоять, а не падать в кадре замера. */
+    for _ in 0..40 {
+        w.step(DT, SUBSTEPS, ITERS);
+    }
+    w.gpu.wait_idle();
+}
+
+/// Медиана периода стадий по именам пайплайнов (мс, сумма по стадиям).
+fn stage_ms(g: &voxelforge_world::sim::GpuSim, names: &[&str]) -> f32 {
+    let rows = g.perf_rows();
+    let mut s = 0.0;
+    for r in rows {
+        if let Some(n) = voxelforge_world::sim::PIPE_NAMES.get(r.stage) {
+            if names.contains(n) {
+                s += r.mean_ms;
+            }
+        }
+    }
+    s
+}
+
+/// Медиана. НУЛИ выбрасываются: `vf_perf_read` на такте, где CCD сделал
+/// дополнительный submit, отдаёт пустой набор меток, и «0.00 мс» в таблице —
+/// это «метки не дошли», а не «стадия бесплатна». Настоящий ноль у стадии
+/// бывает только у выключенного прохода, а он тут всегда включён.
+fn median(v: &mut Vec<f32>) -> f32 {
+    v.retain(|x| *x > 0.0);
+    med(v)
+}
+
+/// Медиана БЕЗ выбрасывания нулей (для счётчиков: 0 пар — законное число).
+fn med(v: &mut Vec<f32>) -> f32 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
+}
+
+fn main() {
+    let sh = find_shaders(None).unwrap();
+    let scene = env("PROBE_SCENE").unwrap_or_else(|| "fly".into());
+    let speeds: Vec<f32> = env("PROBE_SPEEDS")
+        .unwrap_or_else(|| "0,26,120,240".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let ticks: usize = env("PROBE_TICKS").and_then(|v| v.parse().ok()).unwrap_or(8);
+    let want: usize = env("PROBE_BODIES").and_then(|v| v.parse().ok()).unwrap_or(24);
+
+    let mut w = Live::new(&sh);
+    w.set_fracture(false);
+    /* Сон ВЫКЛЮЧЕН: спящая пара пропускается широкой фазой, и цена списка
+     * «на всякий случай» спряталась бы. Меряем худший случай. */
+    w.set_sleep(false);
+    pile(&mut w, want);
+    let n0 = alive(&w);
+    println!(
+        "PC| сцена {scene} · тел {n0} · подшагов {SUBSTEPS} · тактов {ticks} · \
+         перф {} · VF_PAIR_UNION={:?}",
+        if w.gpu.perf_rows().is_empty() { "выкл" } else { "вкл" },
+        env("VF_PAIR_UNION")
+    );
+
+    match scene.as_str() {
+        /* ---------------- fly: куча в стороне, шар летит В СТОРОНУ --------- */
+        "fly" => {
+            println!("PC|\nскорость · пар/такт · мс sdf_pairs · мс sdf_contact · такт мс");
+            for &s in &speeds {
+                let tb = TetBody::ball([0.0, 0.0, 0.0], 0.14, 0);
+                let slot = w
+                    .spawn_tet(&tb, [7.9, 9.9, 0.0], [0.0; 3], Kind::Target)
+                    .expect("шар не создан");
+                /* снаряд как у выстрела: 8 кг */
+                let mut gb = w.gpu.read_bodies()[slot];
+                gb.vel_m[3] = 1.0 / 8.0;
+                gb.misc[2] = 1.0 / 8.0;
+                w.gpu.write_slots(&[(slot, gb)]);
+                w.bodies[slot].mass = 8.0;
+                w.gpu.wait_idle();
+                let (mut pairs, mut pr, mut ct, mut tk) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for _ in 0..ticks {
+                    w.gpu.wait_idle();
+                    pin(&mut w, slot, [7.9, 9.9, 0.0], [-s, 0.0, 0.0]);
+                    let t0 = Instant::now();
+                    w.step(DT, SUBSTEPS, ITERS);
+                    w.gpu.wait_idle();
+                    tk.push(t0.elapsed().as_secs_f32() * 1e3);
+                    if env("PROBE_DBG").is_some() {
+                        let rows = w.gpu.perf_rows();
+                        let rows: f32 = rows.iter().map(|r| r.mean_ms).sum();
+                        println!(
+                            "PC| dbg: такт мс {:.1} · submits {} · строк перфа {} · сумма стадий {:.2} · last_tick {:.2}",
+                            tk[tk.len() - 1],
+                            w.gpu.tick_submits(),
+                            w.gpu.perf_rows().len(),
+                            rows,
+                            w.gpu.perf_last_tick_ms()
+                        );
+                    }
+                    pairs.push(w.gpu.read_sdf_pair_sum() as f32);
+                    pr.push(stage_ms(&w.gpu, &["sdf_pairs", "sdf_pairs_parts"]));
+                    ct.push(stage_ms(&w.gpu, &["sdf_contact"]));
+                }
+                println!(
+                    "PC| {s:6.0} · {:8.1} · {:6.2} · {:7.2} · {:6.2}",
+                    med(&mut pairs),
+                    median(&mut pr),
+                    median(&mut ct),
+                    median(&mut tk)
+                );
+                w.despawn_manual(slot);
+                w.gpu.wait_idle();
+            }
+        }
+        /* ---------------- impact: шар летит В кучу -------------------------- */
+        "impact" => {
+            w.set_fracture(env("VF_FRACTURE").as_deref() != Some("0"));
+            for &s in &speeds {
+                let cracks0 = w.cracks;
+                let alive0 = alive(&w);
+                let tb = TetBody::ball([0.0, 0.0, 0.0], 0.14, 0);
+                let slot = w
+                    .spawn_tet(&tb, [-2.5, 0.7, 0.0], [s as f64, 0.0, 0.0], Kind::Target)
+                    .expect("шар не создан");
+                w.gpu.wait_idle();
+                let (mut pen, mut hits, mut pairs) = (0.0f32, 0usize, 0.0f32);
+                for _ in 0..14 {
+                    w.step(DT, SUBSTEPS, ITERS);
+                    w.gpu.wait_idle();
+                    let cs = w.gpu.read_contacts();
+                    for c in cs.iter().flatten() {
+                        pen = pen.max(c.pen);
+                    }
+                    hits = hits.max(cs.get(slot).map(|v| v.len()).unwrap_or(0));
+                    pairs = pairs.max(w.gpu.read_sdf_pair_sum() as f32);
+                }
+                /* Раскол решается по событиям ПРОШЛОГО такта — даём время. */
+                for _ in 0..3 {
+                    w.step(DT, SUBSTEPS, ITERS);
+                    w.gpu.wait_idle();
+                }
+                let snap = w.gpu.read_bodies();
+                let vx = snap[slot].vel_m[0];
+                let px = snap[slot].pos_r[0];
+                println!(
+                    "PC| {s:6.0} · трещин {:2} · тел {:+3} · pen {:.4} м · контактов у шара {:2} · пар/такт {:6.0} · vx_шар {vx:7.2} · x {px:6.2} · жив {}",
+                    w.cracks - cracks0,
+                    alive(&w) as i64 - alive0 as i64,
+                    pen,
+                    hits,
+                    pairs,
+                    w.bodies[slot].alive
+                );
+                w.despawn_manual(slot);
+                w.gpu.wait_idle();
+            }
+        }
+        /* ---------------- rest: куча стоит 200 тактов ----------------------- */
+        "rest" => {
+            w.set_fracture(true);
+            let cracks0 = w.cracks;
+            let a0 = alive(&w);
+            let (mut v20, mut v200) = (0.0f64, 0.0f64);
+            for t in 0..200 {
+                w.step(DT, SUBSTEPS, ITERS);
+                if t == 19 || t == 199 {
+                    w.gpu.wait_idle();
+                    let snap = w.gpu.read_bodies();
+                    let m = snap
+                        .iter()
+                        .take(w.gpu.n)
+                        .map(|g| {
+                            (g.vel_m[0] * g.vel_m[0] + g.vel_m[1] * g.vel_m[1] + g.vel_m[2] * g.vel_m[2])
+                                .sqrt()
+                        })
+                        .fold(0.0f32, f32::max);
+                    if t == 19 {
+                        v20 = m as f64;
+                    } else {
+                        v200 = m as f64;
+                    }
+                }
+            }
+            w.gpu.wait_idle();
+            println!(
+                "PC| самоколется ли куча: трещин {} за 200 тактов · тел {a0} → {} · |v|max такт 20 = {v20:.4} м/с · такт 200 = {v200:.4} м/с",
+                w.cracks - cracks0,
+                alive(&w)
+            );
+            println!(
+                "PC| пар последнего подшага {:?} · пар/такт {}",
+                w.gpu.read_sdf_paircnt(),
+                w.gpu.read_sdf_pair_sum()
+            );
+        }
+        /* ---------------- boundary: порог CCD по толщине --------------------- */
+        "boundary" => {
+            /* Мишень — шар радиуса `PROBE_TARGET_R` (толщина = 2r), снаряд —
+             * шар r=0.14. Порог CCD по подшагу: |v_отн|·h = 0.5·min(толщин). */
+            let tr = env_f32("PROBE_TARGET_R", 0.07);
+            let th = 2.0 * tr;
+            let h = DT / SUBSTEPS as f32;
+            let v_star = (0.5 * th.min(0.28) / h) as f64;
+            println!(
+                "PC| порог: толщина мишени {th:.3} м · h {h:.5} с · v* = 0.5·th/h = {v_star:.2} м/с"
+            );
+            for frac in [0.4f64, 0.5, 0.6] {
+                let v = v_star * frac;
+                let tgt = TetBody::ball([0.0, 0.0, 0.0], tr, 0);
+                let ts = w
+                    .spawn_tet(&tgt, [0.0, 4.0, 0.0], [0.0; 3], Kind::Target)
+                    .expect("мишень не создана");
+                let mut gb = w.gpu.read_bodies()[ts];
+                gb.vel_m[3] = 1.0 / 8.0;
+                gb.misc[2] = 1.0 / 8.0;
+                w.gpu.write_slots(&[(ts, gb)]);
+                w.bodies[ts].mass = 8.0;
+                let pr = TetBody::ball([0.0, 0.0, 0.0], 0.14, 0);
+                let ps = w
+                    .spawn_tet(&pr, [-0.8, 4.0, 0.0], [v, 0.0, 0.0], Kind::Target)
+                    .expect("снаряд не создан");
+                let mut gb = w.gpu.read_bodies()[ps];
+                gb.vel_m[3] = 1.0 / 8.0;
+                gb.misc[2] = 1.0 / 8.0;
+                w.gpu.write_slots(&[(ps, gb)]);
+                w.bodies[ps].mass = 8.0;
+                w.gpu.wait_idle();
+                let (mut ccd, mut dv_target, mut pass_through) = (0usize, 0.0f32, true);
+                let t0 = w.gpu.read_bodies()[ts].vel_m;
+                for _ in 0..10 {
+                    w.step(DT, SUBSTEPS, ITERS);
+                    w.gpu.wait_idle();
+                    let ev = w.gpu.read_impact_events();
+                    ccd += ev.iter().filter(|e| e[3] > 0.0).count();
+                    let now = w.gpu.read_bodies();
+                    let d = [
+                        now[ts].vel_m[0] - t0[0],
+                        now[ts].vel_m[1] - t0[1],
+                        now[ts].vel_m[2] - t0[2],
+                    ];
+                    dv_target = dv_target.max((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+                    /* пролёт: снаряд ушёл ДАЛЬШЕ мишени с сохранённой скоростью */
+                    if now[ps].pos_r[0] < 0.0 && (now[ps].vel_m[0] as f64) > 0.9 * v {
+                        pass_through = true;
+                    } else if now[ps].pos_r[0] > 0.0 {
+                        pass_through = false;
+                    }
+                }
+                let now = w.gpu.read_bodies();
+                println!(
+                    "PC|   {frac:3.1}·v* = {v:6.2} м/с · событий CCD {ccd:2} · Δv мишени {dv_target:6.2} м/с · \
+                     снаряд vx {:.2} (было {v:.2}) · x {:.3} · пролёт {}",
+                    now[ps].vel_m[0], now[ps].pos_r[0],
+                    if pass_through { "ДА" } else { "нет" }
+                );
+                for s in [ps, ts] {
+                    w.despawn_manual(s);
+                }
+                w.gpu.wait_idle();
+            }
+        }
+        other => println!("PC| неизвестная сцена {other}"),
+    }
+}
