@@ -65,6 +65,9 @@ void main() {
         if (sleep_a && b[j].misc.y > 0.5) continue;
 
         uint slot = atomicAdd(pcnt[SDF_PAIRS], 1u);
+        /* сумма за такт: список живёт ОДИН подшаг, поэтому «пар за такт» —
+         * именно сумма по подшагам (см. SDF_PAIR_SUM в common.glsl) */
+        atomicAdd(pcnt[SDF_PAIR_SUM], 1u);
         if (slot >= MAX_SDF_PAIRS) {
             /* за буфер пар не пишем — и не молчим (SDF_PAIR_DROP) */
             atomicAdd(pcnt[SDF_PAIR_DROP], 1u);

@@ -1272,14 +1272,11 @@ fn main() {
     // Раскол включён по умолчанию; --no-fracture выключает его для отладки
     // столкновений: с цельной целью видно, останавливает ли контакт снаряд.
     let mut fracture_on = true;
-    // Подшаги и итерации солвера: раньше были жёстко 10 и 18, и на кучу это
-    // ложилось тяжело (6 подпроходов x 18 итераций на такт).
-    /* Подшаги и итерации: меньше прежних 10/18. Сетка стала тяжелее (теты
-     * Сомирвилля заходят в соседние ячейки), и такт перестал укладываться в
-     * кадровый бюджет — а это и давало дрожание. Флаги --substeps/--iterations
-     * по-прежнему переопределяют. */
-    let mut substeps_arg: u32 = 8;
-    let mut iterations_arg: u32 = 12;
+    /* Подшаги и итерации — ОДНИ на весь мир (`live::DEFAULT_SUBSTEPS` /
+     * `DEFAULT_ITERATIONS`), см. комментарий у константы: почему 8 и чем
+     * платим. Флаги --substeps/--iterations переопределяют для опытов. */
+    let mut substeps_arg: u32 = voxelforge_world::live::DEFAULT_SUBSTEPS;
+    let mut iterations_arg: u32 = voxelforge_world::live::DEFAULT_ITERATIONS;
     let mut shots: Vec<u64> = Vec::new();
     let mut tets_at_start = false;
     /* --fill N — набить мир осколками до N тел ещё до окна: проверка того,
@@ -1293,8 +1290,8 @@ fn main() {
             "--tick" => tick_arg = it.next().and_then(|v| v.parse::<f32>().ok()),
             "--no-sleep" => sleep_on = false,
             "--no-fracture" => fracture_on = false,
-            "--substeps" => substeps_arg = it.next().and_then(|v| v.parse().ok()).unwrap_or(10),
-            "--iterations" => iterations_arg = it.next().and_then(|v| v.parse().ok()).unwrap_or(18),
+            "--substeps" => substeps_arg = it.next().and_then(|v| v.parse().ok()).unwrap_or(voxelforge_world::live::DEFAULT_SUBSTEPS),
+            "--iterations" => iterations_arg = it.next().and_then(|v| v.parse().ok()).unwrap_or(voxelforge_world::live::DEFAULT_ITERATIONS),
             "--tets" => tets_at_start = true,
             "--fill" => {
                 fill_bodies = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);

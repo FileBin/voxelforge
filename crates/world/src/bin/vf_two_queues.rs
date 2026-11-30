@@ -144,7 +144,7 @@ fn run(split: bool, shaders: &PathBuf, ticks: u32, frames_per_tick: u32) -> Run 
     }
 
     let tick = 0.05f32; // 20 Гц
-    let (substeps, iterations) = (8u32, 14u32);
+    let (substeps, iterations) = (voxelforge_world::live::DEFAULT_SUBSTEPS, 14u32);
     let mut frames_ms: Vec<f32> = Vec::with_capacity((ticks * frames_per_tick) as usize);
     let mut tick_ms: Vec<f32> = Vec::with_capacity(ticks as usize);
     let slot = tick / frames_per_tick as f32;

@@ -143,7 +143,10 @@ fn run(
     let name = live.gpu.name.clone();
 
     let tick = 0.05f32;
-    let (substeps, iterations) = (8u32, 12u32);
+    let (substeps, iterations) = (
+        voxelforge_world::live::DEFAULT_SUBSTEPS,
+        voxelforge_world::live::DEFAULT_ITERATIONS,
+    );
     let sh = Arc::new(Mutex::new(Pub::default()));
     let go = Arc::new(std::sync::atomic::AtomicBool::new(true));
 

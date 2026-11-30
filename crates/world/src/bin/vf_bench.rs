@@ -70,7 +70,11 @@ fn main() {
             live.shoot(from, [d[0] / l, d[1] / l, d[2] / l], 26.0);
         }
         let t0 = Instant::now();
-        live.step(dt, 8, 12);
+        live.step(
+            dt,
+            voxelforge_world::live::DEFAULT_SUBSTEPS,
+            voxelforge_world::live::DEFAULT_ITERATIONS,
+        );
         /* Такт отправляется асинхронно: время шага — это ещё и ожидание
          * предыдущего submit'а, то есть честная пропускная способность. */
         let ms = t0.elapsed().as_secs_f32() * 1000.0;

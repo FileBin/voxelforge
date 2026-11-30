@@ -354,12 +354,15 @@ const P_SDFCMD: usize = 42;
 /// Сборка indirect-команд мешей НА УСТРОЙСТВЕ (`mesh_cmd.comp`): CPU больше не
 /// обходит тела и не заливает 5 слов команды (см. `build_meshes`).
 const P_MESHCMD: usize = 43;
+/// Второй источник пар (`sdf_ccd_pairs.comp`): кандидаты CCD по коридору
+/// ПОДШАГА дописываются в тот же буфер, где лежит результат AABB.
+const P_SDFCCDP: usize = 44;
 
 /// Имена пайплайнов в порядке `pipes` — ТОТ ЖЕ порядок, что у `P_*` выше и у
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
 /// стадии в диагностике производительности, поэтому список — единственный
 /// источник правды и для загрузки, и для таблицы.
-pub const PIPE_NAMES: [&str; 44] = [
+pub const PIPE_NAMES: [&str; 45] = [
     "integrate",
     "clear",
     "count",
@@ -404,13 +407,14 @@ pub const PIPE_NAMES: [&str; 44] = [
     "sdf_pairs_parts",
     "sdf_contact_cmd",
     "mesh_cmd",
+    "sdf_ccd_pairs",
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
-const PIPE_BUFNS: [u32; 44] = [
-    1, 2, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4,
+const PIPE_BUFNS: [u32; 45] = [
+    1, 3, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4,
     7, 3, 2, 4, 3, 8, 8, 6, 5, 1, 2, 3,
     2, 2, 4, 9, 1, 9, 5, 6, 5, 6, 2, 2,
-    12, 6, 5, 5, 8, 7, 2, 1,
+    12, 6, 5, 5, 8, 7, 2, 1, 4,
 ];
 /// Ячеек на блок в параллельном скане (совпадает с 16 * 64 в шейдере).
 pub const SCAN_BLOCK: usize = 1024;
@@ -593,13 +597,18 @@ pub const PC_CELL_DISP: usize = 11;
 pub const PC_PAIR_DROP: usize = 12;
 /// Сколько слов `pair_count` занято счётчиками (буфер — 64 слова).
 pub const PAIR_CNT_WORDS: usize = 13;
-/// Раскладка счётчиков в буфере `sdf_paircnt` (SDF-путь): [0] — число пар,
-/// его читает `sdf_contact.comp`, дальше дроп. Пары `SDF_*` — в `common.glsl`.
+/// Раскладка счётчиков в буфере `sdf_paircnt` (SDF-путь): [0] — число пар
+/// ТЕКУЩЕГО подшага (его читает `sdf_contact.comp` и обнуляет `clear.comp` на
+/// каждом подшаге), дальше дроп и сумма за такт. Пары `SDF_*` — в `common.glsl`.
 pub const SDF_PAIRS: usize = 0;
 pub const SDF_PAIR_DROP: usize = 1;
 pub const SDF_PAIR_DISP: usize = 2;
+/// СУММА пар по подшагам за такт (диагностика). Список пар строится на каждом
+/// подшаге, поэтому «пар за такт» — это сумма, а `SDF_PAIRS` после такта равен
+/// числу пар ПОСЛЕДНЕГО подшага. Среднее = сумма / число подшагов.
+pub const SDF_PAIR_SUM: usize = 3;
 /// Слов в `sdf_paircnt`. Было одно (только число пар) — расширено под
-/// счётчики дропа; лишние слова шейдеры не читают.
+/// счётчики дропа и сумму; лишние слова шейдеры не читают.
 pub const SDF_CNT_WORDS: usize = 4;
 /// Потолок числа ВЫПУКЛЫХ частей на тело в постоянной таблице частей
 /// (совпадает с `MAX_PARTS` в `convex.comp` / `convex::MAX_PARTS`).
@@ -1072,6 +1081,12 @@ pub struct GpuSim {
     /// — фолбэк на прямой диспатч по n·(n−1)/2 групп: откат без отката кода,
     /// если на каком-то драйвере индирект окажется дороже.
     pub sdf_indirect: bool,
+    /// ВТОРОЙ ИСТОЧНИК ПАР — КАНДИДАТЫ CCD (`sdf_ccd_pairs.comp`): AABB
+    /// (раздутие 0.5·толщины) ПЛЮС пары, чьё смещение за подшаг больше
+    /// полураздутия (их по траектории ловит CCD). По умолчанию ВЫКЛЮЧЕН —
+    /// замер показал, что «во всё тело» такие пары портят контакт осколка;
+    /// включается `VF_PAIR_UNION=1` для A/B. Требует включённого CCD.
+    pub sdf_ccd_cand: bool,
     /// Время последнего разложения на устройстве, мс (для отчёта).
     pub last_parts_ms: f32,
     /// Сколько тел реально получили части (счётчик для отчёта).
@@ -2256,6 +2271,19 @@ impl GpuSim {
              * возвращает прямой диспатч n(n−1)/2 групп (старое поведение:
              * 89 % групп выходили пустыми). */
             sdf_indirect: !matches!(std::env::var("VF_INDIRECT").as_deref(), Ok("0")),
+            /* Кандидаты CCD — ДОПОЛНИТЕЛЬНЫЙ источник, по умолчанию ВЫКЛЮЧЕН:
+             * замер (probe_pair_cost, сцена «шар в кучу», 26 м/с, 6 прогонов)
+             * показал, что с ним шар в 2 прогонах из 6 проходил кучу насквозь,
+             * а без него — 0 из 4. Причина: коридор считался по ГАБАРИТУ тела,
+             * поэтому пара пишется «во всё тело» (PART_WHOLE), а у осколка
+             * габарит поля — это подсетка родителя, покрывающая ПУСТОТУ: контакт
+             * такой пары даёт мусорные точки и уводит импульс в сторону.
+             * Дыры без него нет: CCD сам разрешает удар, а на следующем подшаге
+             * тела уже в пределах раздутия AABB (0.5·толщины каждому) и пара
+             * приходит из обычного прохода — см. `body_aabb.comp`.
+             * `VF_PAIR_UNION=1` включает для A/B. */
+            sdf_ccd_cand: matches!(std::env::var("VF_PAIR_UNION").as_deref(), Ok("1"))
+                && !matches!(std::env::var("VF_CCD").as_deref(), Ok("0")),
             last_parts_ms: 0.0,
             parts_built: 0,
             parts_stamp: vec![0u64; cap],
@@ -2547,18 +2575,21 @@ impl GpuSim {
         }
     }
 
-    /// Такт целиком на GPU: контакты считает `sat.comp` по парам, которые CPU
+    /// Такт на GPU: контакты считает `sat.comp` по парам, которые CPU
     /// залил один раз. Всё уходит ОДНИМ командным буфером, CPU читает тела
     /// один раз в конце — это и есть «убрать синхронизации».
-    /// Такт на GPU, но по той же схеме, что CPU-путь: контакты пересобираются
-    /// ОДИН раз на «кусок», а внутри куска идёт `per` подшагов с тем же
-    /// списком. Раньше контакты пересобирались на каждом подшаге, и куча
-    /// вела себя иначе, чем на CPU при том же числе подшагов.
-    /// `substeps` — ВСЕГО подшагов за такт (не «на кусок»), `groups` — сколько
-    /// раз внутри такта пересобираются контакты. Так число подшагов не зависит
-    /// от скорости: раньше `per = substeps/chunks` терял остаток, и при смене
-    /// числа кусков такт считался за 10 подшагов или за 7 — тело ехало рывками
-    /// (проверено probe_wobble).
+    ///
+    /// С SDF-контактами список пар строится ВНУТРИ такта, на КАЖДОМ подшаге
+    /// (см. `frame_gpu_contacts_impl`), поэтому `substeps` — это и число
+    /// подшагов физики, и число сборок пар, и цена `sdf_contact` прямо
+    /// пропорциональна ему.
+    ///
+    /// `substeps` — ВСЕГО подшагов за такт, `groups` — на сколько пачек
+    /// разложить ТЕ ЖЕ подшаги (раскладка цикла, не объём работы: при любом
+    /// `groups` цикл делает ровно `substeps` итераций). Раньше `groups` были
+    /// «кусками», и на кусок пересобирались контакты — отсюда росла цена от
+    /// скорости; теперь это только способ нарезки, и живой мир передаёт 1.
+    /// Число подшагов от скорости не зависит.
     pub fn frame_gpu_contacts(&mut self, dt: f32, groups: u32, substeps: u32, iterations: u32) {
         self.frame_gpu_contacts_impl(dt, groups, substeps, iterations, false)
     }
@@ -2835,6 +2866,20 @@ impl GpuSim {
         let pairs_now = ((self.n * self.n.saturating_sub(1) / 2) as u32).min(MAX_SDF_PAIRS as u32);
         let g_sdf = pairs_now.max(1);
         let push = self.push(h, g_body);
+        /* Пуши широкой фазы. `prm0.x` (время) парные проходы БОЛЬШЕ НЕ ЧИТАЮТ:
+         * раздутие AABB и пад пары — константы тела (0.5·толщины + 3 шага
+         * узла), поэтому здесь честный ноль — случайно вернуть в них путь
+         * (`|v|·h`, из-за которого цена контактов росла со скоростью) уже
+         * нельзя, не увидев этого. Путь ОДНОГО подшага нужен только проходу
+         * кандидатов CCD (`push_cand`, `lo.w`). */
+        let push_ab = self.push(0.0, g_body);
+        /* `lo.w` — длина ПОДШАГА: её читает `sdf_ccd_pairs.comp` (порог пары и
+         * коридор считаются по подшагу). В `ccd.comp` это же поле несёт
+         * подшаг для порога continuous, а `lo.w` других проходов — порог
+         * энергии раскола; пересечения нет, потребители разные.
+         * Пересчёт: `push_cand.lo` — новый Push, `push_ccd` ниже. */
+        let mut push_cand = self.push(h, g_body);
+        push_cand.lo[3] = h;
         {
             let zero = vec![0u8; self.cap * 32];
             unsafe {
@@ -2859,9 +2904,12 @@ impl GpuSim {
                     );
                 }
                 if self.sdf_collide {
-                    /* счётчик пар тел — 4 Б; пары строятся один раз на такт
-                     * (внутри такта позы меняются, но пересборка пар каждый
-                     * кусок стоила бы дороже, чем сами контакты) */
+                    /* Счётчики широкого прохода SDF — в ноль НА ТАКТ: дроп по
+                     * буферу/покрытию и СУММА пар (`SDF_PAIR_SUM`) копятся по
+                     * подшагам, поэтому обнуляются только здесь. Само число
+                     * пар (`SDF_PAIRS`) обнуляет P_CLEAR на каждом подшаге:
+                     * списку пар жить один подшаг, иначе пары прошлого
+                     * подшага остались бы в буфере. */
                     vf_buffer_write(
                         self.ctx,
                         self.sdf_paircnt,
@@ -2882,8 +2930,16 @@ impl GpuSim {
         if self.ccd {
             /* CCD ищет касание вдоль ВСЕГО шага такта, а не подшага: такт потом
              * дробится на подшаги, и тело, прошедшее партнёра за подшаг, снова
-             * окажется за ним. Push — с полным dt (на CPU-этапе было то же). */
-            let push_ccd = self.push(dt, g_body);
+             * окажется за ним. Push — с полным dt (на CPU-этапе было то же).
+             *
+             * `lo.w` здесь — длина ПОДШАГА: по ней считается ПОРОГ пары
+             * (`|v_отн|·h > CCD_GATE_K·min(толщин)`, см. `gather()`). Порог по
+             * такту включал бы CCD в `substeps` раз позже, и в этой щели пару
+             * не видит ни CCD, ни раздутый AABB (раздутие — 0.5·толщины).
+             * Другие проходы в `lo.w` держат порог энергии раскола, `ccd.comp`
+             * его не читал и не читает. */
+            let mut push_ccd = self.push(dt, g_body);
+            push_ccd.lo[3] = h;
             steps.push(Step {
                 indirect: None,
                 pipe: P_CCD,
@@ -2927,141 +2983,183 @@ impl GpuSim {
             push,
             groups: [g_body, 1, 1],
         });
-        if self.sdf_collide {
-            /* Широкий проход по ТЕЛАМ (не по тетам): AABB с запасом на путь за
-             * ВЕСЬ такт и пары тел. Пары строятся ОДИН раз на такт, а живут
-             * до следующей пересборки — весь такт. Поэтому запас пути у обоих
-             * шейдеров пары обязан покрывать ВЕСЬ такт, а не подшаг.
-             *
-             * Здесь стоял `push` с h = dt/substeps: при восьми подшагах список
-             * пар покрывал 1/8 пути, и шар на 26 м/с (1.3 м за такт при 20 Гц)
-             * пролетал осколок ЦЕЛИКОМ между пересборками пар — контакта не
-             * было вовсе. Замер (катящийся шар в осколок, E при 20/26 м/с):
-             * подшагов 8 → 0/0 Дж (нет попадания), подшагов 2 → 1300/1592 Дж,
-             * dt 1/160 (пары каждые 0.16 м) → 1252/2121 Дж. Оба шейдера пары
-             * читают pc.prm0.x ТОЛЬКО как запас пути (`infl` в body_aabb.comp,
-             * `pad` в sdf_pairs_parts.comp), поэтому им и уходит полный dt. */
-            let push_ab = self.push(dt, g_body);
-            steps.push(Step {
-                indirect: None,
-                pipe: P_BODYAABB,
-                bufs: vec![a, self.tets, self.span, self.baabb, self.sdf_desc],
-                push: push_ab,
-                groups: [g_body, 1, 1],
-            });
-            steps.push(Step {
-                indirect: None,
-                pipe: if self.sdf_parts { P_SDFPAIRSP } else { P_SDFPAIRS },
-                bufs: if self.sdf_parts {
-                    /* Пары ЧАСТЕЙ: габарит части по занятым узлам уже габарита
-                     * поля, поэтому у осколка перебор контакта режется в разы. */
-                    vec![
-                        a,
-                        self.baabb,
-                        self.sdf_desc,
-                        self.part_tab,
-                        self.part_cnt,
-                        self.sdf_pairs,
-                        self.sdf_paircnt,
-                    ]
-                } else {
-                    vec![a, self.baabb, self.sdf_pairs, self.sdf_paircnt, self.sdf_desc]
-                },
-                push: push_ab,
-                groups: [g_body, 1, 1],
-            });
-            if self.sdf_indirect {
-                /* Команда индиректного диспатча контактов: x = РЕАЛЬНОЕ число
-                 * пар из счётчика (его только что заполнил широкий проход),
-                 * y = z = 1. Одна нить, три слова — дешевле, чем 89 % пустых
-                 * групп контакта на сцене из 105 тел. */
-                steps.push(Step {
-                    indirect: None,
-                    pipe: P_SDFCMD,
-                    bufs: vec![self.sdf_paircnt, self.sdf_cmd],
-                    push,
-                    groups: [1, 1, 1],
-                });
-            }
-        }
-
+        /* --- СПИСОК ПАР: AABB БЕЗ СКОРОСТИ + КАНДИДАТЫ CCD, НА КАЖДОМ ПОДШАГЕ
+         *
+         * Два правила, которые держат цену контактов независимой от скорости:
+         *
+         * 1. ПАРЫ ПЕРЕСОБИРАЮТСЯ НА КАЖДОМ ПОДШАГЕ (ниже, в цикле подшагов), а
+         *    не один раз на такт. Список живёт столько же, сколько позы, по
+         *    которым он построен.
+         * 2. РАЗДУТИЕ AABB — КОНСТАНТА ТЕЛА (0.5·толщины своего поля), а не
+         *    путь (`|v|·dt`, как было). Скорость больше не входит ни в
+         *    раздутие AABB (`body_aabb.comp`), ни в пад пары
+         *    (`sdf_pairs_parts.comp`) — тело на 240 м/с больше не тащит за
+         *    собой 12-метровый ящик и не «парит» пары с кучей в стороне.
+         *
+         * Дыр это не даёт, и вот почему (то же доказательство — в
+         * `body_aabb.comp`):
+         *   * смещение пары за подшаг ≤ 0.5·min(th_a, th_b) — его покрывает
+         *     сумма раздутий 0.5·th_a + 0.5·th_b, пара в списке AABB;
+         *   * смещение больше — срабатывает CCD (его порог ровно это число):
+         *     он гасит скорость и ставит тело в позу касания, а на следующем
+         *     подшаге пара уже в пределах раздутия AABB и приходит из
+         *     обычного прохода (проверено probe_pair_cost: «шар в кучу»).
+         *     Дописать пару ещё и в список контакта можно (`VF_PAIR_UNION=1`,
+         *     `sdf_ccd_pairs.comp`), но по умолчанию это ВЫКЛЮЧЕНО: пара «во
+         *     всё тело» у осколка накрывает пустоту родителя и портит контакт
+         *     (замер — в комментарии поля `sdf_ccd_cand`).
+         *
+         * ЁМКОСТЬ: счётчик пар (`sdf_paircnt[SDF_PAIRS]`) обнуляется на
+         * каждом подшаге проходом P_CLEAR (CPU-запись не годится: все записи
+         * хоста уходят ДО submit'а и стёрли бы работу всех подшагов). Без
+         * сброса пары прошлого подшага остались бы в списке. Счётчики дропа и
+         * СУММА пар за такт (`SDF_PAIR_SUM`) копятся по подшагам — их читает
+         * только диагностика, и сумма по такту сравнима с прежним «пар за
+         * такт»; `SDF_PAIRS` же после такта равен числу пар ПОСЛЕДНЕГО
+         * подшага, а не суммы.
+         */
         for _group in 0..groups {
             let n_steps = per_group.min(left);
             if n_steps == 0 {
                 break;
             }
             left -= n_steps;
-            // контакты — раз на кусок
-            steps.push(Step {
-                indirect: None,
-                pipe: P_CLEAR,
-                bufs: vec![self.lcount, self.cellcnt],
-                push,
-                groups: [g_body, 1, 1],
-            });
-            self.push_static(&mut steps, a, push, g_body);
-            if self.sdf_collide {
-                /* Контакты по полям: пары тел уже лежат в буфере, число пар
-                 * шейдер читает сам — CPU его не знает и не ждёт.
-                 * Индирект: групп ровно столько, сколько пар в счётчике;
-                 * прямой путь (VF_INDIRECT=0) запускает n(n−1)/2 групп, и
-                 * почти все они выходят первой проверкой. */
-                steps.push(Step {
-                    indirect: if self.sdf_indirect {
-                        Some((self.sdf_cmd, 0u64))
-                    } else {
-                        None
-                    },
-                    pipe: P_SDFCONTACT,
-                    bufs: vec![
-                        a,
-                        self.sdf_desc,
-                        self.sdf_vals,
-                        self.sdf_pairs,
-                        self.list,
-                        self.lcount,
-                        self.sdf_paircnt,
-                        self.part_tab,
-                        self.part_cnt,
-                    ],
-                    push,
-                    groups: [g_sdf.max(1), 1, 1],
-                });
-            } else {
+            /* Куски больше НЕ пересобирают контакты: список пар строится ниже,
+             * на каждом подшаге. Цикл по кускам оставлен только ради раскладки
+             * подшагов (`left`/`per_group`): число подшагов за такт по-прежнему
+             * не зависит ни от скорости, ни от `chunks`. */
+            for _ in 0..n_steps {
+                /* 1. Сброс счётчиков: списки контактов и СЧЁТЧИК ПАР. */
                 steps.push(Step {
                     indirect: None,
-                    pipe: P_SAT,
-                    bufs: vec![a, self.tets, self.span, self.pairs, self.list, self.lcount, self.pair_count],
+                    pipe: P_CLEAR,
+                    bufs: vec![self.lcount, self.cellcnt, self.sdf_paircnt],
                     push,
-                    groups: [g_pairs.max(1), 1, 1],
+                    groups: [g_body, 1, 1],
                 });
-            }
-            steps.push(Step {
-                indirect: None,
-                pipe: P_SELECT,
-                bufs: vec![self.list, self.lcount],
-                push,
-                groups: [g_body, 1, 1],
-            });
-            /* Энергия удара — по снимку скоростей куска; проход идёт на каждом
-             * куске и копит максимум (снаряд долетает не в первом). */
-            steps.push(Step {
-                indirect: None,
-                pipe: P_IMPACT,
-                bufs: vec![a, self.list, self.lcount, self.impact, self.impact_ring, self.impact_cnt],
-                push,
-                groups: [g_body, 1, 1],
-            });
-
-            steps.push(Step {
-                indirect: None,
-                pipe: P_DEP,
-                bufs: vec![a, self.list, self.lcount],
-                push,
-                groups: [g_body, 1, 1],
-            });
-            // подшаги внутри куска — по тому же списку контактов
-            for _ in 0..n_steps {
+                /* 2. Широкий проход по позам НАЧАЛА подшага. Путь пары не нужен:
+                 * раздутие AABB и пад пары — константы тела (`push_ab` с нулём
+                 * по времени), см. `body_aabb.comp`. */
+                if self.sdf_collide {
+                    steps.push(Step {
+                        indirect: None,
+                        pipe: P_BODYAABB,
+                        bufs: vec![a, self.tets, self.span, self.baabb, self.sdf_desc],
+                        push: push_ab,
+                        groups: [g_body, 1, 1],
+                    });
+                    steps.push(Step {
+                        indirect: None,
+                        pipe: if self.sdf_parts { P_SDFPAIRSP } else { P_SDFPAIRS },
+                        bufs: if self.sdf_parts {
+                            /* Пары ЧАСТЕЙ: габарит части по занятым узлам уже
+                             * габарита поля, поэтому у осколка перебор контакта
+                             * режется в разы. */
+                            vec![
+                                a,
+                                self.baabb,
+                                self.sdf_desc,
+                                self.part_tab,
+                                self.part_cnt,
+                                self.sdf_pairs,
+                                self.sdf_paircnt,
+                            ]
+                        } else {
+                            vec![a, self.baabb, self.sdf_pairs, self.sdf_paircnt, self.sdf_desc]
+                        },
+                        push: push_ab,
+                        groups: [g_body, 1, 1],
+                    });
+                    if self.sdf_ccd_cand {
+                        /* ВТОРОЙ ИСТОЧНИК: кандидаты CCD по коридору ПОДШАГА —
+                         * в тот же буфер и тот же счётчик. Нужны для пар, чьё
+                         * смещение за подшаг больше полураздутия AABB: ниже
+                         * порога их даёт AABB, выше — CCD, и без этого прохода
+                         * у контакта такой пары нет вовсе (CCD гасит скорость,
+                         * но списка контактов не пишет). */
+                        steps.push(Step {
+                            indirect: None,
+                            pipe: P_SDFCCDP,
+                            bufs: vec![a, self.sdf_desc, self.sdf_pairs, self.sdf_paircnt],
+                            push: push_cand,
+                            groups: [g_body, 1, 1],
+                        });
+                    }
+                    if self.sdf_indirect {
+                        /* Команда индиректного диспатча контактов: x = РЕАЛЬНОЕ
+                         * число пар из счётчика (его только что заполнил широкий
+                         * проход), y = z = 1. Одна нить, три слова. */
+                        steps.push(Step {
+                            indirect: None,
+                            pipe: P_SDFCMD,
+                            bufs: vec![self.sdf_paircnt, self.sdf_cmd],
+                            push,
+                            groups: [1, 1, 1],
+                        });
+                    }
+                }
+                /* 3. Статика и пары полей — в ТОТ ЖЕ список контактов. */
+                self.push_static(&mut steps, a, push, g_body);
+                if self.sdf_collide {
+                    /* Контакты по полям: пары уже лежат в буфере, число пар
+                     * шейдер читает сам — CPU его не знает и не ждёт.
+                     * Индирект: групп ровно столько, сколько пар в счётчике;
+                     * прямой путь (VF_INDIRECT=0) запускает n(n−1)/2 групп, и
+                     * почти все они выходят первой проверкой. */
+                    steps.push(Step {
+                        indirect: if self.sdf_indirect {
+                            Some((self.sdf_cmd, 0u64))
+                        } else {
+                            None
+                        },
+                        pipe: P_SDFCONTACT,
+                        bufs: vec![
+                            a,
+                            self.sdf_desc,
+                            self.sdf_vals,
+                            self.sdf_pairs,
+                            self.list,
+                            self.lcount,
+                            self.sdf_paircnt,
+                            self.part_tab,
+                            self.part_cnt,
+                        ],
+                        push,
+                        groups: [g_sdf.max(1), 1, 1],
+                    });
+                } else {
+                    steps.push(Step {
+                        indirect: None,
+                        pipe: P_SAT,
+                        bufs: vec![a, self.tets, self.span, self.pairs, self.list, self.lcount, self.pair_count],
+                        push,
+                        groups: [g_pairs.max(1), 1, 1],
+                    });
+                }
+                steps.push(Step {
+                    indirect: None,
+                    pipe: P_SELECT,
+                    bufs: vec![self.list, self.lcount],
+                    push,
+                    groups: [g_body, 1, 1],
+                });
+                /* Энергия удара — по снимку скоростей ПОДШАГА; проход идёт на
+                 * каждом подшаге и копит максимум (снаряд долетает не сразу). */
+                steps.push(Step {
+                    indirect: None,
+                    pipe: P_IMPACT,
+                    bufs: vec![a, self.list, self.lcount, self.impact, self.impact_ring, self.impact_cnt],
+                    push,
+                    groups: [g_body, 1, 1],
+                });
+                steps.push(Step {
+                    indirect: None,
+                    pipe: P_DEP,
+                    bufs: vec![a, self.list, self.lcount],
+                    push,
+                    groups: [g_body, 1, 1],
+                });
+                /* 4. Подшаг: интеграция → итерации → позиции. */
                 steps.push(Step {
                     indirect: None,
                     pipe: P_INTEGRATE,
@@ -3287,7 +3385,7 @@ impl GpuSim {
             steps.push(Step {
                 indirect: None,
                 pipe: P_CLEAR,
-                bufs: vec![self.lcount, self.cellcnt],
+                bufs: vec![self.lcount, self.cellcnt, self.sdf_paircnt],
                 push,
                 groups: [g_cell, 1, 1],
             });
@@ -4612,6 +4710,10 @@ impl GpuSim {
     }
 
     /// Счётчики широкого прохода SDF: `[пары, дроп по буферу, дроп по покрытию]`.
+    ///
+    /// ВНИМАНИЕ: пары здесь — число пар ПОСЛЕДНЕГО подшага такта, а не за такт:
+    /// список пар строится на каждом подшаге и счётчик обнуляется на каждом
+    /// (`clear.comp`). За такт копится `read_sdf_pair_sum()`.
     pub fn read_sdf_paircnt(&self) -> [u32; 3] {
         let mut w = [0u32; 3];
         unsafe {
@@ -4621,6 +4723,26 @@ impl GpuSim {
             );
         }
         [w[SDF_PAIRS], w[SDF_PAIR_DROP], w[SDF_PAIR_DISP]]
+    }
+
+    /// СУММА пар широкого прохода SDF по подшагам ЗА ТАКТ (`SDF_PAIR_SUM`).
+    /// Прежнее «пар за такт» сравнивать надо с этим числом; среднее на подшаг —
+    /// сумма / число подшагов (счётчик такта пробы знают из `step`).
+    pub fn read_sdf_pair_sum(&self) -> u32 {
+        let mut w = [0u32; 1];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_paircnt,
+                    SDF_PAIR_SUM * 4,
+                    w.as_mut_ptr() as *mut c_void,
+                    4,
+                ),
+                "read_sdf_pair_sum",
+            );
+        }
+        w[0]
     }
 
     /// Сырые дескрипторы полей по слотам — для проб и сверки: «есть ли у слота
@@ -4729,6 +4851,12 @@ impl GpuSim {
     /// Контакты по парам частей (по умолчанию) или старый проход по телам.
     pub fn set_sdf_parts(&mut self, on: bool) {
         self.sdf_parts = on;
+    }
+
+    /// Второй источник пар — кандидаты CCD (`sdf_ccd_pairs.comp`). Выключение
+    /// оставляет только AABB с раздутием 0.5·толщины (для A/B на одном бинаре).
+    pub fn set_sdf_ccd_cand(&mut self, on: bool) {
+        self.sdf_ccd_cand = on;
     }
 
     /// Забыть части слота: у нового поля старые габариты частей — мусор.
@@ -7142,7 +7270,7 @@ mod shader_caps {
          * МЕШЕВЫЕ лимиты здесь были ОТСУТСТВОВАЛИ: MAX_VERTS (вершин на тело),
          * потолок событий CCD, претензии CCD и точный бюджет поля —
          * ровно те числа, которые при правке одной стороны разъезжаются. */
-        let cases: [(&str, &str, usize); 23] = [
+        let cases: [(&str, &str, usize); 24] = [
             ("common.glsl", "MAX_SDF_PAIRS", MAX_SDF_PAIRS),
             ("common.glsl", "MAX_EVENTS", MAX_EVENTS),
             ("common.glsl", "CAP", CAP),
@@ -7170,6 +7298,7 @@ mod shader_caps {
             ("common.glsl", "SDF_PAIRS", SDF_PAIRS),
             ("common.glsl", "SDF_PAIR_DROP", SDF_PAIR_DROP),
             ("common.glsl", "SDF_PAIR_DISP", SDF_PAIR_DISP),
+            ("common.glsl", "SDF_PAIR_SUM", SDF_PAIR_SUM),
         ];
         let mut bad = Vec::new();
         for (file, name, want) in cases {
@@ -7214,6 +7343,72 @@ mod shader_caps {
         );
         assert!(text.contains("cmd[1] = 1u"), "{f}: y обязан быть 1");
         assert!(text.contains("cmd[2] = 1u"), "{f}: z обязан быть 1");
+    }
+
+    /// РАЗДУТИЕ ШИРОКОЙ ФАЗЫ НЕ ДОЛЖНО ЗАВИСЕТЬ ОТ СКОРОСТИ, а порог CCD —
+    /// считаться по ПОДШАГУ.
+    ///
+    /// Это правило пары, а не стиль: раздутие AABB = 0.5·толщины покрывает
+    /// смещение за подшаг до 0.5·min(толщин), остальное обязан взять CCD. Стоит
+    /// вернуть в раздутие `|v|·dt` (как было) — и цена контактов снова растёт
+    /// со скоростью: тело на 240 м/с тащит 12-метровый ящик и «парит» пары с
+    /// кучей, стоящей в стороне. Стоит посчитать порог CCD по такту — и в щели
+    /// «смещение за подшаг больше полураздутия» пару не увидит НИКТО.
+    /// Проверяем по ТЕКСТУ шейдеров: это единственное место, где правило живёт.
+    #[test]
+    fn pair_inflation_is_constant_and_ccd_gate_is_per_substep() {
+        let read = |f: &str| std::fs::read_to_string(shader_dir().join(f)).unwrap();
+
+        /* 1. body_aabb: раздутие — половина СВОЕЙ толщины, скорости нет. */
+        let aabb = read("body_aabb.comp");
+        assert!(
+            aabb.contains("0.5 * sdf_thick_of(d)"),
+            "body_aabb.comp: раздутие AABB больше не 0.5·толщины тела"
+        );
+        assert!(
+            !aabb.contains("vel_m") && !aabb.contains("pc.prm0.x"),
+            "body_aabb.comp: в раздутие AABB вернулся ПУТЬ (скорость/время) — \
+             цена контактов снова будет расти со скоростью"
+        );
+
+        /* 2. sdf_pairs_parts: пад пары — та же константа, не |Δv|·путь. */
+        let parts = read("sdf_pairs_parts.comp");
+        assert!(
+            parts.contains("infl_a"),
+            "sdf_pairs_parts.comp: пад пары потерял полураздутие своего тела"
+        );
+        assert!(
+            !parts.contains("* pc.prm0.x"),
+            "sdf_pairs_parts.comp: в пад пары вернулся путь (скорость)"
+        );
+
+        /* 3. ccd.comp: порог пары — по подшагу (pc.lo.w), путь — по такту. */
+        let ccd = read("ccd.comp");
+        assert!(
+            ccd.contains("pc.lo.w"),
+            "ccd.comp: порог continuous не читает длину подшага — при 8 подшагах \
+             CCD включится в 8 раз позже, и в этой щели пару не видит никто"
+        );
+        assert!(
+            ccd.contains("rsub <= CCD_GATE_K"),
+            "ccd.comp: порог пары считается не по подшагу"
+        );
+
+        /* 4. Второй источник пар: коридор по подшагу, тот же счётчик, и пары
+         *    не дублируются (сверка по слотам). */
+        let cand = read("sdf_ccd_pairs.comp");
+        assert!(
+            cand.contains("CCD_GATE_K") && cand.contains("pc.lo.w"),
+            "sdf_ccd_pairs.comp: кандидаты строятся не по порогу подшага"
+        );
+        assert!(
+            cand.contains("part_slot_of") && cand.contains("dup"),
+            "sdf_ccd_pairs.comp: нет сверки на дубль — контакт посчитает пару дважды"
+        );
+        assert!(
+            cand.contains("pcnt[SDF_PAIRS]"),
+            "sdf_ccd_pairs.comp: пары пишутся не в общий счётчик"
+        );
     }
 
     /// Счётчики дропа обязаны помещаться в свои буферы и не залезать на

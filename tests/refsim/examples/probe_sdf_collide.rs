@@ -18,7 +18,7 @@ fn main() {
 
     /* даём плите встать и уснуть, как в живом мире */
     for _ in 0..6 {
-        w.step(0.05, 8, 12);
+        w.step(0.05, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
     }
     w.gpu.wait_idle();
 
@@ -47,7 +47,7 @@ fn main() {
     let mut peak_ball_v = 0f32;
     for f in 0..24 {
         let t0 = std::time::Instant::now();
-        w.step(0.05, 8, 12);
+        w.step(0.05, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
         w.gpu.wait_idle();
         let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
         let cs = w.gpu.read_contacts();

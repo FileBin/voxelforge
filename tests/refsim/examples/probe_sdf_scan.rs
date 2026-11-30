@@ -32,7 +32,7 @@ fn main() {
     let sh = find_shaders(None).unwrap();
     let mut w = Live::new(&sh);
     for _ in 0..6 {
-        w.step(0.05, 8, 12);
+        w.step(0.05, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
     }
     w.gpu.wait_idle();
     let plate_top = {
@@ -54,12 +54,12 @@ fn main() {
             26.0,
         );
         for _ in 0..12 {
-            w.step(0.05, 8, 12);
+            w.step(0.05, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
         }
         w.gpu.wait_idle();
     }
     for _ in 0..12 {
-        w.step(0.05, 8, 12);
+        w.step(0.05, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
     }
     w.gpu.wait_idle();
 
@@ -194,7 +194,7 @@ fn main() {
     let mut parts_ms = 0.0f32;
     for _ in 0..6 {
         let t0 = std::time::Instant::now();
-        w.step(0.05, 8, 12);
+        w.step(0.05, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
         w.gpu.wait_idle();
         t += t0.elapsed().as_secs_f64() * 1e3;
         parts_ms += w.gpu.last_parts_ms;

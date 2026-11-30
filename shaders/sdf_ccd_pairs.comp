@@ -1,0 +1,112 @@
+#version 450
+#include "common.glsl"
+
+/* ВТОРОЙ ИСТОЧНИК СПИСКА ПАР: КАНДИДАТЫ CCD ПО ПОДШАГУ.
+ *
+ * ВНИМАНИЕ: по умолчанию проход ВЫКЛЮЧЕН (`VF_PAIR_UNION=1` включает).
+ * Замер (probe_pair_cost, «шар в кучу», 26 м/с, 6 прогонов): с этим
+ * источником шар в 2 прогонах из 6 прошёл кучу насквозь, без него — 0 из 4.
+ * Причина в том, что коридор считается по ГАБАРИТУ ТЕЛА, поэтому пара пишется
+ * «во всё тело» (PART_WHOLE), а у осколка габарит поля — подсетка родителя,
+ * накрывающая ПУСТОТУ: контакт такой пары даёт точки в пустоте и уводит
+ * импульс в сторону. Дыры без прохода нет: CCD сам разрешает удар, а на
+ * следующем подшаге тела уже в пределах раздутия AABB (0.5·толщины каждому)
+ * и пара приходит из обычного прохода — см. `body_aabb.comp`.
+ *
+ * Зачем проход вообще нужен (и когда он уместен): CCD гасит скорость и ставит
+ * тело в позу касания, но списка контактов не пишет; если бы пара «смещение за
+ * подшаг больше полураздутия AABB» не появлялась в списке ВООБЩЕ, у контакта
+ * (трение, покой, дожим) её бы не было. Проход добавляет такие пары тем же
+ * критерием, что префильтр CCD (`gather()` в `ccd.comp`):
+ *
+ * Это проход добирает такие пары тем же критерием, что префильтр CCD
+ * (`gather()` в `ccd.comp`):
+ *   * порог пары — по ПОДШАГУ: `|v_отн|·h > CCD_GATE_K·min(толщин)`.
+ *     Ниже порога пара обязана прийти из AABB (доказательство покрытия —
+ *     в `body_aabb.comp`), поэтому такие пары здесь даже не считаются;
+ *   * коридор — цепочка КОПИЙ тела по его пути за подшаг с шагом в половину
+ *     СОБСТВЕННОЙ толщины; пересечение по сферам габаритов (радиус =
+ *     `sdf_half_of(i) + sdf_half_of(j) + 5 см`) — заведомо НЕдоотсеивающая
+ *     проверка: сферы накрывают отрезок пути целиком, щелей между копиями нет.
+ *
+ * НЕ ДУБЛИРУЕТ: пара, уже пришедшая из AABB (в том числе с номерами ЧАСТЕЙ),
+ * пропускается — сверка по СЛОТАМ тел, а не по паре целиком. Иначе контакт
+ * посчитал бы одну и ту же пару дважды и отдал бы двойной импульс.
+ *
+ * Ёмкость — тот же буфер и ТОТ ЖЕ счётчик (`SDF_PAIRS`), что у широкой фазы:
+ * диспатч контакта (`sdf_contact_cmd.comp`) читает одно число, и «сколько
+ * пар» остаётся одним числом. Сумма за такт копится в `SDF_PAIR_SUM`.
+ */
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Bodies { Body b[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Descs { SdfDesc descs[]; };
+layout(std430, set = 0, binding = 2) buffer Pairs { uvec2 pairs[]; };
+layout(std430, set = 0, binding = 3) buffer PairCount { uint pcnt[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint n = uint(pc.grid.w);
+    if (i >= n) return;
+
+    SdfDesc di = descs[i];
+    if (!sdf_has_field(di)) return;
+    float th_i = sdf_thick_of(di);
+    float half_i = sdf_half_of(di);
+    if (th_i <= 0.0 || half_i <= 0.0) return;
+
+    /* `pc.lo.w` — длина ПОДШАГА (`h = dt/substeps`): такт выставляет её в пуш
+     * этого прохода (lo.w других шейдеров — порог энергии раскола, ccd.comp его
+     * не читает). */
+    float h = pc.lo.w > 0.0 ? pc.lo.w : pc.prm0.x;
+    vec3 vi = b[i].vel_m.xyz;
+    /* Спит только один из пары — пара считается (как в широкой фазе). */
+    bool sleep_i = b[i].misc.y > 0.5;
+
+    for (uint j = i + 1u; j < n; j++) {
+        SdfDesc dj = descs[j];
+        if (!sdf_has_field(dj)) continue;
+        if (sleep_i && b[j].misc.y > 0.5) continue;
+        float th_j = sdf_thick_of(dj);
+        if (th_j <= 0.0) continue;
+
+        float rel = length(b[j].vel_m.xyz - vi);
+        /* Граница CCD: ниже неё пару обязан дать AABB, и она уже там. */
+        if (rel * h <= CCD_GATE_K * min(th_i, th_j)) continue;
+
+        /* Цепочка копий по пути ПОДШАГА (шаг — половина своей толщины). */
+        float step = max(0.5 * th_i, 1e-4);
+        uint nc = uint(clamp(ceil(rel * h / step), 1.0, 64.0));
+        float dmin = 1e30;
+        for (uint k = 0u; k <= nc; k++) {
+            float s = float(k) / float(nc);
+            vec3 cp = b[i].pos_r.xyz + vi * (h * s);
+            vec3 op = b[j].pos_r.xyz + b[j].vel_m.xyz * (h * s);
+            dmin = min(dmin, distance(cp, op));
+        }
+        if (dmin > half_i + sdf_half_of(dj) + 0.05) continue;
+
+        /* Уже в списке? Сверяем СЛОТЫ: пара частей этих тел — это та же пара. */
+        uint cnt = min(pcnt[SDF_PAIRS], MAX_SDF_PAIRS);
+        bool dup = false;
+        for (uint k = 0u; k < cnt; k++) {
+            uvec2 p = pairs[k];
+            uint a0 = part_slot_of(p.x);
+            uint a1 = part_slot_of(p.y);
+            if ((a0 == i && a1 == j) || (a0 == j && a1 == i)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+
+        uint slot = atomicAdd(pcnt[SDF_PAIRS], 1u);
+        atomicAdd(pcnt[SDF_PAIR_SUM], 1u);
+        if (slot >= MAX_SDF_PAIRS) {
+            atomicAdd(pcnt[SDF_PAIR_DROP], 1u);
+            continue;
+        }
+        /* Части не разбираем: коридор считался по ГАБАРИТУ тела, поэтому пара
+         * честно «во всё тело» (PART_WHOLE) — контакт переберёт его габарит. */
+        pairs[slot] = uvec2(part_pack(i, PART_WHOLE), part_pack(j, PART_WHOLE));
+    }
+}

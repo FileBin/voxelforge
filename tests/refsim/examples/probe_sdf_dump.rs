@@ -14,7 +14,7 @@ fn main() {
     w.set_fracture(false);
     w.set_sleep(false);
     for _ in 0..4 {
-        w.step(0.05, 8, 12);
+        w.step(0.05, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
     }
     w.gpu.wait_idle();
     let top = {
@@ -32,7 +32,7 @@ fn main() {
     let ball = *w.bullets.back().unwrap();
     println!("шар в слоте {ball}, поверхность плиты {top:.4}");
     for t in 0..18 {
-        w.step(0.05, 8, 12);
+        w.step(0.05, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
         w.gpu.wait_idle();
         let cs = w.gpu.read_contacts();
         let meta = w.gpu.read_contacts_meta();

@@ -28,7 +28,7 @@ fn main() {
      * появляются десятки новых тел, и CCD собирает для них точки. */
     w.set_fracture(true);
     for _ in 0..6 {
-        w.step(dt, 8, 12);
+        w.step(dt, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
     }
     w.gpu.wait_idle();
     let _ = w.shoot([-3.0, 0.8, 0.0], [1.0, 0.0, 0.0], speed);
@@ -42,7 +42,7 @@ fn main() {
     println!("\nтакт · стена мс · CCD мс · попаданий · тел · трещин · шейдеров");
     for t in 0..ticks {
         let t0 = std::time::Instant::now();
-        w.step(dt, 8, 12);
+        w.step(dt, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
         w.gpu.wait_idle();
         let ms = t0.elapsed().as_secs_f32() * 1e3;
         tick_ms.push(ms);

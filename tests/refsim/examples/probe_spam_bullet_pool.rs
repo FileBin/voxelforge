@@ -89,7 +89,7 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(2.0);
     let dt = 0.05f32;
-    let (sub, iter) = (8u32, 12u32);
+    let (sub, iter) = (voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
 
     /* Эталон снаряда: из него же берёт тело `shoot` (см. live::shoot). */
     let ball = TetBody::ball([0.0, 0.0, 0.0], 0.14, 0);

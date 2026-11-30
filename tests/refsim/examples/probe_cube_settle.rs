@@ -110,7 +110,7 @@ fn main() {
     let mut prev = bottom_at(&w.bodies[slot], bsh);
     let (mut flips, mut last_sign, mut worst_step) = (0usize, 0i8, 0.0f32);
     for t in 1..=ticks {
-        w.step(1.0 / 60.0, 8, 12);
+        w.step(1.0 / 60.0, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
         w.gpu.wait_idle();
         let b = &w.bodies[slot];
         let bottom = bottom_at(b, bsh);

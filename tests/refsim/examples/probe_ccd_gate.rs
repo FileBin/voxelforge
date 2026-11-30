@@ -148,7 +148,7 @@ fn main() {
         /* Плита и выстрел каждый такт: поток снарядов и спавнов — тот самый
          * случай, где порог continuous решает, сколько групп строят пробы. */
         for _ in 0..3 {
-            w.step(dt, 8, 12);
+            w.step(dt, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
             w.gpu.wait_idle();
         }
     } else {
@@ -195,7 +195,7 @@ fn main() {
             }
         }
         let t0 = std::time::Instant::now();
-        w.step(dt, 8, 12);
+        w.step(dt, voxelforge_world::live::DEFAULT_SUBSTEPS, voxelforge_world::live::DEFAULT_ITERATIONS);
         w.gpu.wait_idle();
         tick_sum += t0.elapsed().as_secs_f32() * 1e3;
         let ms = w.gpu.ccd_stage_ms();
