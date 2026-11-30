@@ -49,4 +49,5 @@ mod shard_spike_tests;
 #[cfg(test)]
 mod mesh_cell_parity_tests;
 #[cfg(test)]
+mod adaptive_voxels_tests;
 mod body_aabb_tests;
