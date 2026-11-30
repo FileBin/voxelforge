@@ -22,10 +22,12 @@
 // поз, и «до/после» сравнивается побайтово (это и есть сверка физики).
 //
 // Что печатается:
-//   * по такту — время стадии `sdf_contact` (таймстемпы GPU, последний такт),
-//     время такта целиком, пар, контактов и ЦЕЛОЧИСЛЕННЫЙ дайджест контактов
-//     (суммы глубин и нормалей в микронах: порядок обхода на него не влияет);
-//   * в конце — среднее/максимум стадии и строка гистограммы пар.
+//   * по такту — время стадии `sdf_contact` и `sdf_pairs_parts` (таймстемпы
+//     GPU, последний такт), время такта целиком, пар, контактов и
+//     ЦЕЛОЧИСЛЕННЫЙ дайджест контактов (суммы глубин и нормалей в микронах:
+//     порядок обхода на него не влияет);
+//   * в конце — среднее/максимум стадий, строка гистограммы пар и отсевы
+//     широкой фазы за прогон (угловые/пустые).
 use std::time::Instant;
 
 use voxelforge_world::live::{Kind, Live, DEFAULT_ITERATIONS, DEFAULT_SUBSTEPS, MIN_TETS};
@@ -213,8 +215,10 @@ fn main() {
     let frozen = w.gpu.read_bodies();
 
     let mut ms: Vec<f32> = Vec::new();
+    let mut wide: Vec<f32> = Vec::new();
     let mut tks: Vec<f32> = Vec::new();
     let mut pairs: Vec<f32> = Vec::new();
+    let (mut cut_corner, mut cut_empty) = (0u64, 0u64);
     println!(
         "SC|\nSC| такт · contact мс · такт мс · пар/такт · контактов · pen · n · x шара · vx шара"
     );
@@ -228,11 +232,18 @@ fn main() {
         w.gpu.wait_idle();
         let tk = t0.elapsed().as_secs_f32() * 1e3;
         let cms = w.gpu.stage_ms_last("sdf_contact");
+        let wms = w.gpu.stage_ms_last("sdf_pairs_parts");
+        let h = w.gpu.sdf_pair_hist();
+        cut_corner += h.cut_corner as u64;
+        cut_empty += h.cut_empty as u64;
         let (n, pen, nn) = digest(&w);
         let pr = w.gpu.read_sdf_pair_sum() as f32;
         let b = w.gpu.read_bodies();
         if cms > 0.0 {
             ms.push(cms);
+        }
+        if wms > 0.0 {
+            wide.push(wms);
         }
         tks.push(tk);
         pairs.push(pr);
@@ -263,11 +274,15 @@ fn main() {
         );
     };
     stat(&mut ms, "contact");
+    stat(&mut wide, "широкая фаза");
     stat(&mut tks, "такт");
     println!(
         "SC| пар за прогон: сумма {} · макс/такт {}",
         pairs.iter().sum::<f32>(),
         pairs.iter().copied().fold(0.0f32, f32::max)
+    );
+    println!(
+        "SC| отсевы широкой фазы за прогон: угловых {cut_corner} · пустых {cut_empty}"
     );
     println!("SC| {}", w.gpu.sdf_hist_line());
     if env("PROBE_DETAIL").is_some() {
