@@ -51,6 +51,19 @@ vec3 qrot(vec4 q, vec3 v) {
     return v + w * t + cross(u, t);
 }
 
+vec3 qinv_rot(vec4 q, vec3 v) { return qrot(vec4(q.x, -q.yzw), v); }
+
+/* узел (в координатах узлов) → мир, и обратно — те же формулы, что в
+ * `sdf_contact.comp` (`node_to_world` / `world_to_node`). */
+vec3 node_world(Body bd, SdfDesc d, vec3 n) {
+    return qrot(bd.quat, d.shift.xyz + n * d.step_pad.x) + bd.pos_r.xyz;
+}
+vec3 world_node(Body bd, SdfDesc d, vec3 w) {
+    return (qinv_rot(bd.quat, w - bd.pos_r.xyz) - d.shift.xyz) / d.step_pad.x;
+}
+
+/* ЕСТЬ ЛИ У ПАРЫ УЗЛЫ ВООБЩЕ — см. `pair_has_nodes` ниже (после `part_of`). */
+
 /* Сколько частей у слота (0 в таблице — одна «вся» часть). */
 uint parts_of(uint slot) {
     uint c = pcnts[slot];
@@ -78,6 +91,68 @@ void part_of(uint slot, uint part, out vec3 plo, out vec3 phi, out vec3 ctr, out
     rad = r0.w;
     phi = r1.xyz;
     ctr = r2.xyz;
+}
+
+/* ЕСТЬ ЛИ У ПАРЫ УЗЛЫ ВООБЩЕ (шаг 3 плана: не запускать группу на пустую пару).
+ *
+ * Группа контакта — 64 потока — поднимается на КАЖДУЮ пару и умирает на
+ * `lo_i > hi_i`. Такие пары (AABB с падом пересеклись, а боксы ЧАСТЕЙ в узлах
+ * затравки — нет) стоят полной группы каждая и не дают ни одного узла: замер на
+ * сцене «шар в кучу» — 1054 пары из 3588 за такт, 29 % диспатча.
+ *
+ * Арифметика — РОВНО то, что делает `scan` в `sdf_contact.comp` (там `slo/shi`,
+ * `flo/fhi`, `mp`): та же маржа (3 шага мелкой сетки + относительный путь за
+ * подшаг — оба прохода идут ДО интеграции подшага, скорости у них одни), боксы
+ * частей — из той же таблицы. Запас `SLACK` (сотая шага узла) оставлен
+ * сознательно: лишняя пара безвредна (группа выйдет первой проверкой),
+ * потерянная — это пропавший контакт. */
+const float SLACK = 0.01;
+
+bool pair_has_nodes(uint i, uint j, uint ida, uint idb) {
+    SdfDesc da = descs[i];
+    SdfDesc db = descs[j];
+    /* затравка — по более мелкому полю (как `a_seed` в контакте) */
+    bool as = da.step_pad.x <= db.step_pad.x;
+    SdfDesc ds = as ? da : db;
+    SdfDesc dt = as ? db : da;
+    Body Bs = as ? b[i] : b[j];
+    Body Bt = as ? b[j] : b[i];
+    vec3 plo_s, phi_s, plo_t, phi_t, cbox;
+    float rad;
+    part_of(as ? i : j, as ? ida : idb, plo_s, phi_s, cbox, rad);
+    part_of(as ? j : i, as ? idb : ida, plo_t, phi_t, cbox, rad);
+
+    /* маржа — как в контакте: шаг мелкой сетки + путь за подшаг */
+    float marg = 3.0 * ds.step_pad.x
+               + length(b[i].vel_m.xyz - b[j].vel_m.xyz) * pc.prm0.x
+               + SLACK * ds.step_pad.x;
+
+    /* бокс партнёра в мир — по 8 углам габарита его ЧАСТИ */
+    vec3 tlo = vec3(1e30), thi = vec3(-1e30);
+    for (int k = 0; k < 8; k++) {
+        vec3 nn = vec3((k & 1) != 0 ? phi_t.x : plo_t.x,
+                       (k & 2) != 0 ? phi_t.y : plo_t.y,
+                       (k & 4) != 0 ? phi_t.z : plo_t.z);
+        vec3 w = node_world(Bt, dt, nn);
+        tlo = min(tlo, w);
+        thi = max(thi, w);
+    }
+    /* …и в систему узлов затравки, пересекая с её сеткой и габаритом её части */
+    vec3 slo = vec3(1e30), shi = vec3(-1e30);
+    for (int k = 0; k < 8; k++) {
+        vec3 w = vec3((k & 1) != 0 ? thi.x : tlo.x,
+                      (k & 2) != 0 ? thi.y : tlo.y,
+                      (k & 4) != 0 ? thi.z : tlo.z);
+        vec3 nn = world_node(Bs, ds, w);
+        slo = min(slo, nn);
+        shi = max(shi, nn);
+    }
+    vec3 flo = max(vec3(ds.lo_dims.xyz), plo_s);
+    vec3 fhi = min(vec3(ds.lo_dims.xyz) + vec3(sdf_dims(ds) - ivec3(1)), phi_s);
+    float mp = marg / ds.step_pad.x;
+    ivec3 lo_i = ivec3(ceil(max(slo - vec3(mp), flo) - vec3(1e-3)));
+    ivec3 hi_i = ivec3(floor(min(shi + vec3(mp), fhi) + vec3(1e-3)));
+    return !any(greaterThan(lo_i, hi_i));
 }
 
 /* Часть в МИРЕ: габарит по 8 углам (поза тела), центр описанной сферы и её
@@ -192,6 +267,13 @@ void main() {
                  * диагонали, а тела стоят далеко */
                 float reach = ar + br + pad;
                 if (reach > 0.0 && distance(ac, bc) > reach) continue;
+                /* ШАГ 3: у пары нет ни одного узла перебора — группа контакта
+                 * умерла бы на `lo_i > hi_i`, не сделав работы. Такие пары в
+                 * список не пишем (счётчик — SDF_PAIR_EMPTY). */
+                if (!pair_has_nodes(i, j, ida, idb)) {
+                    atomicAdd(pcnt[SDF_PAIR_EMPTY], 1u);
+                    continue;
+                }
 
                 uint slot = atomicAdd(pcnt[SDF_PAIRS], 1u);
                 /* сумма за такт: список живёт ОДИН подшаг (см. SDF_PAIR_SUM) */

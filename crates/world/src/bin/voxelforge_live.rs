@@ -155,6 +155,9 @@ unsafe extern "C" {
     );
     /// Строка CCD под таблицей стадий (CPU-время прохода, не стадия GPU).
     fn vf_view_ccd(v: *mut c_void, line: *const c_char);
+    /// Строка работы по парам SDF (гистограмма `sdf_contact`) — готовая строка
+    /// от такта, раз в такт, а не каждый кадр.
+    fn vf_view_pairs_line(v: *mut c_void, line: *const c_char);
     /// Мигание мешей: сколько тел в кадре и сколько нарисовано (F3). NULL —
     /// строку не рисовать. Числа за прошедшее окно, копируются внутрь окна.
     fn vf_view_mesh_stats(v: *mut c_void, s: *const VfMeshStats);
@@ -543,6 +546,9 @@ struct Shared {
     tick_no: u64,
     /// Строка CCD (CPU-фазы прохода) для панели диагностики.
     ccd_line: String,
+    /// Строка работы по парам SDF (гистограмма `sdf_contact`) — собирается
+    /// РАЗ В ТАКТ на потоке физики (чтение счётчиков не каждый кадр).
+    pairs_line: String,
     log: String,
     /// Нагрузка GPU нашими двумя потоками и ограничитель такта
     /// (`VF_LOAD`, `VF_TICK_BUDGET_MS`, `VF_TICK_MIN_GAP_MS`). Один на оба
@@ -600,6 +606,7 @@ struct SnapOut {
     /// Сколько тактов физики завершилось к этому кадру (для TPS).
     tick_no: u64,
     ccd_line: String,
+    pairs_line: String,
     log: String,
     near: f32,
     far: f32,
@@ -785,6 +792,7 @@ impl Sim {
             rates: RatesOut::default(),
             tick_no: live.gpu.perf_ticks(),
             ccd_line: String::new(),
+            pairs_line: String::new(),
             log: String::new(),
             load: voxelforge_world::loadlog::LoadMeter::from_env(),
         }));
@@ -955,11 +963,21 @@ impl Sim {
                             g.last_tick_ms = live.gpu.perf_last_tick_ms();
                             g.perf_scene = live.gpu.perf_scene();
                             g.ccd_line = live.ccd_stat.line.clone();
+                            /* Строка пар — ОДНО чтение счётчиков на такт
+                             * (гистограмма + число пар + время стадии) и
+                             * готовая строка; кадр только копирует её в окно. */
+                            g.pairs_line = live.gpu.sdf_hist_line();
+                            /* В консоль — раз в секунду (как таблица стадий):
+                             * строка та же, что уходит в оверлей, поэтому
+                             * «оверлей = лог» проверяется глазами на одном
+                             * такте. */
+                            pairs_note(&g.pairs_line);
                         } else {
                             g.perf_rows.clear();
                             g.last_tick_ms = 0.0;
                             g.perf_scene = VfSceneCounts::default();
                             g.ccd_line.clear();
+                            g.pairs_line.clear();
                         }
                         /* Такт завершился — отдаём его счётчик кадру (TPS) и
                          * строку частот обратно в такт: печатает таблицу такт,
@@ -1038,13 +1056,21 @@ impl Sim {
     }
 
     /// F3: включить/выключить диагностику стадий (консольная таблица и оверлей).
-    fn toggle_perf(&mut self) {
+    /// Включена ли диагностика стадий (F3 / VF_PERF): у потока — по
+    /// опубликованному флагу, у прямого мира — по состоянию GpuSim.
+    fn perf_on(&self) -> bool {
         match self {
-            Sim::Direct(l, _) => {
-                l.gpu.perf_toggle();
-            }
+            Sim::Direct(l, _) => l.gpu.perf_on(),
+            Sim::Thread { shared, .. } => shared.lock().unwrap().perf_on,
+        }
+    }
+
+    fn toggle_perf(&mut self) -> bool {
+        match self {
+            Sim::Direct(l, _) => l.gpu.perf_toggle(),
             Sim::Thread { tx, .. } => {
                 let _ = tx.send(Cmd::TogglePerf);
+                false /* ответ придёт в Shared::perf_on следующим тактом */
             }
         }
     }
@@ -1183,6 +1209,23 @@ impl Sim {
                     perf_scene: l.gpu.perf_scene(),
                     tick_no: l.gpu.perf_ticks(),
                     ccd_line: if l.gpu.perf_on() { l.ccd_stat.line.clone() } else { String::new() },
+                    pairs_line: {
+                        /* Скриптовый режим: такт и кадр — один поток, строка
+                         * пересобирается на кадр (тот же такт), а печать в
+                         * консоль гасится до раза в секунду. */
+                        if l.gpu.perf_on() {
+                            /* Счётчики читаются с устройства: без ожидания
+                             * fence они вернут состояние ПРОШЛОГО (уже
+                             * сброшенного) такта — в строке был бы ноль.
+                             * В оконном режиме ожидание делает публикация. */
+                            l.gpu.wait_idle();
+                            let line = l.gpu.sdf_hist_line();
+                            pairs_note(&line);
+                            line
+                        } else {
+                            String::new()
+                        }
+                    },
                     log: String::new(),
                     near: l.near,
                     far: l.far,
@@ -1255,12 +1298,32 @@ impl Sim {
                     perf_scene: g.perf_scene,
                     tick_no: g.tick_no,
                     ccd_line: g.ccd_line.clone(),
+                    pairs_line: g.pairs_line.clone(),
                     log: std::mem::take(&mut g.log),
                     near: 0.0,
                     far: 60.0,
                 }
             }
         }
+    }
+}
+
+/// Строка работы по парам — в консоль не чаще раза в секунду (как таблица
+/// стадий). Печатается ТА ЖЕ строка, что уходит в оверлей F3, поэтому «оверлей
+/// и лог совпадают» проверяется на одном такте. Один статический слот на
+/// процесс: вызывающих два (поток физики и скриптовый прямой режим).
+fn pairs_note(line: &str) {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static AT: Mutex<Option<Instant>> = Mutex::new(None);
+    if line.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let Ok(mut at) = AT.lock() else { return };
+    if at.map_or(true, |t| now.duration_since(t).as_secs_f32() >= 1.0) {
+        println!("{line}");
+        *at = Some(now);
     }
 }
 
@@ -1423,6 +1486,13 @@ fn main() {
             }
         }
     };
+    /* VF_PERF=1 включает диагностику стадий СРАЗУ: иначе в headless (где F3
+     * нажать некому) ни таблицы стадий, ни строки пар в оверлее не увидеть, и
+     * «до/после» пришлось бы снимать только пробами. F3 по-прежнему
+     * переключает. */
+    if matches!(std::env::var("VF_PERF").as_deref(), Ok("1")) && !sim.perf_on() {
+        sim.toggle_perf();
+    }
     let mut cam = Fly {
         pos: [3.0, 2.0, 3.6],
         yaw: 0.0,
@@ -1949,6 +2019,17 @@ fn main() {
                 view,
                 if out.perf_on && !out.ccd_line.is_empty() {
                     ccd.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+            );
+            /* Строка пар SDF: та же строка, что уходит в лог VF_PAIR_HIST —
+             * числа обязаны совпадать (это одна и та же `sdf_hist_line`). */
+            let pairs = std::ffi::CString::new(out.pairs_line.as_str()).unwrap_or_default();
+            vf_view_pairs_line(
+                view,
+                if out.perf_on && !out.pairs_line.is_empty() {
+                    pairs.as_ptr()
                 } else {
                     std::ptr::null()
                 },

@@ -607,9 +607,64 @@ pub const SDF_PAIR_DISP: usize = 2;
 /// подшаге, поэтому «пар за такт» — это сумма, а `SDF_PAIRS` после такта равен
 /// числу пар ПОСЛЕДНЕГО подшага. Среднее = сумма / число подшагов.
 pub const SDF_PAIR_SUM: usize = 3;
-/// Слов в `sdf_paircnt`. Было одно (только число пар) — расширено под
-/// счётчики дропа и сумму; лишние слова шейдеры не читают.
-pub const SDF_CNT_WORDS: usize = 4;
+/// ГИСТОГРАММА РАБОТЫ ПО ПАРАМ (`VF_PAIR_HIST=1`) — раскладка 1:1 с
+/// `SDF_HIST_*` в `common.glsl` (сверяется тестом `shader_caps_match_sim`).
+///
+/// Пишет её `sdf_contact.comp` (по одной корзине на пару), читает хост:
+/// `GpuSim::sdf_hist_line` — одна готовая строка для лога и оверлея F3.
+/// Счётчики копятся ЗА ТАКТ (обнуляются вместе с остальными словами).
+pub const SDF_HIST_BASE: usize = 4;      /* +b, b = 0..31 (log2(1+узлов)) */
+pub const SDF_HIST_BUCKETS: usize = 32;
+pub const SDF_HIST_MAX: usize = 36;      /* максимум узлов на пару */
+pub const SDF_HIST_PAIRS: usize = 37;    /* сколько пар с работой */
+pub const SDF_HIST_STEPS: usize = 38;    /* сумма шагов трейсинга */
+pub const SDF_HIST_STEPS_MAX: usize = 39;
+pub const SDF_HIST_EMPTY: usize = 40;    /* пары с пустым пересечением боксов */
+/// Пары, отсеянные широкой фазой как «бокс перебора пуст» (шаг 3): группа на
+/// них не поднимается вовсе.
+pub const SDF_PAIR_EMPTY: usize = 41;
+/// Слов в `sdf_paircnt` (1:1 с `SDF_CNT_WORDS` в `common.glsl`).
+///
+/// Было 4 (пары, дроп, покрытие, сумма). Выросло под гистограмму пар: 32
+/// корзины + 5 счётчиков, плюс запас под следующие шаги (тайловый кэш пишет
+/// сюда же). Хост обнуляет буфер целиком раз в такт, шейдеры читают только
+/// слова SDF_PAIRS/… — лишние слова никого не замедляют.
+pub const SDF_CNT_WORDS: usize = 48;
+
+/// Итог гистограммы работы по парам (`GpuSim::sdf_pair_hist`).
+///
+/// Числа — за ТАКТ (счётчики копятся по подшагам): `pairs` — сколько пар имели
+/// работу, `empty` — сколько поднялись и умерли на пустом пересечении боксов,
+/// `max_nodes` — точный максимум узлов на пару (atomicMax), `median_nodes` —
+/// середина корзины, где набирается половина работы, `pairs_top90` — сколько
+/// пар дают 90 % работы (это и есть мера «хвоста»).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SdfPairHist {
+    pub enabled: bool,
+    pub pairs: u32,
+    pub empty: u32,
+    pub max_nodes: u32,
+    pub median_nodes: u32,
+    pub pairs_top90: u32,
+    pub share_top90: f32,
+    pub steps_sum: u32,
+    pub steps_max: u32,
+    /// Пары, отсеянные широкой фазой как «узлов нет» (шаг 3).
+    pub cut_empty: u32,
+    pub total_work: f64,
+    pub buckets: [u32; SDF_HIST_BUCKETS],
+}
+
+/// Число для строки оверлея: 62 000 → «62k», 1 500 000 → «1.5M».
+fn fmt_nodes(n: u32) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 10_000 {
+        format!("{}k", n / 1000)
+    } else {
+        format!("{n}")
+    }
+}
 /// Потолок числа ВЫПУКЛЫХ частей на тело в постоянной таблице частей
 /// (совпадает с `MAX_PARTS` в `convex.comp` / `convex::MAX_PARTS`).
 pub const PARTS_PER_BODY: usize = crate::convex::MAX_PARTS;
@@ -1030,6 +1085,10 @@ pub struct GpuSim {
     /// самая большая, сколько пар не влезло в буфер. Выключено — шейдер не
     /// делает ни одной атомарной операции сверх записи самой пары.
     pub pair_stats: bool,
+    /// Гистограмма работы по парам `sdf_contact` (VF_PAIR_HIST=1): по корзине
+    /// `floor(log2(1+узлов))` на пару + шаги трейсинга. Наблюдаемость: ни на
+    /// что не влияет, без флага шейдер не делает ни одного лишнего атомика.
+    pub pair_hist: bool,
     /// AABB тел для префильтра пар (2 vec4 на тело).
     baabb: *mut c_void,
     /// Пары и их число известны только устройству (SAT берёт число из буфера).
@@ -2246,6 +2305,7 @@ impl GpuSim {
                 && std::env::var("VF_PAIRS_OLD").is_err(),
             par_scan: !matches!(std::env::var("VF_SCAN").as_deref(), Ok("serial")),
             pair_stats: matches!(std::env::var("VF_PAIR_STATS").as_deref(), Ok(v) if v != "0"),
+            pair_hist: matches!(std::env::var("VF_PAIR_HIST").as_deref(), Ok(v) if v != "0"),
             baabb,
             pairs_on_gpu: false,
             inline_pairs: false,
@@ -2405,6 +2465,16 @@ impl GpuSim {
         self.perf.set_rates(r);
     }
 
+    /// Время стадии ПО ИМЕНИ в последнем такте, мс (0 без VF_PERF: меток нет
+    /// или стадия в такте не запускалась). Нужно пробам, которые меряют одну
+    /// стадию покадрово: `perf_rows` отдаёт окно в секунду, а не такт.
+    pub fn stage_ms_last(&self, name: &str) -> f32 {
+        match PIPE_NAMES.iter().position(|n| *n == name) {
+            Some(i) => self.perf.last_stage_sum_ms(&[i as u32]),
+            None => 0.0,
+        }
+    }
+
     /// Время стадии `ccd` последнего такта, мс (0 без VF_PERF: меток нет).
     /// Нужно строке `[ccd]` в `Live`: сам проход теперь целиком на устройстве.
     pub fn ccd_stage_ms(&self) -> f32 {
@@ -2523,7 +2593,8 @@ impl GpuSim {
                 p.hi[0],
                 p.hi[1],
                 p.hi[2],
-                (if self.ccd { 1.0 } else { 0.0 }) + (if self.pair_stats { 2.0 } else { 0.0 }),
+                (if self.ccd { 1.0 } else { 0.0 }) + (if self.pair_stats { 2.0 } else { 0.0 })
+                    + (if self.pair_hist { 4.0 } else { 0.0 }),
             ],
         }
     }
@@ -2866,13 +2937,13 @@ impl GpuSim {
         let pairs_now = ((self.n * self.n.saturating_sub(1) / 2) as u32).min(MAX_SDF_PAIRS as u32);
         let g_sdf = pairs_now.max(1);
         let push = self.push(h, g_body);
-        /* Пуши широкой фазы. `prm0.x` (время) парные проходы БОЛЬШЕ НЕ ЧИТАЮТ:
-         * раздутие AABB и пад пары — константы тела (0.5·толщины + 3 шага
-         * узла), поэтому здесь честный ноль — случайно вернуть в них путь
-         * (`|v|·h`, из-за которого цена контактов росла со скоростью) уже
-         * нельзя, не увидев этого. Путь ОДНОГО подшага нужен только проходу
-         * кандидатов CCD (`push_cand`, `lo.w`). */
-        let push_ab = self.push(0.0, g_body);
+        /* Пуши широкой фазы. `prm0.x` (время) нужен ТОЛЬКО проходу пар частей:
+         * маржа пары в нём считается ровно как в контакте (`3·шаг + путь за
+         * подшаг`), иначе отсев «у пары нет узлов» (шаг 3 плана) разошёлся бы
+         * с перебором контакта. Ни AABB, ни CCD этот путь не читают: раздутие
+         * AABB и пад пары — константы тела (0.5·толщины + 3 шага узла), поэтому
+         * цена контактов не зависит от скорости. */
+        let push_ab = self.push(h, g_body);
         /* `lo.w` — длина ПОДШАГА: её читает `sdf_ccd_pairs.comp` (порог пары и
          * коридор считаются по подшагу). В `ccd.comp` это же поле несёт
          * подшаг для порога continuous, а `lo.w` других проходов — порог
@@ -4743,6 +4814,141 @@ impl GpuSim {
             );
         }
         w[0]
+    }
+
+    /* ---------------- ГИСТОГРАММА РАБОТЫ ПО ПАРАМ (VF_PAIR_HIST) ----------------
+     *
+     * Пишется шейдером контакта (по корзине на пару), живёт в свободных словах
+     * `sdf_paircnt` и читается ЗДЕСЬ — одним чтением на такт. Одна и та же
+     * строка идёт и в лог пробы, и в оверлей F3 (`sdf_hist_line`), поэтому
+     * числа там и там совпадают по построению, а не «примерно».
+     */
+    pub fn sdf_pair_hist(&self) -> SdfPairHist {
+        let words = SDF_CNT_WORDS - SDF_HIST_BASE;
+        let mut w = vec![0u32; words];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_paircnt,
+                    SDF_HIST_BASE * 4,
+                    w.as_mut_ptr() as *mut c_void,
+                    words * 4,
+                ),
+                "read_sdf_hist",
+            );
+        }
+        let mut h = SdfPairHist {
+            enabled: self.pair_hist,
+            pairs: w[SDF_HIST_PAIRS - SDF_HIST_BASE],
+            empty: w[SDF_HIST_EMPTY - SDF_HIST_BASE],
+            max_nodes: w[SDF_HIST_MAX - SDF_HIST_BASE],
+            steps_sum: w[SDF_HIST_STEPS - SDF_HIST_BASE],
+            steps_max: w[SDF_HIST_STEPS_MAX - SDF_HIST_BASE],
+            cut_empty: w[SDF_PAIR_EMPTY - SDF_HIST_BASE],
+            ..Default::default()
+        };
+        for b in 0..SDF_HIST_BUCKETS {
+            h.buckets[b] = w[b]; /* слова SDF_HIST_BASE..SDF_HIST_BASE+31 */
+        }
+        /* Работа пары ≈ число узлов; корзина b — это узлы в [2^b, 2^(b+1)),
+         * поэтому представитель корзины — её середина ПО ЛОГАРИФМУ (1.5·2^b).
+         * «90 % работы» считается по корзинам сверху вниз: ошибка оценки
+         * внутри одной корзины не больше 2x, и она видна по самой гистограмме. */
+        let mid = |b: usize| -> f64 { 1.5 * (1u64 << b) as f64 };
+        let total: f64 = (0..SDF_HIST_BUCKETS)
+            .map(|b| h.buckets[b] as f64 * mid(b))
+            .sum();
+        h.total_work = total;
+        if total > 0.0 && h.pairs > 0 {
+            let goal = 0.9 * total;
+            let mut cum = 0.0;
+            let mut got = 0.0f64;
+            for b in (0..SDF_HIST_BUCKETS).rev() {
+                let n = h.buckets[b] as f64;
+                let wb = n * mid(b);
+                if cum + wb < goal {
+                    cum += wb;
+                    got += n;
+                } else {
+                    let need = (goal - cum) / mid(b);
+                    got += need.ceil().min(n);
+                    break;
+                }
+            }
+            h.pairs_top90 = got.round() as u32;
+            h.share_top90 = 100.0 * h.pairs_top90 as f32 / h.pairs as f32;
+            /* Медиана — корзина, где набирается половина работы. */
+            let mut c = 0.0;
+            for b in 0..SDF_HIST_BUCKETS {
+                c += h.buckets[b] as f64 * mid(b);
+                if c >= 0.5 * total {
+                    h.median_nodes = mid(b) as u32;
+                    break;
+                }
+            }
+        }
+        h
+    }
+
+    /// Одна готовая строка про пары — для оверлея F3 и лога.
+    ///
+    /// ТОЛЬКО ASCII: шрифт оверлея — растровый 5×7 без кириллицы, и русские
+    /// слова в панели превратились бы в «?????». Формат:
+    /// `[pairs] 2537 · 90% in 1391 (54.9%) · nodes 35k/med 6144 · contact 83.4 ms`
+    ///
+    /// Пока гистограмма выключена (`VF_PAIR_HIST` не задан), доля 90 % и узлы
+    /// не выдумываются: прочерки, а «всего пар» и «contact» остаются — эти
+    /// числа есть всегда.
+    pub fn sdf_hist_line(&self) -> String {
+        let h = self.sdf_pair_hist();
+        let contact = self.stage_ms_last("sdf_contact");
+        let pairs = self.read_sdf_pair_sum();
+        let cut = if h.enabled && h.cut_empty > 0 {
+            format!(" · cut {}", h.cut_empty)
+        } else {
+            String::new()
+        };
+        if !h.enabled || h.pairs == 0 {
+            return format!("[pairs] {pairs} · 90% -- · nodes --/-- · contact {contact:.1} ms{cut}");
+        }
+        format!(
+            "[pairs] {pairs} · 90% in {} ({:.1}%) · nodes {}/med {} · contact {:.1} ms{cut}",
+            h.pairs_top90,
+            h.share_top90,
+            fmt_nodes(h.max_nodes),
+            fmt_nodes(h.median_nodes),
+            contact,
+        )
+    }
+
+    /// Гистограмма по корзинам + шаги трейсинга — строки для пробы (то, из чего
+    /// считается `sdf_hist_line`). Пустой вектор, если гистограмма выключена.
+    pub fn sdf_hist_detail(&self) -> Vec<String> {
+        let h = self.sdf_pair_hist();
+        if !h.enabled {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        out.push(format!(
+            "гист: пар {} · пустых {} · макс узлов {} · 90% работы в {} парах ({:.1}%) · медиана {}",
+            h.pairs, h.empty, h.max_nodes, h.pairs_top90, h.share_top90, h.median_nodes
+        ));
+        out.push(format!(
+            "трейсинг: шагов сумма {} · макс на пару {}",
+            h.steps_sum, h.steps_max
+        ));
+        for b in 0..SDF_HIST_BUCKETS {
+            if h.buckets[b] > 0 {
+                out.push(format!(
+                    "  узлы {}..{} : {} пар",
+                    if b == 0 { 0 } else { 1u64 << b },
+                    (1u64 << (b + 1)) - 2,
+                    h.buckets[b]
+                ));
+            }
+        }
+        out
     }
 
     /// Сырые дескрипторы полей по слотам — для проб и сверки: «есть ли у слота
@@ -7270,7 +7476,7 @@ mod shader_caps {
          * МЕШЕВЫЕ лимиты здесь были ОТСУТСТВОВАЛИ: MAX_VERTS (вершин на тело),
          * потолок событий CCD, претензии CCD и точный бюджет поля —
          * ровно те числа, которые при правке одной стороны разъезжаются. */
-        let cases: [(&str, &str, usize); 24] = [
+        let cases: [(&str, &str, usize); 33] = [
             ("common.glsl", "MAX_SDF_PAIRS", MAX_SDF_PAIRS),
             ("common.glsl", "MAX_EVENTS", MAX_EVENTS),
             ("common.glsl", "CAP", CAP),
@@ -7299,6 +7505,17 @@ mod shader_caps {
             ("common.glsl", "SDF_PAIR_DROP", SDF_PAIR_DROP),
             ("common.glsl", "SDF_PAIR_DISP", SDF_PAIR_DISP),
             ("common.glsl", "SDF_PAIR_SUM", SDF_PAIR_SUM),
+            /* Раскладка гистограммы пар (VF_PAIR_HIST): CPU читает слова по
+             * этим номерам и раскладывает корзины, шейдер пишет те же номера. */
+            ("common.glsl", "SDF_HIST_BASE", SDF_HIST_BASE),
+            ("common.glsl", "SDF_HIST_BUCKETS", SDF_HIST_BUCKETS),
+            ("common.glsl", "SDF_HIST_MAX", SDF_HIST_MAX),
+            ("common.glsl", "SDF_HIST_PAIRS", SDF_HIST_PAIRS),
+            ("common.glsl", "SDF_HIST_STEPS", SDF_HIST_STEPS),
+            ("common.glsl", "SDF_HIST_STEPS_MAX", SDF_HIST_STEPS_MAX),
+            ("common.glsl", "SDF_HIST_EMPTY", SDF_HIST_EMPTY),
+            ("common.glsl", "SDF_PAIR_EMPTY", SDF_PAIR_EMPTY),
+            ("common.glsl", "SDF_CNT_WORDS", SDF_CNT_WORDS),
         ];
         let mut bad = Vec::new();
         for (file, name, want) in cases {
@@ -7371,15 +7588,33 @@ mod shader_caps {
              цена контактов снова будет расти со скоростью"
         );
 
-        /* 2. sdf_pairs_parts: пад пары — та же константа, не |Δv|·путь. */
+        /* 2. sdf_pairs_parts: пад пары — та же константа, не |Δv|·путь.
+         *
+         * ВРЕМЯ (`pc.prm0.x`) в ЭТОМ шейдере теперь читается, но только тестом
+         * «у пары есть узлы» (`pair_has_nodes`, шаг 3 плана): там маржа обязана
+         * совпадать с контактом (`3·шаг + путь за подшаг`), иначе отсев
+         * разойдётся с перебором. Пад пары (`pad = ...`) по-прежнему константа
+         * тела — это и проверяем: строка `pad` не смеет видеть ни скорость, ни
+         * время. */
         let parts = read("sdf_pairs_parts.comp");
         assert!(
             parts.contains("infl_a"),
             "sdf_pairs_parts.comp: пад пары потерял полураздутие своего тела"
         );
+        let pad_line = parts
+            .lines()
+            .find(|l| l.trim_start().starts_with("float pad ="))
+            .expect("sdf_pairs_parts.comp: нет строки `float pad = ...`");
         assert!(
-            !parts.contains("* pc.prm0.x"),
-            "sdf_pairs_parts.comp: в пад пары вернулся путь (скорость)"
+            !pad_line.contains("prm0") && !pad_line.contains("vel_m"),
+            "sdf_pairs_parts.comp: в пад пары вернулся путь (скорость): {pad_line}"
+        );
+        /* Маржа отсева пустых пар обязана совпадать с контактом — иначе отсев
+         * срежет пару, у которой узлы есть (`sdf_contact.comp`, `marg`). */
+        assert!(
+            parts.contains("3.0 * ds.step_pad.x") && parts.contains("* pc.prm0.x"),
+            "sdf_pairs_parts.comp: маржа `pair_has_nodes` разошлась с контактом \
+             (`3·шаг + путь за подшаг`) — отсев пустых пар съест настоящие"
         );
 
         /* 3. ccd.comp: порог пары — по подшагу (pc.lo.w), путь — по такту. */

@@ -65,7 +65,10 @@ layout(std430, set = 0, binding = 2) readonly buffer Values { float vals[]; };
 layout(std430, set = 0, binding = 3) readonly buffer Pairs { uvec2 pairs[]; };
 layout(std430, set = 0, binding = 4) buffer Lists { C list[]; };
 layout(std430, set = 0, binding = 5) buffer ListCount { uint lc[]; };
-layout(std430, set = 0, binding = 6) readonly buffer PairCount { uint pcnt[]; };
+/* Счётчики SDF-пути. ВАЖЕН ЗАПИСЬ: в него пишет и контакт (корзины
+ * гистограммы при VF_PAIR_HIST=1, слова SDF_HIST_*), и широкий проход. Без
+ * флага контакт только читает `pcnt[SDF_PAIRS]`, как раньше. */
+layout(std430, set = 0, binding = 6) buffer PairCount { uint pcnt[]; };
 /* Постоянная таблица частей (её публикует `convex.comp`, режим PUBLISH) и
  * счётчик частей по слоту. Строка части — (слот*64 + часть)*4 vec4:
  * габарит в УЗЛАХ поля (абсолютные индексы), радиус, центроид, метки. */
@@ -98,6 +101,37 @@ const uint CAND_CAP = 128u;            /* степень двойки */
 const uint CAND_IN = 0x80000000u;      /* узел перекрытия, не спекулятивный */
 
 shared uint s_cand[CAND_CAP];
+
+/* ---------- ГИСТОГРАММА РАБОТЫ ПО ПАРАМ (VF_PAIR_HIST=1) ----------
+ *
+ * Наблюдаемость, не поведение: при включённом флаге (бит 4 в `pc.hi.w`) пара
+ * один раз пишет в `pcnt` свою корзину `floor(log2(1+узлов))` и число шагов
+ * трейсинга. Ничто ниже в расчёте от этих записей не зависит, и без флага
+ * (по умолчанию) не выполняется ни одного атомика сверх прежних.
+ *
+ * `g_steps` — счётчик выборок поля ЭТОЙ инвокации (личная переменная
+ * инвокации в GLSL): трейсинг манифеста — самая непредсказуемая часть цены
+ * пары, и гистограмма без неё не отвечает «узлы или трейсинг».
+ */
+bool HIST_ON = false;
+uint g_steps = 0u;
+
+/* Слово корзины: узлы — объём перебора пары в узлах затравки. */
+void hist_nodes(uint nodes) {
+    if (!HIST_ON) return;
+    if (nodes == 0u) { atomicAdd(pcnt[SDF_HIST_EMPTY], 1u); return; }
+    uint b = 0u;
+    while (b < SDF_HIST_BUCKETS - 1u && (nodes >> (b + 1u)) != 0u) b++;
+    atomicAdd(pcnt[SDF_HIST_BASE + b], 1u);
+    atomicMax(pcnt[SDF_HIST_MAX], nodes);
+    atomicAdd(pcnt[SDF_HIST_PAIRS], 1u);
+}
+
+void hist_steps(uint steps) {
+    if (!HIST_ON) return;
+    atomicAdd(pcnt[SDF_HIST_STEPS], steps);
+    atomicMax(pcnt[SDF_HIST_STEPS_MAX], steps);
+}
 
 vec3 qrot(vec4 q, vec3 v) {
     vec3 u = q.yzw;
@@ -236,6 +270,7 @@ void push_contact(uint self, uint other, vec3 p, vec3 n, float depth) {
 
 /* Значение поля в МИРОВОЙ точке, метры. */
 float field_m(SdfDesc d, uint base, Body bd, vec3 w) {
+    if (HIST_ON) g_steps++;   /* счётчик шагов трейсинга для гистограммы */
     return sample_node(d, base, world_to_node(bd, d, w)) * d.step_pad.x;
 }
 
@@ -335,6 +370,7 @@ struct Best {
     float cnt_sp;  /* сколько спекулятивных пар */
     bool inside;
     bool ok;
+    uint nodes;    /* объём перебора пары, узлов (только для гистограммы) */
 };
 
 Best scan(
@@ -350,6 +386,7 @@ Best scan(
     Best best;
     best.gap = 1e30; best.p = vec3(0.0); best.n = vec3(0.0);
     best.cnt_in = 0.0; best.cnt_sp = 0.0; best.inside = false; best.ok = false;
+    best.nodes = 0u;
     /* Средние по куску сетки: положение и число узлов ПЕРЕКРЫТИЯ (внутри
      * обоих тел) и отдельно — спекулятивных пар ближайших точек. Поток отдаёт
      * СРЕДНЕЕ своего куска, а не первую глубокую точку: первая — вход в
@@ -393,6 +430,10 @@ Best scan(
     if (any(greaterThan(lo_i, hi_i))) return best;
 
     ivec3 span = hi_i - lo_i + ivec3(1);
+    /* Объём перебора — то, что видит гистограмма (VF_PAIR_HIST). Считается по
+     * боксу пересечения ДО клипа строк: клип только выкидывает узлы, а «работа
+     * пары» в планировщике — именно этот объём. */
+    best.nodes = uint(span.x) * uint(span.y) * uint(span.z);
 
     /* ПОЛОСА ПАРТНЁРСКОЙ СЕТКИ В КООРДИНАТАХ ЗАТРАВКИ.
      * Отображение узла затравки в узел партнёра — аффинное (см. main), поэтому
@@ -603,6 +644,9 @@ void main() {
     uint id = gl_GlobalInvocationID.x;
     uint pair = id / SEEDS;
     uint lane = id % SEEDS;
+    /* Бит 4 в `pc.hi.w` — гистограмма работы по парам (VF_PAIR_HIST=1). Биты
+     * поля: 1 — CCD, 2 — диагностика пар тетов, 4 — эта гистограмма. */
+    HIST_ON = (uint(pc.hi.w + 0.5) & 4u) != 0u;
 
     /* ВСЕ потоки группы обязаны дойти до barrier() — выход только через флаг
      * (условия ниже одинаковы для всей группы). */
@@ -701,6 +745,10 @@ void main() {
                     plo_s, phi_s, plo_t, phi_t, ax, ay, az, ab, lane, marg);
     }
 
+    /* ГИСТОГРАММА ПАРЫ: пишет поток 0 — бокс перебора у всей группы один и
+     * тот же (он посчитан из габаритов частей, а не из куска строк). */
+    if (live && lane == 0u) hist_nodes(best.nodes);
+
     /* Кусок сетки потока — в общую память: дальше пара собирается МАНИФЕСТОМ. */
     s_cp[lane] = vec4(best.p, best.ok ? best.gap : 1e30);
     s_cw[lane] = vec4(best.cnt_in, best.cnt_sp, 0.0, 0.0);
@@ -795,6 +843,7 @@ void main() {
         vec3 n = normalize(cb - ca + vec3(1e-9));
         push_contact(ia, ib, p0, n, -g0);
         push_contact(ib, ia, p0, -n, -g0);
+        hist_steps(g_steps);
         return;
     }
     vec3 mid = 0.5 * (pa + pb);
@@ -802,6 +851,7 @@ void main() {
     if (isnan(depth) || isinf(depth)) {
         push_contact(ia, ib, p0, n_ab, -g0);
         push_contact(ib, ia, p0, -n_ab, -g0);
+        hist_steps(g_steps);
         return;
     }
     /* Плоскость приложения — середина перекрытия: импульс работает от центра
@@ -890,6 +940,7 @@ void main() {
         push_contact(ia, ib, pick_p[j], n_ab, depth);
         push_contact(ib, ia, pick_p[j], -n_ab, depth);
     }
+    hist_steps(g_steps);
 
     /* Пробуждение на месте — как в sat.comp (запись идемпотентна). */
     if (sleep_a && length(B.vel_m.xyz) > 0.35) {
