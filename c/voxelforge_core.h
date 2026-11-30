@@ -194,7 +194,7 @@ typedef struct {
     vf_pipeline *pipeline;
     vf_buffer *buffers[5];   /* не больше VF_MAX_BINDINGS */
     uint32_t n_buffers;
-    uint32_t push[20];       /* push-константы как есть, ≤ 80 Б */
+    uint32_t push[24];       /* push-константы как есть, ≤ 96 Б (6 × vec4) */
     uint32_t groups[3];
     uint64_t buf_off[5];     /* окна дескрипторов (0 — весь буфер) */
     uint64_t buf_range[5];   /* 0 — VK_WHOLE_SIZE */
