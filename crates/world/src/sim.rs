@@ -686,8 +686,8 @@ const PIPE_BUFNS: [u32; 48] = [
     /* integrate_pos: + те же list/lcount/manif (запись итоговых λ в кэш) */
     4, 4, 4,
     7,
-    /* depenetrate: + поля тел (толщина для предела сдвига) */
-    4, 2, 4, 3, 8, 8, 6, 5, 1, 2, 3,
+    /* depenetrate: + поля тел + буфер сдвига коррекции (binding 4) */
+    5, 2, 4, 3, 8, 8, 6, 5, 2, 2, 3,
     2, 2, 4, 9, 1,
     /* sdf_contact: + таблица областей (sdf_regs) и карта минимумов (sdf_blocks) */
     11,
@@ -1670,6 +1670,10 @@ pub struct GpuSim {
     manif: *mut c_void,
     /// Энергия самого сильного удара на тело (2 vec4 на тело).
     impact: *mut c_void,
+    /// СДВИГ КОРРЕКЦИИ ЗА ТАКТ (vec4 на тело, xyz): пишет `depenetrate`,
+    /// обнуляет `snapshot` в начале такта. Нужен только логу поз
+    /// (`VF_POSE_LOG`) — анализатор отделяет выталкивание от «телепорта».
+    dep_shift: *mut c_void,
     /// Кольцо событий раскола (3 vec4 на событие) и его счётчик — CPU
     /// читает 4 Б и только при изменении сами события.
     impact_ring: *mut c_void,
@@ -2303,6 +2307,9 @@ impl GpuSim {
         free(self.lcount, old_cap * 4);
         free(self.cbody, old_cap * 4);
         free(self.impact, old_cap * 32);
+        /* Отладочный буфер сдвига коррекции мог быть в записанной команде —
+         * в retired, как и остальные буферы, которые читает такт. */
+        self.mesh_retired.push(self.dep_shift);
         /* Дескрипторы и значения SDF ЧИТАЕТ МАРЧЕР — а он теперь в кадровой
          * очереди, то есть в записанном (и, возможно, ещё не исполненном)
          * command buffer'е кадра: его наборы ссылаются на эти буферы. Освободить
@@ -2375,6 +2382,7 @@ impl GpuSim {
         let lcount = mk(new_cap * 4, true);
         let cbody = mk(new_cap * 4, false);
         let impact = mk(new_cap * 32, true);
+        let dep_shift = mk(new_cap * 16, true);
         let sdf_desc = mk(new_sdf * 64, true);
         let sdf_vals = mk(new_sdf * SDF_STRIDE * 4, true);
         let sdf_blocks = mk(new_sdf * SDF_BLOCK_STRIDE * 4, true);
@@ -2471,6 +2479,7 @@ impl GpuSim {
         self.lcount = lcount;
         self.cbody = cbody;
         self.impact = impact;
+        self.dep_shift = dep_shift;
         self.sdf_desc = sdf_desc;
         self.sdf_vals = sdf_vals;
         self.sdf_blocks = sdf_blocks;
@@ -2800,6 +2809,9 @@ impl GpuSim {
         }
         let pair_count = mk(256, true);
         let impact = mk(cap * 32, true);
+        /* Сдвиг коррекции за такт: 16 Б на тело, host-visible — читает только
+         * лог поз (`VF_POSE_LOG`), в такте наружу ничего не уходит. */
+        let dep_shift = mk(cap * 16, true);
         let impact_ring = mk(MAX_EVENTS * 3 * 16, true);
         let impact_cnt = mk(4, true);
         let stat = mk(8, true);
@@ -3209,6 +3221,7 @@ impl GpuSim {
             pair_count,
             manif,
             impact,
+            dep_shift,
             impact_ring,
             impact_cnt,
             stat,
@@ -4178,7 +4191,7 @@ impl GpuSim {
         steps.push(Step {
             indirect: None,
             pipe: P_SNAPSHOT,
-            bufs: vec![a],
+            bufs: vec![a, self.dep_shift],
             push,
             groups: [g_body, 1, 1],
         });
@@ -4387,7 +4400,7 @@ impl GpuSim {
                      * СВОЕЙ ТОЛЩИНЫ (`sdf_thick_of` + габарит тетов), а не
                      * сантиметры: тонкий осколок не должен выталкиваться из
                      * окна обнаружения контакта. */
-                    bufs: vec![a, self.list, self.lcount, self.sdf_desc],
+                    bufs: vec![a, self.list, self.lcount, self.sdf_desc, self.dep_shift],
                     push,
                     groups: [g_body, 1, 1],
                 });
@@ -8110,6 +8123,26 @@ impl GpuSim {
         }
     }
 
+    /// СДВИГ ПОЗИЦИОННОЙ КОРРЕКЦИИ за последний такт: (x,y,z) на тело.
+    /// Пишет `depenetrate.comp`, обнуляет `snapshot.comp`. Вне лога поз мир
+    /// всё равно его ведёт (16 Б на тело), но наружу он уходит только здесь.
+    pub fn read_dep_shift(&self) -> Vec<[f32; 4]> {
+        let mut out = vec![[0.0f32; 4]; self.n];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.dep_shift,
+                    0,
+                    out.as_mut_ptr() as *mut c_void,
+                    self.n * 16,
+                ),
+                "read_dep_shift",
+            );
+        }
+        out
+    }
+
     /// Отладочные поля контакта: (партнёр, ia, ib, номер оси).
     pub fn read_contacts_meta(&self) -> Vec<Vec<[i32; 4]>> {
         let mut counts = vec![0u32; self.n];
@@ -8684,6 +8717,7 @@ impl Drop for GpuSim {
                 self.pair_count,
                 self.manif,
                 self.impact,
+                self.dep_shift,
                 self.impact_ring,
                 self.impact_cnt,
                 self.stat,
