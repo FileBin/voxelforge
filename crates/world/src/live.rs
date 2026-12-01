@@ -2974,6 +2974,10 @@ impl Live {
         /* (слот, номер раскладки) — поле поедет на устройство следующим шагом */
         let mut born: Vec<(usize, usize)> = Vec::new();
 
+        if std::env::var("VF_DEBUG").is_ok() {
+            let sz: Vec<(usize, f32)> = bakes.iter().map(|b| (b.tets.len(), b.volume)).collect();
+            println!("  [bakes] {} частей: {:?}", sz.len(), sz);
+        }
         for (k, b) in bakes.iter().enumerate() {
             let lc = [
                 b.centroid[0] + tb.origin[0],
