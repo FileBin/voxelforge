@@ -18,6 +18,7 @@ pub mod parts;
 pub mod perf;
 pub mod sdf_contact;
 pub mod slots;
+pub mod snapshot;
 pub mod collide;
 pub mod live;
 pub mod loadlog;

@@ -30,6 +30,79 @@ fn main() {
     println!("cargo:rustc-env=VF_BUILD_COMMIT={commit}{}", if dirty { "-dirty" } else { "" });
     println!("cargo:rerun-if-changed=../../.git/HEAD");
 
+    /* МЕТАДАННЫЕ СБОРКИ ДЛЯ СНИМКА СЦЕНЫ (не для баннера).
+     *
+     * Снимок живёт дольше бинаря: его отдают, пересылают и открывают через
+     * месяц другой сборкой. Поэтому в файл едет то, ЧЕМ ОН СНЯТ: полный хеш,
+     * ПОЛНАЯ тема коммита (по ней ищут сборку, если хеш перечерри-пикали),
+     * флаг грязного дерева, ветка и версия крейта.
+     *
+     * Значения берутся ЗДЕСЬ (на сборке), а не в рантайме: в песочнице Nix
+     * .git нет, и рантайм-опрос вернул бы «unknown» даже для чистой сборки.
+     * Переменные окружения — вход для флейка и для сборок без git. */
+    let root = Path::new("../..");
+    let git_out = |args: &[&str]| -> Option<String> {
+        let o = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    let env_or = |key: &str| std::env::var(key).ok().filter(|s| !s.trim().is_empty());
+    /* Одна строка: значения уезжают в `cargo:rustc-env=`, перевод строки его
+     * ломает, а тема коммита обязана остаться полной. */
+    let one_line = |s: String| s.replace(['\n', '\r'], " ");
+    let full = env_or("VF_BUILD_COMMIT_FULL")
+        .or_else(|| git_out(&["rev-parse", "HEAD"]))
+        .or_else(|| env_or("VF_BUILD_COMMIT"))
+        .unwrap_or_else(|| "unknown".to_string());
+    let subject = env_or("VF_BUILD_SUBJECT")
+        .or_else(|| git_out(&["log", "-1", "--format=%s"]))
+        .unwrap_or_else(|| "unknown".to_string());
+    let dirty_flag = match env_or("VF_BUILD_DIRTY") {
+        Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+        None => git_out(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty()),
+    };
+    let branch = env_or("VF_BUILD_BRANCH")
+        .or_else(|| git_out(&["rev-parse", "--abbrev-ref", "HEAD"]))
+        .unwrap_or_else(|| "(detached)".to_string());
+    let branch = match branch.as_str() {
+        "HEAD" => "(detached)".to_string(),
+        _ => branch,
+    };
+    println!("cargo:rustc-env=VF_GIT_COMMIT={}", one_line(full));
+    println!("cargo:rustc-env=VF_GIT_SUBJECT={}", one_line(subject));
+    println!(
+        "cargo:rustc-env=VF_GIT_DIRTY={}",
+        if dirty_flag { "1" } else { "0" }
+    );
+    println!("cargo:rustc-env=VF_GIT_BRANCH={}", one_line(branch));
+    println!(
+        "cargo:rustc-env=VF_CRATE_VERSION={}",
+        std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".into())
+    );
+    /* Коммит и «грязность» меняются, когда двигается HEAD, ветка или индекс.
+     * В worktree `.git` — файл-указатель, поэтому берём настоящий git-dir. */
+    let gitdir = git_out(&["rev-parse", "--absolute-git-dir"])
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root.join(".git"));
+    for p in [gitdir.join("HEAD"), gitdir.join("index")] {
+        println!("cargo:rerun-if-changed={}", p.display());
+    }
+    if let Some(r) = git_out(&["rev-parse", "--git-path", "refs/heads"]) {
+        let p = root.join(r);
+        println!("cargo:rerun-if-changed={}", p.display());
+    }
+    println!("cargo:rerun-if-env-changed=VF_BUILD_COMMIT_FULL");
+    println!("cargo:rerun-if-env-changed=VF_BUILD_SUBJECT");
+    println!("cargo:rerun-if-env-changed=VF_BUILD_DIRTY");
+    println!("cargo:rerun-if-env-changed=VF_BUILD_BRANCH");
+
     let out = std::env::var("OUT_DIR").expect("OUT_DIR");
     let src = Path::new("../../c/voxelforge_core.c");
     let obj = format!("{out}/voxelforge_core.o");
