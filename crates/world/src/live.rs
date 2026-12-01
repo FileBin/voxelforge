@@ -307,6 +307,10 @@ pub struct LiveBody {
     /// запекания шире самого куска), и повторное деление рождало пару тел на
     /// КАЖДОМ следующем ударе — одно и то же тело в логе по 2–3 раза.
     pub parts_done: bool,
+    /// ВОССТАНОВЛЕНИЕ ТЕЛА (`e`, 0…0.9): 0 — удар неупругий. Умолчание —
+    /// глобальное `VF_RESTITUTION` (`Params::restitution`) на момент спавна;
+    /// тело может переопределить (осколкам камня 0.1–0.2, шару 0.3).
+    pub rest: f64,
 }
 
 impl LiveBody {
@@ -864,7 +868,10 @@ fn mask_field(
 pub struct Live {
     /// ЛОГ ПОЗ (`VF_POSE_LOG=/путь`): блок на такт — номер слота, вид, `id`,
     /// поза, кватернион, скорость, ω, ФИЗИЧЕСКИЕ обратные масса/момент (не
-    /// обнулённые сном) и флаг сна `s`. ВЫКЛ по умолчанию.
+    /// обнулённые сном), флаг сна `sl` и `c` — сдвиг, который сделала ИМЕННО
+    /// позиционная коррекция за такт. `c` нужен, чтобы не путать выталкивание
+    /// с «телепортом физики»: анализатор вычитает его из шага позы и меряет
+    /// `push` отдельно. ВЫКЛ по умолчанию.
     ///
     /// Поза и скорость берутся ИЗ ОДНОГО СНИМКА УСТРОЙСТВА (`read_bodies`).
     /// Раньше поза печаталась из CPU-зеркала (`LiveBody::pos`), а зеркало
@@ -1065,6 +1072,7 @@ fn scene_plate() -> (Params, LiveBody, Vec<GpuBody>) {
         kind: Kind::Target,
         alive: true,
         parts_done: false,
+        rest: params.restitution as f64,
     };
     body.rebuild();
     // Ставим плиту ровно на пол по ЛОКАЛЬНЫМ тетраэдрам (это и есть
@@ -1134,7 +1142,36 @@ impl Live {
             },
             _ => None,
         };
-        let (params, body, gpu_bodies) = scene_plate();
+        let (mut params, mut body, mut gpu_bodies) = scene_plate();
+        /* ВОССТАНОВЛЕНИЕ (restitution) — ЯВНЫЙ параметр, а не следствие bias:
+         *   VF_RESTITUTION=0…0.9 — умолчание для тел (0 — неупругий удар);
+         *   VF_REST_STATIC=0…0.9  — то же для статики (пол/стены), мимо тел.
+         * Параметр кладётся В ПАРАМЕТРЫ ТАКТА; тела при спавне наследуют его,
+         * а `LiveBody::rest` может переопределить на тело (осколкам камня
+         * 0.1–0.2, шару 0.3). */
+        let env_e = |name: &str| -> Option<f32> {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .map(|e| e.clamp(0.0, 0.9))
+        };
+        if let Some(e) = env_e("VF_RESTITUTION") {
+            params.restitution = e;
+        }
+        if let Some(e) = env_e("VF_REST_STATIC") {
+            params.rest_static = e;
+        }
+        /* Плита уже в буфере: её запись тоже обязана нести e. */
+        body.rest = params.restitution as f64;
+        for g in gpu_bodies.iter_mut() {
+            g.rest_pad = [params.restitution, 0.0, 0.0, 0.0];
+        }
+        /* Параметр виден сразу: F3 показывает его строкой, но по логу
+         * headless-прогона («а какой e был в этом прогоне?») нужен и stdout. */
+        eprintln!(
+            "[rest] e тел {:.2} · статика {:.2} (VF_RESTITUTION / VF_REST_STATIC)",
+            params.restitution, params.rest_static
+        );
         /* Замеры фаз CCD включаются диагностикой производительности: таймеры
          * в горячем пути сами стоят времени, поэтому по умолчанию их нет. */
         let ccd_prof = matches!(std::env::var("VF_PERF").as_deref(), Ok("1"))
@@ -1703,7 +1740,17 @@ impl Live {
         );
         if self.pose_log.is_some() {
             use std::io::Write as _;
+            /* СДВИГ КОРРЕКЦИИ И ПОЗА — ИЗ ОДНОГО СОСТОЯНИЯ. Без ожидания
+             * `dep` читался раньше, чем закроется такт: в лог попадал сдвиг
+             * ПРОШЛОГО такта (часто ноль), а поза — нынешняя, и анализатор
+             * видел «телепорт» там, где тело двигала ровно коррекция
+             * (замер: 5 из 7 «телепортов» батареи — resid = |c| прошлого
+             * такта при |v| = 0). */
+            self.gpu.wait_idle();
             let snap = self.gpu.read_bodies();
+            /* Сдвиг коррекции за такт — из отдельного буфера (`depenetrate`
+             * копит его по подшагам, `snapshot` обнуляет в начале такта). */
+            let dep = self.gpu.read_dep_shift();
             let mut out = String::with_capacity(80 + 96 * self.bodies.len());
             out.push_str(&format!("T {}\n", self.ticks));
             for (i, b) in self.bodies.iter().enumerate() {
@@ -1743,20 +1790,29 @@ impl Live {
                  * массы». Именно так «24 из 26 без массы» и появились: это
                  * были спавшие осколки с массами 0.2–230 кг. Масса ровно 0
                  * теперь видна отдельно: `mi(0,…)` при `s0`. */
-                let (im, ii, asleep) = match snap.get(i) {
+                let (im, ii, _asleep) = match snap.get(i) {
                     Some(g) => {
                         let asleep = if g.misc[1] > 0.5 { 1 } else { 0 };
                         (g.misc[2], g.misc[3], asleep)
                     }
                     None => (0.0, 0.0, 0),
                 };
+                /* c — сдвиг, который сделала позиционная коррекция за такт;
+                 * sl — тело спит (проход сна обнуляет скорость в конце такта,
+                 * и без флага шаг спящего тела читается как телепорт). */
+                let c = dep.get(i).copied().unwrap_or([0.0; 4]);
+                let sl = match snap.get(i) {
+                    Some(g) => i32::from(g.misc[1] > 0.5),
+                    None => 0,
+                };
                 out.push_str(&format!(
-                    "  {i} k{} id{} p({:.4},{:.4},{:.4}) q({:.3},{:.3},{:.3},{:.3}) v({:.3},{:.3},{:.3}) w({:.3},{:.3},{:.3}) mi({:.9},{:.9}) s{}\n",
+                    "  {i} k{} id{} p({:.4},{:.4},{:.4}) q({:.3},{:.3},{:.3},{:.3}) v({:.3},{:.3},{:.3}) w({:.3},{:.3},{:.3}) mi({:.9},{:.9}) sl{} c({:.5},{:.5},{:.5})\n",
                     b.kind as u8, b.id,
                     p[0], p[1], p[2],
                     q[0], q[1], q[2], q[3],
                     v[0], v[1], v[2], w[0], w[1], w[2],
-                    im, ii, asleep
+                    im, ii, sl,
+                    c[0], c[1], c[2],
                 ));
             }
             if let Some(f) = self.pose_log.as_mut() {
@@ -2146,6 +2202,7 @@ impl Live {
                 kind: Kind::Shard,
                 alive: false,
                 parts_done: false,
+                rest: 0.0,
                 sdf: None,
                 sdf_shift: [0.0; 3],
             });
@@ -2895,6 +2952,7 @@ impl Live {
                 /* Часть получена делением по компонентам поля — повторно
                  * это тело не делим. */
                 parts_done: true,
+                rest: self.params.restitution as f64,
             };
             body.rebuild();
             body.radius = body.radius_of();
@@ -3268,6 +3326,7 @@ impl Live {
                 /* Осколок, родившийся делением раскладки по компонентам, уже
                  * разложен по связности: повторно его не делим. */
                 parts_done: from_parts.get(k).copied().unwrap_or(false),
+                rest: self.params.restitution as f64,
             };
             body.rebuild();
             body.radius = body.radius_of();
@@ -3634,6 +3693,7 @@ impl Live {
             kind: Kind::Bullet,
             alive: true,
             parts_done: false,
+            rest: self.params.restitution as f64,
         };
         body.rebuild();
         /* РАДИУС ШАРА — ЗАДАННЫЙ, А НЕ «ПО ТЕТАМ».
@@ -3730,6 +3790,7 @@ impl Live {
             kind,
             alive: true,
             parts_done: false,
+            rest: self.params.restitution as f64,
             /* Возраст считается от такта спавна (TTL снаряда, деспавн). Поле
              * пришло из merge с jitter-веткой; у `spawn_tet` его не было, и
              * сборка падала на E0063 — тело-проба рождалось без возраста. */
@@ -3759,7 +3820,15 @@ impl Live {
          * и свежий Live означал бы второй девайс, а прежний снёсся бы вместе с
          * буфером, на который смотрит окно. Сбрасываем состояние на месте. */
         self.gpu.wait_idle();
-        let (params, body, gpu_bodies) = scene_plate();
+        let (params, mut body, mut gpu_bodies) = scene_plate();
+        /* Параметры такта (в т.ч. восстановление) после сброса — те же:
+         * `VF_RESTITUTION` читается один раз в конструкторе. Тело и зеркало
+         * обязаны нести e, иначе после R тела «вдруг» становятся неупругими. */
+        let _ = params;
+        body.rest = self.params.restitution as f64;
+        for g in gpu_bodies.iter_mut() {
+            g.rest_pad = [self.params.restitution, 0.0, 0.0, 0.0];
+        }
         self.bodies = vec![body];
         self.mirror = gpu_bodies;
         /* После сброса считаем одно тело: ёмкость буферов та же. */
@@ -3870,6 +3939,8 @@ impl Live {
                 lo: p.lo,
                 hi: p.hi,
                 cell: p.cell,
+                restitution: p.restitution,
+                rest_static: p.rest_static,
             },
             statics,
             bodies,
@@ -3962,6 +4033,7 @@ impl Live {
                 kind: Kind::Shard,
                 alive: false,
                 parts_done: false,
+                rest: 0.0,
                 sdf: None,
                 sdf_shift: [0.0; 3],
             })
@@ -3994,6 +4066,8 @@ impl Live {
             lo: sc.params.lo,
             hi: sc.params.hi,
             cell: sc.params.cell,
+            restitution: sc.params.restitution,
+            rest_static: sc.params.rest_static,
         };
         let mut statics = crate::sim::StaticScene::default();
         for sb in &sc.statics {
@@ -4296,6 +4370,9 @@ fn solid_inertia(b: &LiveBody) -> f64 {
 fn gpu_body(b: &LiveBody) -> GpuBody {
     let mut cpu = Body::new(b.pos, b.vel, b.mass, b.radius);
     cpu.rot = b.quat;
+    /* Восстановление — ЯВНЫЙ параметр тела (`LiveBody::rest`), а не следствие
+     * bias: `Body::new` ставит 0, поэтому переносим значение здесь. */
+    cpu.rest = b.rest;
     let i = solid_inertia(b);
     cpu.inv_inertia = if i > 0.0 { 1.0 / i } else { 0.0 };
     let mut g = GpuBody::from_cpu(&cpu);
@@ -4419,6 +4496,7 @@ fn body_rec(i: usize, b: &LiveBody, g: &GpuBody) -> crate::snapshot::BodyRec {
         origin: b.origin,
         level_cap: b.level_cap,
         parts_done: b.parts_done,
+        rest: b.rest as f32,
         inv_i: g.inv_i_body,
         sleep: sn::SleepRec {
             timer: g.misc[0],
@@ -4482,6 +4560,7 @@ fn live_body_from_rec(rec: &crate::snapshot::BodyRec) -> LiveBody {
         },
         alive: true,
         parts_done: rec.parts_done,
+        rest: rec.rest as f64,
     };
     body.rebuild();
     body
@@ -4826,6 +4905,7 @@ mod inertia_tests {
             kind: Kind::Shard,
             alive: true,
             parts_done: false,
+            rest: 0.0,
         };
         /* `local` — теты в системе тела (узлы → метры, сдвиг к центроиду);
          * ровно это и делает боевой путь при создании тела. */
@@ -4990,6 +5070,8 @@ mod inertia_tests {
                 lo: [-8.0, 0.0, -8.0],
                 hi: [8.0, 10.0, 8.0],
                 cell: 0.3,
+                restitution: 0.0,
+                rest_static: 0.0,
             },
             statics: vec![sn::StaticBodyRec {
                 prims: vec![sn::PrimRec::Plane {
@@ -5078,6 +5160,8 @@ mod inertia_tests {
                 lo: [-8.0, 0.0, -8.0],
                 hi: [8.0, 10.0, 8.0],
                 cell: 0.3,
+                restitution: 0.0,
+                rest_static: 0.0,
             },
             statics: Vec::new(),
             bodies: vec![body_rec(5, &body, &gpu_body(&body))],

@@ -45,12 +45,16 @@ for i in $(seq 1 "$RUNS"); do
 
     if [ -s "$log" ]; then
         # аномалии: телепорт/перекрут/энергия по анализатору
-        an=$(python3 "$ROOT/scripts/pose-anomaly.py" "$log" 2>/dev/null | rg -a 'аномали|АНОМАЛ' | tail -1 | tr -d '\n')
+        rep=$(python3 "$ROOT/scripts/pose-anomaly.py" "$log" 2>/dev/null)
+        an=$(rg -a '^АНОМАЛИЙ' <<<"$rep" | tail -1 | tr -d '\n')
+        nanom=$(sed -n 's/^АНОМАЛИЙ \([0-9]*\).*/\1/p' <<<"$an")
+        push=$(rg -a '^PUSH:' <<<"$rep" | tail -1 | tr -d '\n')
         # тела с нулевой массой: сколько разных тел и максимум одновременно
         read -r nzero mzero <<< "$(python3 "$ROOT/scripts/pose-massless.py" "$log")"
         shots=$(rg -ac '^\[shot\]' "$out" || true)
-        line+="выстрелов ${shots:-0} · без массы ${nzero:-0} (макс за такт ${mzero:-0}) · ${an:-аномалий 0}"
+        line+="выстрелов ${shots:-0} · без массы ${nzero:-0} (макс за такт ${mzero:-0}) · ${an:-аномалий 0} · ${push:-PUSH: —}"
         [ "${nzero:-0}" -eq 0 ] || bad=$((bad + 1))
+        [ "${nanom:-0}" -eq 0 ] || bad=$((bad + 1))
     else
         line+="лога нет "
         bad=$((bad + 1))

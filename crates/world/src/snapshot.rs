@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 /// Почему так строго: снимок живёт дольше бинаря. Файл, снятый другой моделью,
 /// нельзя «дочитать на глаз» — его надо отвергнуть с числами, а не превратить в
 /// мир с нулями в новых полях.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Метка формата: отличает наш JSON от любого другого.
 pub const MAGIC: &str = "voxelforge-scene-snapshot";
 
@@ -112,6 +112,9 @@ pub struct BodyRec {
     pub origin: [f32; 3],
     pub level_cap: u8,
     pub parts_done: bool,
+    /// Восстановление удара (`LiveBody::rest`): 0 — полностью неупругий,
+    /// 1 — полный отскок. Появилось вместе с явным клампом нормальной скорости.
+    pub rest: f32,
     /// Обратные главные моменты в системе тела (как в `GpuBody::inv_i_body`).
     pub inv_i: [f32; 4],
     /// Состояние сна с устройства: таймер покоя, флаг и якорь.
@@ -161,6 +164,9 @@ pub struct ParamsRec {
     pub lo: [f32; 3],
     pub hi: [f32; 3],
     pub cell: f32,
+    /// Восстановление удара для пар тел (0 — неупругий) и для статики.
+    pub restitution: f32,
+    pub rest_static: f32,
 }
 
 /// Примитив статической геометрии.
@@ -259,7 +265,7 @@ impl Scene {
             s,
             "\"lo\": {}, \"hi\": {}, \"cell\": {}, \"friction\": {}, \
              \"max_push\": {}, \"margin\": {}, \"beta\": {}, \"gravity\": {}, \
-             \"ang_damp\": {}",
+             \"ang_damp\": {}, \"rest_static\": {}, \"restitution\": {}",
             arr(&p.lo),
             arr(&p.hi),
             num(p.cell as f64),
@@ -269,6 +275,8 @@ impl Scene {
             num(p.beta as f64),
             num(p.gravity as f64),
             num(p.ang_damp as f64),
+            num(p.rest_static as f64),
+            num(p.restitution as f64),
         );
         s.push_str("},\n");
 
@@ -382,6 +390,8 @@ impl Scene {
             lo: w.f32x3_of("lo")?,
             hi: w.f32x3_of("hi")?,
             cell: w.f32_of("cell")?,
+            restitution: w.f32_of("restitution")?,
+            rest_static: w.f32_of("rest_static")?,
         };
         let mut statics = Vec::new();
         if let Some(arr) = v.get("static") {
@@ -530,7 +540,7 @@ fn body_json(s: &mut String, b: &BodyRec) {
         "\n    {{\"slot\": {}, \"id\": {}, \"kind\": \"{kind}\", \"born\": {}, \
          \"crack_after\": {},\n     \"pos\": {}, \"quat\": {}, \"vel\": {}, \"omega\": {},\n     \
          \"mass\": {}, \"radius\": {}, \"origin\": {}, \"level_cap\": {}, \
-         \"parts_done\": {},\n     \"inv_i\": {},",
+         \"parts_done\": {}, \"rest\": {}, \n     \"inv_i\": {},",
         b.slot,
         b.id,
         b.born,
@@ -544,6 +554,7 @@ fn body_json(s: &mut String, b: &BodyRec) {
         arr(&b.origin),
         b.level_cap,
         b.parts_done,
+        num(b.rest as f64),
         arr(&b.inv_i),
     );
     let _ = write!(
@@ -654,6 +665,7 @@ fn body_from_json(b: &Json) -> Result<BodyRec, String> {
         origin: b.f32x3_of("origin")?,
         level_cap: b.get("level_cap").ok_or(format!("{}: нет level_cap", where_()))?.as_u8_num()?,
         parts_done: b.get("parts_done").and_then(|v| v.bool_opt()).unwrap_or(false),
+        rest: b.f32_of("rest")?,
         inv_i: b.f32x4_of("inv_i")?,
         sleep: SleepRec {
             timer: sleep.f32_of("timer")?,
@@ -1250,6 +1262,8 @@ mod tests {
                 lo: [-8.0, 0.0, -8.0],
                 hi: [8.0, 10.0, 8.0],
                 cell: 0.3,
+                restitution: 0.0,
+                rest_static: 0.0,
             },
             statics: vec![StaticBodyRec {
                 prims: vec![
@@ -1276,6 +1290,7 @@ mod tests {
                 origin: [-1.0, 0.0, -1.0],
                 level_cap: 1,
                 parts_done: false,
+                rest: 0.0,
                 inv_i: [0.1, 0.2, 0.300_000_03, 0.2],
                 sleep: SleepRec { timer: 0.75, asleep: true, anchor: [0.0, 0.6, 0.0] },
                 sdf: Some(FieldRec {

@@ -24,11 +24,11 @@ layout(std430, set = 0, binding = 2) buffer ListCount { uint lc[]; };
 layout(std430, set = 0, binding = 3) buffer BodiesOut { Body bout[]; };
 
 const float RELAX = 0.85;
-/* Параметры ограниченного bias'а (см. ниже). Допуск совпадает с позиционным
- * проходом: то, что он и так выталкивает, скорость не трогает. */
-const float BIAS_SLOP = 0.0005;  /* м — тот же допуск, что SLOP в depenetrate */
-const float BIAS_BETA = 0.2;     /* доля избытка за такт */
-const float BIAS_VMAX = 0.1;     /* м/с — потолок скорости выталкивания */
+/* BIAS НЕТ: скорость решает только «не сближаться». Глубину вынимает
+ * позиционный проход (`depenetrate.comp`), он скорость не меняет. Восстановление
+ * — явный параметр: `v_n_target = −e·v_n` только для входящей скорости быстрее
+ * BOUNCE_MIN, иначе 0 (см. `solve_contacts.comp`). */
+const float BOUNCE_MIN = 0.4;    /* м/с */
 
 int fbits(float f) { return floatBitsToInt(f); }
 float fof(int i) { return intBitsToFloat(i); }
@@ -95,9 +95,23 @@ void main() {
         float inv = 1.0 / float(max(max(n, 1u), max(nj, 1u)));
 
         /* Спекулятивный контакт разрешает сближение ровно на зазор;
-         * состоявшийся — только запрещает сближаться (Baumgarte нет: глубину
-         * убирает позиционный проход, см. solve_contacts). */
-        float push = (pen < 0.0) ? (pen / dt) : min(max(pen - BIAS_SLOP, 0.0) * BIAS_BETA / dt, BIAS_VMAX);
+         * состоявшийся — чистый кламп (цель 0). Восстановление — от явного e
+         * и только от ВХОДЯЩЕЙ скорости (в этом проходе `v` не меняется до
+         * конца вызова, поэтому `vn` — входная): `v_n' = −e·v_n`. */
+        float e = me.rest_pad.x;
+        e = max(e, is_static ? pc.prm1.y : o.rest_pad.x);
+        bool bounce = (e > 0.0 && vn < -BOUNCE_MIN);
+        float push;
+        if (pen < 0.0) {
+            /* Спекулятивный: сближение ровно на зазор. Если удар случается в
+             * этом подшаге — цель восстановления выше и её и берём. */
+            push = pen / dt;
+            if (bounce && pen >= vn * dt) push = max(push, -e * vn);
+        } else {
+            /* Состоявшийся — чистый кламп (цель 0) или отскок от входной
+             * скорости. */
+            push = bounce ? -e * vn : 0.0;
+        }
 
         float ln = fof(c.meta.y);
         vec2 lt = vec2(fof(c.meta.z), fof(c.meta.w));

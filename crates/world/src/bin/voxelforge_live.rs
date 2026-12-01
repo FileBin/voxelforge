@@ -1101,6 +1101,20 @@ impl Sim {
                             g.last_tick_ms = live.gpu.perf_last_tick_ms();
                             g.perf_scene = live.gpu.perf_scene();
                             g.ccd_line = live.ccd_stat.line.clone();
+                            /* F3: восстановление — ЯВНЫЙ параметр такта
+                             * (`VF_RESTITUTION`/`VF_REST_STATIC`), а не
+                             * следствие bias. Строка своей жизнью: у CCD
+                             * может быть пусто, а e показать надо. */
+                            let e_line = format!(
+                                "rest e {:.2} · статика {:.2}",
+                                live.params.restitution, live.params.rest_static
+                            );
+                            if g.ccd_line.is_empty() {
+                                g.ccd_line = e_line;
+                            } else {
+                                g.ccd_line.push_str("  ");
+                                g.ccd_line.push_str(&e_line);
+                            }
                             /* Строка пар — ОДНО чтение счётчиков на такт
                              * (гистограмма + число пар + время стадии) и
                              * готовая строка; кадр только копирует её в окно. */
@@ -1379,7 +1393,22 @@ impl Sim {
                     last_tick_ms: l.gpu.perf_last_tick_ms(),
                     perf_scene: l.gpu.perf_scene(),
                     tick_no: l.gpu.perf_ticks(),
-                    ccd_line: if l.gpu.perf_on() { l.ccd_stat.line.clone() } else { String::new() },
+                    ccd_line: if l.gpu.perf_on() {
+                        let mut line = l.ccd_stat.line.clone();
+                        let e_line = format!(
+                            "rest e {:.2} · статика {:.2}",
+                            l.params.restitution, l.params.rest_static
+                        );
+                        if line.is_empty() {
+                            line = e_line;
+                        } else {
+                            line.push_str("  ");
+                            line.push_str(&e_line);
+                        }
+                        line
+                    } else {
+                        String::new()
+                    },
                     invalid_line: if l.despawn_invalid > 0 {
                         format!("!! INVALID {}", l.despawn_invalid)
                     } else {
