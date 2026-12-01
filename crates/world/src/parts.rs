@@ -341,6 +341,25 @@ pub fn split_disconnected_with(body: &TetBody, erode: u32, pad: i32) -> Vec<Body
 /// Теты делятся по центроиду, поэтому каждый родительский тет попадает ровно
 /// в одну часть: сумма объёмов частей равна объёму родителя.
 pub fn split_with_labels(body: &TetBody, lab: &Labels, pad: i32) -> Vec<BodySeed> {
+    split_with_labels_min(body, lab, pad, 1)
+}
+
+/// То же, но компоненты меньше `min_tets` тетов НЕ становятся телами: их теты
+/// дописываются в САМУЮ КРУПНУЮ часть, а поле остаётся полем крупной.
+///
+/// ЗАЧЕМ. Компонента-огрызок (1–14 тетов = 0.3–4 % плиты) — это шум разметки
+/// у среза, а не осколок: тело из неё весит десятки граммов, живёт в
+/// пуле/списке тел как полноценное и «висит» на экране точкой. Политика мира
+/// уже такая же для деления: тело меньше `MIN_TETS` не делится вовсе
+/// (`live::MIN_TETS`), поэтому и часть меньше него не рождается. Теты при
+/// этом НЕ теряются — они уходят живой части, сумма объёмов (и масса)
+/// сохраняется один-к-одному.
+pub fn split_with_labels_min(
+    body: &TetBody,
+    lab: &Labels,
+    pad: i32,
+    min_tets: usize,
+) -> Vec<BodySeed> {
     let f = body.sdf();
     if lab.count() < 2 || lab.label.len() != f.val.len() {
         return Vec::new();
@@ -348,6 +367,27 @@ pub fn split_with_labels(body: &TetBody, lab: &Labels, pad: i32) -> Vec<BodySeed
     let mut buckets: Vec<Vec<Tet>> = vec![Vec::new(); lab.count()];
     for t in &body.tets {
         buckets[part_of_tet(t, f, lab)].push(*t);
+    }
+    if min_tets > 1 {
+        /* Крупнейшая часть — та, которой отдаём огрызки. Если крупных нет
+         * вовсе (тело из мелочи), не трогаем ничего: пусть решает вызывающий
+         * (оно и так меньше MIN_TETS и делиться не должно). */
+        let mut big: Option<usize> = None;
+        let mut big_n = min_tets - 1;
+        for (k, ts) in buckets.iter().enumerate() {
+            if ts.len() > big_n {
+                big_n = ts.len();
+                big = Some(k);
+            }
+        }
+        if let Some(big) = big {
+            for k in 0..buckets.len() {
+                if k != big && !buckets[k].is_empty() && buckets[k].len() < min_tets {
+                    let moved = std::mem::take(&mut buckets[k]);
+                    buckets[big].extend(moved);
+                }
+            }
+        }
     }
     let pad = pad.max(1);
     let mut out: Vec<BodySeed> = Vec::with_capacity(lab.count());
