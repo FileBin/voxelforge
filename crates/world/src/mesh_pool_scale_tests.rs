@@ -147,10 +147,20 @@ fn fracture_bigger_than_max_changes_reaches_device_whole() {
     unsafe { std::env::remove_var("VF_BODY_CAP") };
     let cap = w.gpu.capacity();
     assert!(cap > 96, "ёмкость {cap} не даёт раскола на 80 частей");
-    /* Плита из `scene_plate` — крупное тело: раскол на 80 частей возможен. */
+    /* Плита сцены (n=8, 6144 тета) на 80 частей даёт ~70 раскладок, треть
+     * которых мельче `MIN_TETS`: политика «часть меньше MIN_TETS не рождается,
+     * её теты уходят соседу» (см. `fold_overflow`) сворачивает их, и рождается
+     * 44 тела — потолок MAX_CHANGES не задет, тест вырождается. Для проверки
+     * обрезания пачки нужен ОДИН раскол больше 64 тел, поэтому берём плиту
+     * крупнее (n=14, 32928 тетов): те же 80 частей выходят в среднем по 411
+     * тетов, огрызков единицы (замер: 77 раскладок → 71 тело после свёртки). */
+    let plate = TetBody::cube([0.0, 0.0, 0.0], 14, 1);
     let p = w.bodies[0].pos;
+    let body = w
+        .spawn_tet(&plate, p, [0.0; 3], Kind::Target)
+        .expect("крупная плита не влезла в пул тетов");
     let want_shards = 80usize;
-    w.split(0, [p[0] as f32 + 0.05, p[1] as f32, p[2] as f32], 60_000.0, want_shards);
+    w.split(body, [p[0] as f32 + 0.05, p[1] as f32, p[2] as f32], 60_000.0, want_shards);
     let alive = w.alive_count();
     assert!(
         alive > crate::sim::MAX_CHANGES,

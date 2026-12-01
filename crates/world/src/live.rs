@@ -604,9 +604,10 @@ fn drop_massless_parts(f: &mut crate::field::NodeField, tets: &[Tet]) -> (bool, 
     (true, kept)
 }
 
-/// Раскладок больше, чем свободных слотов (`max_new`). Теты «хвоста» НЕ
-/// выбрасываются: они дописываются в ближайшую по центроиду оставшуюся
-/// раскладку, у которой пересчитываются объём, центроид и бокс поля.
+/// Раскладок больше, чем свободных слотов (`max_new`), либо среди них есть
+/// ОГРЫЗОК (`< min_tets` тетов — тело с массой в граммы, а то и ровно 0).
+/// Теты такой раскладки НЕ выбрасываются: они дописываются в ближайшую по
+/// центроиду оставшуюся, у которой пересчитываются объём, центроид и бокс поля.
 ///
 /// Так объём частей равен объёму родителя (инвариант массы), но тело снова
 /// составное — поэтому метка «уже разложено» с него снимается: оно честно
@@ -614,17 +615,38 @@ fn drop_massless_parts(f: &mut crate::field::NodeField, tets: &[Tet]) -> (bool, 
 fn fold_overflow(
     f: &crate::field::NodeField,
     bakes: &mut Vec<crate::tet::ShardBake>,
-    from_parts: &mut [bool],
+    from_parts: &mut Vec<bool>,
     own_label: &mut Vec<Option<u32>>,
     max_new: usize,
+    min_tets: usize,
 ) {
     if max_new < 2 {
         return;
     }
-    while bakes.len() > max_new {
-        let Some(last) = bakes.pop() else { break };
-        own_label.pop();
-        let mut best = 0usize;
+    /* Раскладка без единого тета — тело с массой 0: не падает, не
+     * сталкивается, висит точкой. Такая часть не рождается никогда: её
+     * «объём» (0) уходит соседу, тетов у неё нет. */
+    let useless = |b: &crate::tet::ShardBake| b.volume <= 0.0 || b.tets.len() < min_tets;
+    /* До ОДНОЙ части сворачивать нельзя — это отмена раскола, её решает
+     * вызывающий (`bakes.len() < 2`). Оставляем хотя бы две. */
+    while bakes.len() > 2 && (bakes.len() > max_new || bakes.iter().any(useless)) {
+        /* Жертва — самая мелкая раскладка: при переполнении слотов это
+         * прежний «хвост» по смыслу (мелкое терять не жалко), а огрызок
+         * находится именно так. */
+        let mut victim = 0usize;
+        let mut vt = usize::MAX;
+        for (k, b) in bakes.iter().enumerate() {
+            if b.tets.len() < vt {
+                vt = b.tets.len();
+                victim = k;
+            }
+        }
+        let last = bakes.remove(victim);
+        own_label.remove(victim);
+        if victim < from_parts.len() {
+            from_parts.remove(victim);
+        }
+        let mut best = usize::MAX;
         let mut bd = f64::MAX;
         for (k, b) in bakes.iter().enumerate() {
             let d: f64 = (0..3)
@@ -634,6 +656,9 @@ fn fold_overflow(
                 bd = d;
                 best = k;
             }
+        }
+        if best == usize::MAX {
+            break;
         }
         let kept = &mut bakes[best];
         let (v0, v1) = (kept.volume as f64, last.volume as f64);
@@ -793,8 +818,8 @@ fn mask_field(
 
 pub struct Live {
     /// ЛОГ ПОЗ (`VF_POSE_LOG=/путь`): блок на такт — номер слота, вид, `id`,
-    /// поза, кватернион, скорость, ω и обратные масса/момент всех живых тел.
-    /// ВЫКЛ по умолчанию.
+    /// поза, кватернион, скорость, ω, ФИЗИЧЕСКИЕ обратные масса/момент (не
+    /// обнулённые сном) и флаг сна `s`. ВЫКЛ по умолчанию.
     ///
     /// Поза и скорость берутся ИЗ ОДНОГО СНИМКА УСТРОЙСТВА (`read_bodies`).
     /// Раньше поза печаталась из CPU-зеркала (`LiveBody::pos`), а зеркало
@@ -1678,18 +1703,30 @@ impl Live {
                     ),
                 };
                 /* Обратные масса и момент — по ним считается энергия
-                 * (½m|v|² + ½I|ω|²) без догадок о массе тела. */
-                let (im, ii) = match snap.get(i) {
-                    Some(g) => (g.vel_m[3], g.ang_i[3]),
-                    None => (0.0, 0.0),
+                 * (½m|v|² + ½I|ω|²) без догадок о массе тела.
+                 *
+                 * БЕРЁМ ФИЗИЧЕСКИЕ ЗНАЧЕНИЯ, а не рабочие. Сон (sleep.comp)
+                 * обнуляет `vel_m.w`/`ang_i.w`, чтобы тело было статикой для
+                 * соседей, а исходные числа держит в `misc.z`/`misc.w`. Лог,
+                 * который печатал рабочие, показывал `mi(0.000000,…)` у
+                 * КАЖДОГО уснувшего тела — и это читалось как «тело без
+                 * массы». Именно так «24 из 26 без массы» и появились: это
+                 * были спавшие осколки с массами 0.2–230 кг. Масса ровно 0
+                 * теперь видна отдельно: `mi(0,…)` при `s0`. */
+                let (im, ii, asleep) = match snap.get(i) {
+                    Some(g) => {
+                        let asleep = if g.misc[1] > 0.5 { 1 } else { 0 };
+                        (g.misc[2], g.misc[3], asleep)
+                    }
+                    None => (0.0, 0.0, 0),
                 };
                 out.push_str(&format!(
-                    "  {i} k{} id{} p({:.4},{:.4},{:.4}) q({:.3},{:.3},{:.3},{:.3}) v({:.3},{:.3},{:.3}) w({:.3},{:.3},{:.3}) mi({:.6},{:.6})\n",
+                    "  {i} k{} id{} p({:.4},{:.4},{:.4}) q({:.3},{:.3},{:.3},{:.3}) v({:.3},{:.3},{:.3}) w({:.3},{:.3},{:.3}) mi({:.9},{:.9}) s{}\n",
                     b.kind as u8, b.id,
                     p[0], p[1], p[2],
                     q[0], q[1], q[2], q[3],
                     v[0], v[1], v[2], w[0], w[1], w[2],
-                    im, ii,
+                    im, ii, asleep
                 ));
             }
             if let Some(f) = self.pose_log.as_mut() {
@@ -2610,7 +2647,12 @@ impl Live {
                     None => crate::parts::label_field(f, crate::parts::erode()),
                 }
             };
-            let seeds = crate::parts::split_with_labels(&fr, &lab, crate::parts::DEFAULT_PAD);
+            let seeds = crate::parts::split_with_labels_min(
+                &fr,
+                &lab,
+                crate::parts::DEFAULT_PAD,
+                MIN_TETS,
+            );
             if seeds.len() < 2 {
                 out.push(fr);
                 continue;
@@ -2899,8 +2941,43 @@ impl Live {
          * `parts_done`: тело снова составное и разложится, когда освободятся
          * слоты. Раньше `truncate(max_new)` просто выбрасывал теты вместе с
          * массой. */
-        fold_overflow(tb.sdf(), &mut bakes, &mut from_parts, &mut own_label, max_new);
+        if std::env::var("VF_DEBUG").is_ok() {
+            let n0 = bakes.iter().filter(|b| b.tets.is_empty()).count();
+            let small = bakes.iter().filter(|b| b.tets.len() < MIN_TETS).count();
+            let v: f64 = bakes.iter().map(|b| b.volume as f64).sum();
+            println!(
+                "  [bakes] {} частей: без тетов {n0}, < {MIN_TETS} тетов {small}; \
+                 Σобъём {v:.4} / родитель {:.4}",
+                bakes.len(),
+                tb.volume()
+            );
+        }
+        fold_overflow(tb.sdf(), &mut bakes, &mut from_parts, &mut own_label, max_new, MIN_TETS);
+        if std::env::var("VF_DEBUG").is_ok() {
+            let n0 = bakes.iter().filter(|b| b.tets.is_empty()).count();
+            let small = bakes.iter().filter(|b| b.tets.len() < MIN_TETS).count();
+            let v: f64 = bakes.iter().map(|b| b.volume as f64).sum();
+            println!(
+                "  [bakes] после свёртки {} частей: без тетов {n0}, < {MIN_TETS} {small}; \
+                 Σобъём {v:.4} / родитель {:.4}",
+                bakes.len(),
+                tb.volume()
+            );
+        }
         if bakes.len() < 2 {
+            return;
+        }
+        /* После свёртки огрызков не осталось: каждая часть — тело
+         * (`tets >= MIN_TETS`, объём > 0). Если свёртка упирается в две части
+         * и одна всё равно меньше — раскол отменяется целиком: родитель
+         * остаётся живым, объём мира сохраняется. Раньше здесь могло родиться
+         * тело с volume = 0 (`mass = 0`): оно не падало, не сталкивалось и
+         * висело точкой до деспавна. */
+        if bakes.iter().any(|b| b.tets.len() < MIN_TETS || b.volume <= 0.0) {
+            if std::env::var("VF_DEBUG").is_ok() {
+                let sz: Vec<usize> = bakes.iter().map(|b| b.tets.len()).collect();
+                println!("  [bakes] раскол отменён: части меньше MIN_TETS {MIN_TETS}: {sz:?}");
+            }
             return;
         }
         /* СПРОС НА ПУЛ ТЕТОВ — до записи осколков: сумма тетов живых тел (без
@@ -4038,7 +4115,7 @@ mod split_loop_tests {
         let n_tets: usize = bakes.iter().map(|b| b.tets.len()).sum();
         let mut from_parts = vec![true, true, true];
         let mut own_label = vec![Some(0), Some(0), Some(0)];
-        fold_overflow(&f, &mut bakes, &mut from_parts, &mut own_label, 2);
+        fold_overflow(&f, &mut bakes, &mut from_parts, &mut own_label, 2, 1);
         assert_eq!(bakes.len(), 2, "раскладок не больше, чем слотов");
         assert_eq!(
             bakes.iter().map(|b| b.tets.len()).sum::<usize>(),
@@ -4048,6 +4125,67 @@ mod split_loop_tests {
         let vol2: f32 = bakes.iter().map(|b| b.volume).sum();
         assert!((vol - vol2).abs() < 1e-9, "объём частей = объём родителя");
         assert!(own_label.iter().any(|l| l.is_none()), "слитая раскладка не маскируется");
+    }
+
+    /// РАСКОЛ НЕ РОЖДАЕТ ТЕЛ С НУЛЕВОЙ МАССОЙ.
+    ///
+    /// Живой замер (10,40,70,100,130 выстрелов, VF_DEBUG): в раскладах
+    /// встречались части по 5, 6, 10, 14 тетов, а разложение по компонентам
+    /// давало пары `[86, 1]` и `[10, 1]` — тело в ОДИН тет (0.00023 м³,
+    /// 0.1 кг) рождалось на каждый удар. Масса у них не ноль, но тело-точка;
+    /// а «1/m = 0» в логе поз было СНОМ, не массой (sleep.comp обнуляет
+    /// рабочие `vel_m.w`/`ang_i.w`, физические лежат в `misc.z/w`).
+    ///
+    /// Тест держит оба инварианта сразу: каждая часть — тело (`>= MIN_TETS`,
+    /// объём > 0), сумма объёмов частей = объёму родителя ±2 % (масса).
+    #[test]
+    fn crack_never_produces_massless_shards() {
+        /* Плита сцены: куб уровня 8, как `scene_plate`. */
+        let plate = TetBody::cube([0.0, 0.0, 0.0], 8, 1);
+        let parent_vol = plate.volume();
+        let c = plate.world_centroid();
+        let focus = [c[0] as f32, c[1] as f32, c[2] as f32];
+        let mut splits = 0usize;
+        for (i, energy) in [900.0f32, 1600.0, 2400.0].into_iter().enumerate() {
+            let n = (2.0 + energy / 700.0) as usize;
+            let pts = plate.shatter_pts(n, 0x51ED_2A17 ^ (i as u64 + 1), focus);
+            let mut bakes = plate.shatter_bakes(&pts);
+            let mut from_parts = vec![false; bakes.len()];
+            let mut own_label: Vec<Option<u32>> = vec![None; bakes.len()];
+            fold_overflow(
+                plate.sdf(),
+                &mut bakes,
+                &mut from_parts,
+                &mut own_label,
+                16,
+                MIN_TETS,
+            );
+            /* Объём родителя не размазан и не потерян — ни до, ни после
+             * свёртки огрызков. */
+            let vol: f64 = bakes.iter().map(|b| b.volume as f64).sum();
+            assert!(
+                (vol - parent_vol).abs() <= parent_vol * 0.02,
+                "энергия {energy}: объём частей {vol:.4} против {parent_vol:.4}"
+            );
+            if bakes.len() < 2 {
+                continue;
+            }
+            for (k, b) in bakes.iter().enumerate() {
+                assert!(
+                    b.volume > 0.0,
+                    "энергия {energy}: часть {k} с нулевым объёмом (масса 0)"
+                );
+                assert!(
+                    b.tets.len() >= MIN_TETS,
+                    "энергия {energy}: часть {k} из {} тетов (< MIN_TETS {MIN_TETS})",
+                    b.tets.len()
+                );
+                let mass = DENSITY * b.volume as f64;
+                assert!(mass > 0.0, "энергия {energy}: часть {k} без массы");
+            }
+            splits += 1;
+        }
+        assert!(splits >= 2, "ни один раскал не дал ≥2 частей — тест ничего не проверил");
     }
 
     #[test]
