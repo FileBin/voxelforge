@@ -694,8 +694,9 @@ const PIPE_BUFNS: [u32; 48] = [
     5, 6, 5,
     /* static_emit: + sdf_desc/sdf_vals (глубина — с изоповерхности поля) */
     8, 2, 2,
-    /* ccd: + таблица областей текстуры; marching_tets: + она же */
-    12, 8, 5, 6, 8, 7, 2, 1, 4,
+    /* ccd: + таблица областей текстуры + буфер сдвига депенетрации (binding 8);
+     * marching_tets: + таблица областей */
+    12, 9, 5, 6, 8, 7, 2, 1, 4,
     /* sdf_tex_probe — проба режимов текстуры */
     5, 3,
     /* nan_scan: тела + список контактов + счётчики + отчёт */
@@ -4170,6 +4171,7 @@ impl GpuSim {
                     self.ccd_claim,
                     self.sdf_regs,
                     self.ccd_dbg,
+                    self.dep_shift,
                 ],
                 push: push_ccd,
                 groups: [self.n as u32, 1, 1],
