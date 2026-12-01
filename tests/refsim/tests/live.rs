@@ -259,6 +259,50 @@ fn fast_bullet_does_not_pass_through() {
     assert!(w.cracks >= 1, "быстрый снаряд прошёл сквозь плиту");
 }
 
+/// ОДИН подшаг на такт (живой `substeps=1`), снаряд 60 м/с в плиту.
+///
+/// Регрессия, найденная на сцене `fast` (`probe_pen_scenes`): при
+/// `substeps=1` тело 60 м/с проходило сквозь плиту, тогда как 26/120/240 —
+/// нет. Причина была не в точности решателя, а в CCD: нормаль из поля бралась
+/// со ЗНАКОМ навстречу (вне блока поля `lo - n` даёт направление В блок), а
+/// «санитарная» подмена на линию центров косила её на atan(dy/|c2c|) — при
+/// 1 м до цели это 7°, и импульс гасил лишь 78 % скорости. Остаток 13 м/с
+/// уносил тело внутрь плиты. Тест держит и то, и другое: пролёта нет, а
+/// перекрытие по полям ≤ 5 см.
+#[test]
+fn one_substep_fast_bullet_does_not_pass_through() {
+    let Some(mut w) = world("one_substep_fast_bullet_does_not_pass_through") else {
+        return;
+    };
+    w.set_fracture(false);
+    let dt = 1.0f32 / 20.0;
+    for _ in 0..6 {
+        w.step(dt, 1, 18);
+    }
+    let p = w.bodies[0].pos;
+    let plate_x = p[0];
+    assert!(w.shoot([p[0] - 4.0, p[1] + 0.15, p[2]], [1.0, 0.0, 0.0], 60.0));
+    let bullet = (0..w.bodies.len())
+        .filter(|&i| w.bodies[i].alive && w.bodies[i].sdf.is_some())
+        .next_back()
+        .expect("снаряд не попал в мир");
+    let mut worst = 0.0f32;
+    for _ in 0..8 {
+        w.step(dt, 1, 18);
+        // пролёт: снаряд ушёл за плиту на метр — так его видит проба `fast`
+        assert!(
+            w.bodies[bullet].pos[0] <= plate_x + 1.0,
+            "снаряд 60 м/с прошёл сквозь плиту при substeps=1: x = {:+.3}",
+            w.bodies[bullet].pos[0]
+        );
+        worst = worst.max(penetration(&w, 0, bullet));
+    }
+    assert!(
+        worst <= 0.05,
+        "перекрытие снаряда с плитой {worst:.4} м > 5 см при substeps=1"
+    );
+}
+
 #[test]
 fn fragments_settle_without_jitter() {
     let Some(mut w) = world("fragments_settle_without_jitter") else {

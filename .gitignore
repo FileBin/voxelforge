@@ -8,6 +8,11 @@ spv/
 
 # Логи отладки и вывод прогонов — не в репозиторий
 *.log
+logs/
+
+# Каталоги SPIR-V для A/B по шейдерам (рабочие, сборка — `nix build .#spirv`)
+shaders/spv-base/
+shaders/spv-new/
 output.*
 dmesg.*
 out/

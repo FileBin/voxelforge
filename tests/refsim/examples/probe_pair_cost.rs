@@ -326,19 +326,30 @@ fn main() {
                 (vmax, ymin, rows)
             };
             let mut s20: Option<Vec<[f32; 6]>> = None;
-            let (mut dv40, mut drift) = (0.0f32, 0.0f32);
+            let mut s100: Option<Vec<[f32; 6]>> = None;
+            let (mut dv40, mut drift, mut drift_late, mut dv_late) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let mut drift_body = usize::MAX;
             for t in 0..200 {
                 let t0 = Instant::now();
                 w.step(DT, substeps, ITERS);
                 tk.push(t0.elapsed().as_secs_f32() * 1e3);
+                if env("PROBE_DBG").is_some() && t % 5 == 0 {
+                    let (vm, ym, _) = snap_at(&mut w);
+                    let cs = w.gpu.read_contacts();
+                    let nc: usize = cs.iter().map(|v| v.len()).sum();
+                    println!("PC| такт {t:3}: |v|max {vm:.4} · min y {ym:+.4} · контактов {nc}");
+                }
                 ccd += w.last_ccd as usize;
-                if t == 19 || t == 39 || t == 199 {
+                if t == 19 || t == 39 || t == 99 || t == 199 {
                     let (vmax, ymin, rows) = snap_at(&mut w);
                     min_y = min_y.min(ymin);
                     match t {
                         19 => {
                             v20 = vmax as f64;
                             s20 = Some(rows);
+                        }
+                        99 => {
+                            s100 = Some(rows.clone());
                         }
                         39 => {
                             v40 = vmax as f64;
@@ -358,13 +369,25 @@ fn main() {
                         }
                         _ => {
                             v200 = vmax as f64;
-                            if let Some(a) = &s20 {
-                                for (k, r) in rows.iter().enumerate() {
-                                    if k >= a.len() {
-                                        break;
+                            for (src, out) in [(&s20, &mut drift), (&s100, &mut drift_late)] {
+                                if let Some(a) = src {
+                                    for (k, r) in rows.iter().enumerate() {
+                                        if k >= a.len() {
+                                            break;
+                                        }
+                                        let d = [r[0] - a[k][0], r[1] - a[k][1], r[2] - a[k][2]];
+                                        let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                                        if std::ptr::eq(src as *const _, &s100 as *const _) {
+                                            let e = [r[3] - a[k][3], r[4] - a[k][4], r[5] - a[k][5]];
+                                            dv_late = dv_late.max((e[0]*e[0]+e[1]*e[1]+e[2]*e[2]).sqrt());
+                                        }
+                                        if dist > *out {
+                                            *out = dist;
+                                            if std::ptr::eq(src as *const _, &s20 as *const _) {
+                                                drift_body = k;
+                                            }
+                                        }
                                     }
-                                    let d = [r[0] - a[k][0], r[1] - a[k][1], r[2] - a[k][2]];
-                                    drift = drift.max((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
                                 }
                             }
                         }
@@ -374,7 +397,7 @@ fn main() {
             w.gpu.wait_idle();
             let mut tkm = tk.clone();
             println!(
-                "PC| самоколется ли куча: трещин {} за 200 тактов · тел {a0} → {} · |v|max такт 20 = {v20:.4} · 40 = {v40:.4} · 200 = {v200:.4} м/с · max|Δv| 20→40 = {dv40:.4} м/с · дрейф 20→200 = {drift:.4} м · min y {min_y:.3} · ccd {ccd} · такт мс {:.1}",
+                "PC| самоколется ли куча: трещин {} за 200 тактов · тел {a0} → {} · |v|max такт 20 = {v20:.4} · 40 = {v40:.4} · 200 = {v200:.4} м/с · max|Δv| 20→40 = {dv40:.4} м/с · дрейф 20→200 = {drift:.4} м (тело #{drift_body}) · 100→200 = {drift_late:.4} м · max|Δv| 100→200 = {dv_late:.4} · min y {min_y:.3} · ccd {ccd} · такт мс {:.1}",
                 w.cracks - cracks0,
                 alive(&w),
                 median(&mut tkm)

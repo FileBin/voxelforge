@@ -150,6 +150,31 @@ fn digest(w: &Live) -> (usize, i64, i64) {
     (n, pen, nn)
 }
 
+fn texparity(w: &mut Live, tag: &str) {
+    w.gpu.wait_idle();
+    let (mut slots, mut bad) = (0usize, 0usize);
+    let mut worst = 0.0f32;
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].alive {
+            continue;
+        }
+        if let Some((n, mx, frac, mv)) = w.gpu.sdf_tex_node_parity(i, 4000, 0x1234 + i as u32, false) {
+            if n > 0 {
+                slots += 1;
+                if frac > 0.0 {
+                    bad += 1;
+                    worst = worst.max(frac);
+                }
+                println!(
+                    "TP| [{tag}] слот {i} (id {}) · точек {n} · max|Δ| {mx:e} · несовпадений {frac:e} · max|v| {mv:.2}",
+                    w.bodies[i].id
+                );
+            }
+        }
+    }
+    println!("TP| [{tag}] итог: слотов {slots} · с расхождением {bad} · худшая доля {worst:e}");
+}
+
 fn main() {
     let sh = find_shaders(None).unwrap();
     let scene = env("PROBE_SCENE").unwrap_or_else(|| "impact".into());
@@ -214,7 +239,27 @@ fn main() {
     /* Снимок для `PROBE_FREEZE`: сюда же прибиваются все тела каждый такт. */
     let frozen = w.gpu.read_bodies();
 
+    /* VF_BLOCKCHECK=1 — сверка карты минимумов с содержимым полей (хостом):
+     * слово блока обязано быть минимумом значений его узлов. Расхождение =
+     * потерянный контакт (перебор пропустит блок, где значение ниже). */
+    if env("VF_BLOCKCHECK").is_some() {
+        let (s, b, bad, worst) = w.gpu.check_block_maps(64);
+        println!(
+            "SC| карта минимумов: слотов {s} · блоков {b} · расхождений {bad} · худшее {worst:.4} узла"
+        );
+    }
+
     let mut ms: Vec<f32> = Vec::new();
+    /* ДИАГНОСТИКА (PROBE_TEXPARITY=1): образ поля против SSBO НА ЖИВОЙ СЦЕНЕ.
+     * В тесте паритета поля заливаются хостом (`upload_sdf`); здесь часть полей
+     * запёк `shard_field.comp` и залита в образ копией из SSBO — то есть
+     * проверяется ровно тот путь, которым живёт раскол. Печатается max|Δ| и
+     * доля несовпадений битов по слотам. Гоняется ДВА раза: после сборки сцены
+     * и после тактов (расколы в такте тоже перезаливают области). */
+    if env("PROBE_TEXPARITY").is_some() {
+        texparity(&mut w, "до");
+    }
+
     let mut wide: Vec<f32> = Vec::new();
     let mut tks: Vec<f32> = Vec::new();
     let mut pairs: Vec<f32> = Vec::new();
@@ -258,6 +303,9 @@ fn main() {
             b[ball_slot].pos_r[0],
             b[ball_slot].vel_m[0]
         );
+    }
+    if env("PROBE_TEXPARITY").is_some() {
+        texparity(&mut w, "после");
     }
     let stat = |v: &mut Vec<f32>, name: &str| {
         if v.is_empty() {

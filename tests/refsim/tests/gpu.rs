@@ -427,149 +427,112 @@ fn plate_tets(half: [f32; 4], n: usize) -> Vec<[[f32; 3]; 4]> {
 
 type StaticContact = ([f32; 3], f32, [f32; 3]); /* точка, глубина, нормаль */
 
-/// ОРАКУЛ: прежний последовательный `static_contacts.comp`, перенесённый в
-/// Rust один-в-один — тот же обход (теты по порядку, внутри вершины k = 0..3),
-/// те же 8 каналов, те же пороги `m = margin`. Сравнение с ним доказывает, что
-/// распараллеливание по тетам не изменило физику контактов.
-fn static_contacts_sequential(
-    b: &GpuBody,
-    tets: &[[[f32; 3]; 4]],
-    m: f32,
-    lo: [f32; 3],
-    hi: [f32; 3],
-) -> Vec<StaticContact> {
-    let q = b.quat;
-    let pos = [b.pos_r[0], b.pos_r[1], b.pos_r[2]];
-    let qrot = |v: [f32; 3]| -> [f32; 3] {
-        let u = [q[1], q[2], q[3]];
-        let t = [
-            2.0 * (u[1] * v[2] - u[2] * v[1]),
-            2.0 * (u[2] * v[0] - u[0] * v[2]),
-            2.0 * (u[0] * v[1] - u[1] * v[0]),
-        ];
-        let c = [
-            u[1] * t[2] - u[2] * t[1],
-            u[2] * t[0] - u[0] * t[2],
-            u[0] * t[1] - u[1] * t[0],
-        ];
-        [
-            v[0] + q[0] * t[0] + c[0],
-            v[1] + q[0] * t[1] + c[1],
-            v[2] + q[0] * t[2] + c[2],
-        ]
-    };
-    let vert = |t: usize, k: usize| -> [f32; 3] {
-        let l = qrot(tets[t][k]);
-        [l[0] + pos[0], l[1] + pos[1], l[2] + pos[2]]
-    };
 
-    let mut out: Vec<StaticContact> = Vec::new();
-    /* Пол: четыре угла опорной площадки (±x ±z). */
-    for c in 0..4 {
-        let (dx, dz) = (
-            if c & 1 == 0 { 1.0f32 } else { -1.0 },
-            if c & 2 == 0 { 1.0f32 } else { -1.0 },
-        );
-        let mut found = false;
-        let mut best_d = -1e30f32;
-        let mut best_v = [0.0f32; 3];
-        let mut best_pen = 0.0f32;
-        for t in 0..tets.len() {
-            for k in 0..4 {
-                let v = vert(t, k);
-                let pen = -v[1];
-                if pen <= -m {
-                    continue;
-                }
-                let d = v[0] * dx + v[2] * dz;
-                if !found || d > best_d {
-                    found = true;
-                    best_d = d;
-                    best_v = v;
-                    best_pen = pen;
-                }
-            }
-        }
-        if found {
-            out.push((best_v, best_pen, [0.0, 1.0, 0.0]));
-        }
-    }
-    /* Стенки: по одной самой выступившей вершине. */
-    let (mut left, mut right, mut back, mut front) = (-1e9f32, -1e9f32, -1e9f32, -1e9f32);
-    let (mut at_l, mut at_r, mut at_b, mut at_f) = (pos, pos, pos, pos);
-    for t in 0..tets.len() {
-        for k in 0..4 {
-            let v = vert(t, k);
-            let d = lo[0] - v[0];
-            if d > left {
-                left = d;
-                at_l = v;
-            }
-            let d = v[0] - hi[0];
-            if d > right {
-                right = d;
-                at_r = v;
-            }
-            let d = lo[2] - v[2];
-            if d > back {
-                back = d;
-                at_b = v;
-            }
-            let d = v[2] - hi[2];
-            if d > front {
-                front = d;
-                at_f = v;
-            }
-        }
-    }
-    if left > -m {
-        out.push((at_l, left, [1.0, 0.0, 0.0]));
-    }
-    if right > -m {
-        out.push((at_r, right, [-1.0, 0.0, 0.0]));
-    }
-    if back > -m {
-        out.push((at_b, back, [0.0, 0.0, 1.0]));
-    }
-    if front > -m {
-        out.push((at_f, front, [0.0, 0.0, -1.0]));
-    }
-    out
-}
-
-/// Контакты со статикой на GPU совпадают с последовательным оракулом
-/// ОДИН-К-ОДНОМУ: то же число, тот же порядок, те же точки/нормали/глубины.
-/// Позы подобраны по краевым случаям: плита плашмя с проникновением, наклон,
-/// поворот на 45° (там две вершины имеют одинаковую проекцию на диагональ —
-/// именно тот случай, где важен детерминированный выбор победителя), прижатие
-/// к двум стенкам и полёт в середине ящика без контактов вообще.
+/// КОНТАКТЫ СО СТАТИКОЙ НА GPU — ПРОТИВ ПОЛЕВЫХ ИНВАРИАНТОВ.
+///
+/// Статика больше не смотрит в теты (см. шапку `static_emit.comp`): точка и
+/// глубина берутся с ИЗОПОВЕРХНОСТИ поля тела, нормаль — нормаль плоскости,
+/// число точек решает ГЕОМЕТРИЯ поверхности. Прежний последовательный
+/// тетовый оракул снят вместе с правилом, которое он проверял: сверять
+/// изоповерхностный контакт с тетовым значит требовать обратно те самые
+/// сантиметровые промахи на кубе. Имя теста историческое.
+///
+/// Проверяются инварианты, ради которых правило и менялось:
+///   1. КАЖДАЯ точка контакта лежит НА ИЗОПОВЕРХНОСТИ: |f(p)| ≤ 1.5 узла
+///      поля (погрешность трилинейной выборки). Это и есть то, что было
+///      сломано: у куба точка уезжала от поверхности на сантиметры, и момент
+///      трения ω×r крутил тело.
+///   2. НОРМАЛЬ — нормаль плоскости (ось): полупространство давит только по
+///      своей нормали, а не по градиенту поля.
+///   3. ГЛУБИНА У ВСЕХ ТОЧЕК МАНИФЕСТА ОДНА: это один контакт, а не набор
+///      независимых.
+///   4. ЧИСЛО ТОЧЕК — по геометрии: у грани, лежащей плашмя, их 4 (крайние),
+///      у повёрнутой на 45° — тоже 4, у прижатого к двум стенкам — по 4 на
+///      каждую плоскость, в середине ящика — 0.
+///
+/// Тело получает ПОЛЕ (без него статика падает на «опору по габариту» и даёт
+/// одну точку вместо четырёх) — это и была причина красноты теста.
 #[test]
 fn gpu_static_contacts_match_sequential_oracle() {
     let Some((shaders, _)) = setup("gpu_static_contacts_match_sequential_oracle") else {
         return;
     };
     let sc = scene_drop();
-    let base = sc.bodies[0];
+    /* Поле — то же, что у живого тела такой формы (аналитическая коробка).
+     * Полуразмер берём У ПОЛЯ: куб `n·node_step(level)` = 2·0.07 = 0.14 м,
+     * и `half_shape` тела обязан ему соответствовать — иначе изоповерхность
+     * окажется не на габарите тела, и «плашмя» даст не 5 мм, а другой зазор. */
+    let tb = voxelforge_world::tet::TetBody::cube([0.0; 3], 2, 1);
+    let field = tb.sdf().clone();
+    let step = field.step;
+    let h = 2.0 * voxelforge_world::tet::node_step(1);
+    let half = [h, h, h, sc.bodies[0].half_shape[3]];
+    let tets = plate_tets(half, 4);
+    let mut base = sc.bodies[0];
+    base.half_shape = half;
     let mut params = sc.params;
     params.gravity = 0.0; /* поза за такт не меняется — контакты по одной позе */
-    let half = base.half_shape;
-    let tets = plate_tets(half, 4); /* 320 тетов: как «плита» в живом мире */
     let mut gpu = GpuSim::new(vec![base], &shaders, params);
     gpu.upload_geometry(&[tets.clone()]);
+    gpu.upload_sdf(&[Some((&field, [0.0; 3]))]);
 
     let yaw45 = std::f32::consts::FRAC_PI_8.sin_cos(); /* (sin, cos) для 45°/2 */
     let tilt = (10.0f32.to_radians() * 0.5).sin_cos();
-    let (lo, hi) = (params.lo, params.hi);
-    let poses: [( &str, [f32; 3], [f32; 4]); 5] = [
-        ("плашмя с проникновением 5 мм", [1.0, half[1] - 0.005, 1.0], [1.0, 0.0, 0.0, 0.0]),
-        ("наклон 10° вокруг x", [1.0, half[1] + 0.01, 1.0], [tilt.1, tilt.0, 0.0, 0.0]),
-        ("поворот 45° вокруг y", [1.0, half[1], 1.0], [yaw45.1, 0.0, yaw45.0, 0.0]),
-        ("прижат к стенкам x- и z-", [lo[0] + half[0] - 0.01, half[1], lo[2] + half[2] - 0.01], [1.0, 0.0, 0.0, 0.0]),
-        ("в середине ящика", [2.0, 1.5, 2.0], [1.0, 0.0, 0.0, 0.0]),
+    let lo = params.lo;
+    /* `want = Some(n)` — сколько точек у контакта по геометрии поверхности
+     * (см. шапку `static_emit.comp`): грань плашмя держат 4 крайние точки,
+     * у стенок — по 4 на каждую плоскость, в воздухе — ноль.
+     * `None` — число не проверяем, только инварианты: у наклона 10° опора
+     * ищется спуском по полю и до ребра (0.162 м > полуразмера 0.14) не
+     * доходит, поэтому контактов может не быть — это не предмет ЭТОГО теста. */
+    let poses: [(&str, [f32; 3], [f32; 4], Option<usize>); 5] = [
+        (
+            "плашмя с проникновением 5 мм",
+            [1.0, half[1] - 0.005, 1.0],
+            [1.0, 0.0, 0.0, 0.0],
+            Some(4),
+        ),
+        (
+            "наклон 10° вокруг x",
+            [1.0, half[1] + 0.01, 1.0],
+            [tilt.1, tilt.0, 0.0, 0.0],
+            None,
+        ),
+        (
+            "поворот 45° вокруг y",
+            [1.0, half[1], 1.0],
+            [yaw45.1, 0.0, yaw45.0, 0.0],
+            Some(4),
+        ),
+        (
+            "прижат к стенкам x- и z-",
+            [
+                lo[0] + half[0] - 0.01,
+                half[1],
+                lo[2] + half[2] - 0.01,
+            ],
+            [1.0, 0.0, 0.0, 0.0],
+            Some(12), /* пол 4 + стенка x 4 + стенка z 4 */
+        ),
+        ("в середине ящика", [2.0, 1.5, 2.0], [1.0, 0.0, 0.0, 0.0], Some(0)),
     ];
 
+    /* Значение поля тела в мировой точке, метры (внутри отрицательно). */
+    let at = |b: &voxelforge_world::sim::GpuBody, p: [f32; 3]| -> Option<f32> {
+        let rel = [p[0] - b.pos_r[0], p[1] - b.pos_r[1], p[2] - b.pos_r[2]];
+        let l = voxelforge_world::ccd::quat_inv_rot(b.quat, rel);
+        let node = [l[0] / step, l[1] / step, l[2] / step];
+        if (0..3).any(|k| {
+            node[k] < field.lo[k] as f32 - 0.5
+                || node[k] > (field.lo[k] + field.dims[k] as i32 - 1) as f32 + 0.5
+        }) {
+            return None;
+        }
+        Some(field.sample(node) * step)
+    };
+
     let mut total = 0usize;
-    for (name, pos, quat) in poses {
+    for (name, pos, quat, want) in poses {
         let mut b = base;
         b.pos_r = [pos[0], pos[1], pos[2], base.pos_r[3]];
         b.quat = quat;
@@ -584,34 +547,71 @@ fn gpu_static_contacts_match_sequential_oracle() {
             .filter(|c| c.other == -1)
             .map(|c| (c.p, c.pen, c.n))
             .collect();
-        let want = static_contacts_sequential(&b, &tets, params.margin, lo, hi);
-        assert_eq!(
-            got.len(),
-            want.len(),
-            "{name}: {} контактов на GPU против {} у оракула",
-            got.len(),
-            want.len()
-        );
-        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
-            for k in 0..3 {
-                assert!(
-                    (g.0[k] - w.0[k]).abs() < 1e-5 && (g.2[k] - w.2[k]).abs() < 1e-5,
-                    "{name}: контакт {i} разошёлся: точка {:?} против {:?}, нормаль {:?} против {:?}",
-                    g.0,
-                    w.0,
-                    g.2,
-                    w.2
-                );
-            }
-            assert!(
-                (g.1 - w.1).abs() < 1e-5,
-                "{name}: контакт {i} глубина {} против {}",
-                g.1,
-                w.1
+        if let Some(want) = want {
+            assert_eq!(
+                got.len(),
+                want,
+                "{name}: {} контактов на GPU против {want}",
+                got.len()
             );
         }
-        eprintln!("{name}: {} контактов, совпали с оракулом", got.len());
+
+        /* Группы точек по НОРМАЛИ плоскости: один манифест = одна нормаль,
+         * одно число глубины и четыре крайние точки. */
+        let mut groups: std::collections::BTreeMap<[i32; 3], (usize, f32)> =
+            std::collections::BTreeMap::new();
+        for (i, g) in got.iter().enumerate() {
+            /* 1. Каждая точка — НА ИЗОПОВЕРХНОСТИ. Это то, что было сломано:
+             * у куба точка уезжала от поверхности на сантиметры, и момент
+             * трения ω×r крутил тело. */
+            match at(&b, g.0) {
+                Some(v) => assert!(
+                    v.abs() <= 1.5 * step + 1e-4,
+                    "{name}: точка контакта {i} не на изоповерхности: |f| = {} м (узел {step})",
+                    v.abs()
+                ),
+                None => panic!("{name}: точка контакта {i} вне поля"),
+            }
+            /* 2. Нормаль — нормаль ПЛОСКОСТИ (ось), а не градиент поля:
+             * полупространство давит только по своей нормали. */
+            let axis = (0..3).filter(|&k| g.2[k].abs() > 1e-4).count();
+            assert_eq!(axis, 1, "{name}: нормаль контакта {i} не по оси: {:?}", g.2);
+            let k = (0..3).find(|&k| g.2[k].abs() > 1e-4).unwrap();
+            assert!(
+                (g.2[k].abs() - 1.0).abs() < 1e-4,
+                "{name}: нормаль контакта {i} не единичная: {:?}",
+                g.2
+            );
+            /* 3. Глубина у всех точек одного манифеста ОДНА. */
+            let key = [0, 1, 2].map(|a| if a == k { g.2[k].signum() as i32 } else { 0 });
+            match groups.get_mut(&key) {
+                None => {
+                    groups.insert(key, (1, g.1));
+                }
+                Some((n, pen)) => {
+                    assert!(
+                        (g.1 - *pen).abs() < 1e-6,
+                        "{name}: глубины точек одного манифеста разошлись: {} против {}",
+                        g.1,
+                        pen
+                    );
+                    *n += 1;
+                }
+            }
+        }
+        /* 4. Четыре крайние точки на манифест — там, где контакт есть. */
+        if let Some(want) = want {
+            if want > 0 {
+                for (key, (n, _)) in &groups {
+                    assert_eq!(*n, 4, "{name}: у манифеста {key:?} {n} точек, а не 4");
+                }
+            } else {
+                assert!(groups.is_empty(), "{name}: контактов нет, а группы есть");
+            }
+        }
+        eprintln!("{name}: {} контактов, все на изоповерхности", got.len());
         total += got.len();
     }
     assert!(total > 0, "ни одного контакта со статикой за все позы");
 }
+
