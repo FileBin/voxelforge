@@ -51,6 +51,8 @@ struct VfInput {
     key_t: i32,
     key_f: i32,
     key_f3: i32,
+    /// F5 — снимок сцены в файл (порядок полей обязан совпадать с `vf_input` в C).
+    key_f5: i32,
     key_w: i32,
     key_a: i32,
     key_s: i32,
@@ -163,6 +165,10 @@ unsafe extern "C" {
     /// Мигание мешей: сколько тел в кадре и сколько нарисовано (F3). NULL —
     /// строку не рисовать. Числа за прошедшее окно, копируются внутрь окна.
     fn vf_view_mesh_stats(v: *mut c_void, s: *const VfMeshStats);
+    /// СТРОКА-ОБЪЯВЛЕНИЕ в оверлее F3 на `ttl_ms`: «снимок: путь». Нужна для F5:
+    /// путь печатается в консоль и три секунды висит на экране. line == NULL —
+    /// убрать. Копируется внутрь окна (указатель живёт только на время вызова).
+    fn vf_view_notice(v: *mut c_void, line: *const c_char, ttl_ms: u32);
 }
 
 // ---------------------------------------------------------------- матрицы
@@ -577,6 +583,13 @@ enum Cmd {
     MeshMarched(u64, u64),
     /// Выйти из потока. `Live` уничтожается в нём — девайс умирает ПОСЛЕ окна.
     Quit,
+    /// СНИМОК СЦЕНЫ (F5) в каталог: снимает ПОТОК ТАКТА — у него `Live` и
+    /// валидное состояние между тактами. Ответ несёт путь и счётчики: главный
+    /// поток только печатает его и показывает в F3.
+    Snapshot(
+        std::path::PathBuf,
+        std::sync::mpsc::Sender<Result<(std::path::PathBuf, usize, usize), String>>,
+    ),
 }
 
 struct SnapOut {
@@ -672,6 +685,27 @@ fn pose_hash(bodies: &[BSnap], value: u64, alpha: f32) -> u64 {
         }
     }
     h
+}
+
+/// Печать и строка F3 для снимка сцены: путь, тела, теты. Ошибка — тоже в
+/// консоль и в F3 (красной строки нет: шрифт растровый, тревога — префиксом).
+fn announce_snapshot(
+    view: *mut c_void,
+    res: Result<(std::path::PathBuf, usize, usize), String>,
+) {
+    let line = match res {
+        Ok((p, n, tets)) => {
+            println!("[snapshot] файл: {} · тел {} · тетов {}", p.display(), n, tets);
+            format!("snapshot: {}", p.display())
+        }
+        Err(e) => {
+            eprintln!("[snapshot] ошибка: {e}");
+            format!("snapshot FAILED: {e}")
+        }
+    };
+    if let Ok(c) = CString::new(line) {
+        unsafe { vf_view_notice(view, c.as_ptr(), 3000) };
+    }
 }
 
 fn kind_code(k: voxelforge_world::live::Kind) -> u8 {
@@ -843,6 +877,12 @@ impl Sim {
                             let _ = ack_tx.send(());
                         }
                         Cmd::Quit => return,
+                        Cmd::Snapshot(dir, reply) => {
+                            /* Такт между step'ами: буфер устройства закрыт
+                             * предыдущим тактом, позы — ровно те, что показаны.
+                             * Ожидание внутри снимка (`wait_idle`) безопасно. */
+                            let _ = reply.send(live.write_snapshot_dir(&dir));
+                        }
                     }
                 }
                 if paused {
@@ -1024,6 +1064,22 @@ impl Sim {
             }
         });
         Ok(Sim::Thread { shared, tx, ack, join: Some(join) })
+    }
+
+    /// Снимок сцены (F5 / `VF_SNAPSHOT_AT`). В потоковом режиме снимает поток
+    /// такта — у него `Live`; ответ ждём, потому что это действие пользователя,
+    /// а не кадр, и путь нужен для печати и для строки F3.
+    fn snapshot(&mut self, dir: &std::path::Path) -> Result<(std::path::PathBuf, usize, usize), String> {
+        match self {
+            Sim::Direct(l, _) => l.write_snapshot_dir(dir),
+            Sim::Thread { tx, .. } => {
+                let (rtx, rrx) = std::sync::mpsc::channel();
+                tx.send(Cmd::Snapshot(dir.to_path_buf(), rtx))
+                    .map_err(|_| "поток такта не принял команду снимка".to_string())?;
+                rrx.recv_timeout(std::time::Duration::from_secs(10))
+                    .map_err(|_| "поток такта не ответил на снимок за 10 с".to_string())?
+            }
+        }
     }
 
     fn shoot(&mut self, from: [f64; 3], dir: [f64; 3], speed: f64) {
@@ -1362,9 +1418,16 @@ fn main() {
     /* Подшаги и итерации — ОДНИ на весь мир (`live::DEFAULT_SUBSTEPS` /
      * `DEFAULT_ITERATIONS`), см. комментарий у константы: почему 8 и чем
      * платим. Флаги --substeps/--iterations переопределяют для опытов. */
-    let mut substeps_arg: u32 = voxelforge_world::live::DEFAULT_SUBSTEPS;
-    let mut iterations_arg: u32 = voxelforge_world::live::DEFAULT_ITERATIONS;
+    let mut substeps_arg: Option<u32> = None;
+    let mut iterations_arg: Option<u32> = None;
     let mut shots: Vec<u64> = Vec::new();
+    /* --load <файл> — поднять мир из снимка сцены (то же в VF_LOAD). Путь
+     * запоминаем здесь, а восстанавливаем ПОСЛЕ создания мира: устройство и
+     * окно создаются как обычно, меняется только состояние мира. */
+    let mut load_path: Option<std::path::PathBuf> = std::env::var("VF_LOAD")
+        .ok()
+        .filter(|v| !v.is_empty() && v != "0")
+        .map(Into::into);
     /* РУЧНОЙ ТЕСТ (обязательный шаг приёмки): N выстрелов в СЛУЧАЙНЫЕ кадры из
      * СЛУЧАЙНЫХ точек. Ровно половина летит в куб, половина — в полностью
      * случайном направлении (мимо). Сид печатается, поэтому прогон повторяем. */
@@ -1388,8 +1451,9 @@ fn main() {
             "--tick" => tick_arg = it.next().and_then(|v| v.parse::<f32>().ok()),
             "--no-sleep" => sleep_on = false,
             "--no-fracture" => fracture_on = false,
-            "--substeps" => substeps_arg = it.next().and_then(|v| v.parse().ok()).unwrap_or(voxelforge_world::live::DEFAULT_SUBSTEPS),
-            "--iterations" => iterations_arg = it.next().and_then(|v| v.parse().ok()).unwrap_or(voxelforge_world::live::DEFAULT_ITERATIONS),
+            "--substeps" => substeps_arg = it.next().and_then(|v| v.parse().ok()),
+            "--iterations" => iterations_arg = it.next().and_then(|v| v.parse().ok()),
+            "--load" => load_path = it.next().map(Into::into),
             "--tets" => tets_at_start = true,
             "--fill" => {
                 fill_bodies = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -1407,7 +1471,7 @@ fn main() {
                     .collect()
             }
             other => {
-                eprintln!("неизвестный аргумент {other}\n  --shaders DIR --frames N --shots 10,40 [--no-sleep] [--no-fracture] [--substeps N] [--iterations N]");
+                eprintln!("неизвестный аргумент {other}\n  --shaders DIR --frames N --shots 10,40 [--load FILE] [--no-sleep] [--no-fracture] [--substeps N] [--iterations N]");
                 std::process::exit(2);
             }
         }
@@ -1419,7 +1483,81 @@ fn main() {
 
     // Мир (и вместе с ним девайс Vulkan) создаётся ДО окна: окно рендерит на
     // том же девайсе, иначе буферы тел физически недоступны графике.
+    /* ---- ЗАГРУЗКА СНИМКА: файл читаем ДО мира ---- */
+    /* Битый или чужой файл — сообщение и выход, без паники и без создания
+     * устройства: файл приносит человек, и он не обязан быть валидным. */
+    let loaded: Option<(std::path::PathBuf, voxelforge_world::snapshot::Scene)> =
+        match load_path.clone() {
+            None => None,
+            Some(p) => {
+                let text = match std::fs::read_to_string(&p) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("[load] не прочитать {}: {e}", p.display());
+                        std::process::exit(2);
+                    }
+                };
+                match voxelforge_world::snapshot::Scene::from_json(&text) {
+                    Ok(s) => Some((p, s)),
+                    Err(e) => {
+                        eprintln!("[load] {}: {e}", p.display());
+                        std::process::exit(2);
+                    }
+                }
+            }
+        };
+
     let mut live = Live::new_windowed(&shaders);
+
+    /* Мир уже создан (девайс, окно, буферы — как обычно): меняется только его
+     * состояние. */
+    if let Some((p, sc)) = &loaded {
+        let tets: usize = sc.bodies.iter().map(|b| b.tets.len()).sum();
+        if let Err(e) = live.restore_snapshot(sc) {
+            eprintln!("[load] {}: {e}", p.display());
+            std::process::exit(2);
+        }
+        /* Подшаги/итерации/шаг такта — из файла, если не заданы флагом: мир
+         * обязан продолжиться тем же солвером, а не дефолтом бинаря. */
+        if substeps_arg.is_none() {
+            substeps_arg = Some(sc.substeps);
+        }
+        if iterations_arg.is_none() {
+            iterations_arg = Some(sc.iterations);
+        }
+        if tick_arg.is_none() && sc.dt > 0.0 {
+            tick_arg = Some(1.0 / sc.dt);
+        }
+        println!(
+            "[load] снимок {} · такт {} · тел {} · тетов {} · слотов {} · подшагов {} · итераций {} · трещин {} · выстрелов {} · статики {} прим. · сборка {}",
+            p.display(),
+            sc.tick,
+            sc.bodies.len(),
+            tets,
+            sc.slots,
+            sc.substeps,
+            sc.iterations,
+            sc.cracks,
+            sc.counters.shots,
+            sc.statics.iter().map(|s| s.prims.len()).sum::<usize>(),
+            sc.build.label(),
+        );
+        /* Снимок снят ДРУГОЙ сборкой (та же версия снимка) — грузим, но
+         * предупреждаем двумя строками: своя сборка и сборка файла. */
+        if let Some(w) = sc.load_warning() {
+            println!("{w}");
+        }
+    }
+    let substeps_n = substeps_arg.unwrap_or(voxelforge_world::live::DEFAULT_SUBSTEPS);
+    let iterations_n = iterations_arg.unwrap_or(voxelforge_world::live::DEFAULT_ITERATIONS);
+    /* Снимок по номеру кадра для headless: `VF_SNAPSHOT_AT=30` — файл после
+     * 30 завершённых тактов (кадр 30 в скриптовом прогоне = 30 тактов). */
+    let snapshot_at: Option<u64> = std::env::var("VF_SNAPSHOT_AT")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let snapshot_dir = voxelforge_world::snapshot::snapshot_dir();
+    let mut snapshot_done = snapshot_at.is_none();
+    let mut snapshot_auto_path: Option<std::path::PathBuf> = None;
 
     /* ---- расписание случайных выстрелов (ручной тест) ---- */
     let mut shot_sched: Vec<(u64, [f64; 3], [f64; 3], f64, bool)> = Vec::new();
@@ -1486,6 +1624,16 @@ fn main() {
         shot_sched.sort_by_key(|s| s.0);
     }
     let mut shot_i = 0usize;
+    /* Точка прицела для скриптовых выстрелов (`--shots`): по умолчанию стреляем
+     * по камере, а с `VF_SHOT_TARGET="x,y,z"` — в точку. Нужно сверке
+     * продолжения: после --load камера смотрит на другое тело, и «выстрел по
+     * камере» ушёл бы в другую сторону (мерили бы камеру, а не физику). */
+    let shot_target: Option<[f64; 3]> = std::env::var("VF_SHOT_TARGET")
+        .ok()
+        .and_then(|q| {
+            let v: Vec<f64> = q.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() == 3).then(|| [v[0], v[1], v[2]])
+        });
     /* --fill N: набиваем мир осколками до старта окна. Нужно, чтобы проверка
      * «ёмкость больше 64» была видна в строке тел оверлея, а не только в пробе. */
     if fill_bodies > 0 {
@@ -1583,7 +1731,7 @@ fn main() {
     let mut sim = if !threaded {
         Sim::direct(live, tets_at_start, sleep_on, fracture_on)
     } else {
-        match Sim::threaded(live, tick, tets_at_start, sleep_on, fracture_on, substeps_arg, iterations_arg) {
+        match Sim::threaded(live, tick, tets_at_start, sleep_on, fracture_on, substeps_n, iterations_n) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("физика не запустилась: {e}");
@@ -1620,7 +1768,7 @@ fn main() {
     }
     let grid_id = unsafe { vf_view_add_lines(view, grid.as_ptr(), (grid.len() / 6) as u32) };
 
-    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, R сброс");
+    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, F5 снимок сцены, R сброс");
 
     let mut prev_lmb = 0;
     let mut pressed = false;
@@ -1830,13 +1978,37 @@ fn main() {
         }
         let eye = cam.pos;
         if shoot {
-            let dir = cam.forward();
-            let from = [
-                eye[0] as f64 + dir[0] as f64 * 0.6,
-                eye[1] as f64 + dir[1] as f64 * 0.6,
-                eye[2] as f64 + dir[2] as f64 * 0.6,
-            ];
-            sim.shoot(from, [dir[0] as f64, dir[1] as f64, dir[2] as f64], 26.0);
+            /* VF_SHOT_TARGET="x,y,z" — стрелять в ТОЧКУ, а не по камере. Нужно
+             * сверке снимка: камера после загрузки смотрит на ДРУГОЕ тело, и
+             * выстрел «по камере» уходит в другую сторону — тогда расхождение
+             * продолжения измеряло бы камеру, а не физику. */
+            let (from, dir) = match shot_target {
+                Some(t) => {
+                    let d = [t[0] - eye[0] as f64, t[1] - eye[1] as f64, t[2] - eye[2] as f64];
+                    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-9);
+                    let dir = [d[0] / l, d[1] / l, d[2] / l];
+                    (
+                        [
+                            eye[0] as f64 + dir[0] * 0.6,
+                            eye[1] as f64 + dir[1] * 0.6,
+                            eye[2] as f64 + dir[2] * 0.6,
+                        ],
+                        dir,
+                    )
+                }
+                None => {
+                    let d = cam.forward();
+                    (
+                        [
+                            eye[0] as f64 + d[0] as f64 * 0.6,
+                            eye[1] as f64 + d[1] as f64 * 0.6,
+                            eye[2] as f64 + d[2] as f64 * 0.6,
+                        ],
+                        [d[0] as f64, d[1] as f64, d[2] as f64],
+                    )
+                }
+            };
+            sim.shoot(from, dir, 26.0);
         }
 
         // Кадр: физика к этому моменту уже посчитана в своём потоке
@@ -1850,7 +2022,24 @@ fn main() {
             sent_rates = ro;
             sim.set_rates(ro);
         }
-        let out = sim.frame(tick, max_frames > 0, substeps_arg, iterations_arg);
+        let out = sim.frame(tick, max_frames > 0, substeps_n, iterations_n);
+
+        /* ---- СНИМОК СЦЕНЫ (F5 и VF_SNAPSHOT_AT) ---- */
+        /* Снимаем ПОСЛЕ шага этого кадра: мир прожил ровно `frames` тактов, и
+         * позы в файле — те, что кадр сейчас показывает. `VF_SNAPSHOT_AT=30`
+         * значит «30 тактов» (в скриптовом прогоне кадр = такт). */
+        if !snapshot_done && frame_no + 1 >= snapshot_at.unwrap_or(u64::MAX) {
+            snapshot_done = true;
+            let res = sim.snapshot(&snapshot_dir);
+            if let Ok((p, _, _)) = &res {
+                snapshot_auto_path = Some(p.clone());
+            }
+            announce_snapshot(view, res);
+        }
+        if input.key_f5 != 0 {
+            let res = sim.snapshot(&snapshot_dir);
+            announce_snapshot(view, res);
+        }
 
         if dbg_jitter {
             let (pt, pv, pb) = (out.pub_tick, out.pub_value, out.pub_bank);
@@ -2299,6 +2488,9 @@ fn main() {
                 out.cracks,
                 out.shards
             );
+            if let Some(p) = &snapshot_auto_path {
+                println!("[snapshot] автоснимок: {}", p.display());
+            }
             break;
         }
         if frames % 120 == 0 {

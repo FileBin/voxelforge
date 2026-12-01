@@ -18,7 +18,7 @@ typedef struct vf_input {
     float wheel;    // прокрутка за кадр
     int lmb, rmb;   // кнопки сейчас
     int lmb_pressed;    // нажатие в этом кадре
-    int key_space, key_r, key_t, key_f, key_f3;
+    int key_space, key_r, key_t, key_f, key_f3, key_f5;
     int key_w, key_a, key_s, key_d, key_q, key_e;
     int shift, ctrl;
 } vf_input;
@@ -120,6 +120,12 @@ void vf_view_invalid(vf_view *v, const char *line);
  * lag 2 f/33 ms». s == NULL — строку не рисовать; frames == 0 — прочерк
  * («окна ещё нет»). Копируется внутрь окна. */
 void vf_view_mesh_stats(vf_view *v, const vf_mesh_stats *s);
+
+/* СТРОКА-ОБЪЯВЛЕНИЕ в оверлее F3 на ttl_ms («снимок: путь»). Для F5: путь
+ * печатается в консоль и три секунды висит на экране. line == NULL — убрать.
+ * Строка копируется внутрь окна: указатель живёт только на время вызова.
+ * Рисуется только в оверлее (F3): это диагностическая строка, а не HUD. */
+void vf_view_notice(vf_view *v, const char *line, uint32_t ttl_ms);
 
 // Опросить события. Возвращает 0, если окно закрыто.
 int vf_view_poll(vf_view *v, vf_input *in);

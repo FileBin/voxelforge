@@ -140,6 +140,12 @@ struct vf_view {
     char pairs_line[192];
     int invalid_ok;
     char invalid_line[64];
+    /* Строка-объявление (F5: путь снимка) и момент, до которого её рисовать.
+     * Время — SDL_GetTicks (мс с запуска), поэтому срок не зависит от частоты
+     * кадров. Только оверлей F3: диагностическая строка, а не HUD. */
+    int notice_ok;
+    char notice_line[200];
+    uint64_t notice_until;
     /* Оверлей запрошен этим кадром (F3 / VF_PERF), даже если данных ещё нет:
      * тогда панель показывает «ждём такт», а не исчезает молча. */
     int perf_show;
@@ -1395,6 +1401,11 @@ int vf_view_poll(vf_view *v, vf_input *in) {
             case SDLK_F3:
                 if (!e.key.repeat) in->key_f3 = 1;
                 break;
+            /* F5 — снимок сцены в файл. Автоповтор не нужен: один кадр = один
+             * файл, а удержание клавиши иначе писало бы пачку. */
+            case SDLK_F5:
+                if (!e.key.repeat) in->key_f5 = 1;
+                break;
             case SDLK_ESCAPE: in->alive = 0; break;
             default: break;
             }
@@ -2342,6 +2353,18 @@ static void draw_perf_overlay(vf_view *v) {
         ui_text(v, x0 + 12, y_after_body + 4, sc, head, il);
         y_after_body += lh;
     }
+    /* СНИМОК СЦЕНЫ (F5): путь к файлу висит 3 с. Рисуется последней строкой
+     * панели, чтобы не сдвигать таблицу стадий. По истечении срока — пропадает;
+     * таймер по SDL_GetTicks, а не по кадрам. */
+    if (v->notice_ok && SDL_GetTicks() < v->notice_until) {
+        char nl[200];
+        snprintf(nl, sizeof nl, "%.190s", v->notice_line);
+        size_t n = strlen(nl);
+        float tw = (float)n * 6.0f * sc + 12.0f;
+        if (tw > (float)v->extent.width - 20.0f) tw = (float)v->extent.width - 20.0f;
+        ui_quad(v, x0, y0 + h + 6.0f, tw, lh + 8.0f, bg);
+        ui_text(v, x0 + 6.0f, y0 + h + 6.0f + 4.0f, sc, text, nl);
+    }
 
     /* Фазы кадра на CPU: где стоит главный поток. Строка interval — фактический
      * ритм кадров; gpu idle — сколько GPU простаивал между кадрами (метки
@@ -2469,6 +2492,18 @@ void vf_view_pairs_line(vf_view *v, const char *line) {
         return;
     }
     snprintf(v->pairs_line, sizeof(v->pairs_line), "%s", line);
+}
+
+void vf_view_notice(vf_view *v, const char *line, uint32_t ttl_ms) {
+    if (!v) return;
+    if (!line) {
+        v->notice_ok = 0;
+        v->notice_line[0] = '\0';
+        return;
+    }
+    v->notice_ok = 1;
+    snprintf(v->notice_line, sizeof(v->notice_line), "%s", line);
+    v->notice_until = (uint64_t)SDL_GetTicks() + (uint64_t)ttl_ms;
 }
 
 /* Мигание мешей: счётчики кадра от главного потока. Копируются внутрь окна —
