@@ -174,6 +174,9 @@ unsafe extern "C" {
     fn vf_view_box_labels(v: *mut c_void, labs: *const VfBoxLabel, n: u32);
     /// Строка `[boxes]` в панели F3 (NULL — строки нет).
     fn vf_view_boxes_line(v: *mut c_void, line: *const c_char);
+    /// СТРОКА-ОБЪЯВЛЕНИЕ в оверлее F3 на `ttl_ms`: «снимок: путь» (F5). line ==
+    /// NULL — убрать. Копируется внутрь окна: указатель живёт только на вызов.
+    fn vf_view_notice(v: *mut c_void, line: *const c_char, ttl_ms: u32);
 }
 
 /// Одна подпись бокса. Раскладка — ровно `vf_box_label` из
@@ -203,10 +206,6 @@ impl VfBoxLabel {
         }
         Self { x, y, text: t, r: rgb[0], g: rgb[1], b: rgb[2], scale }
     }
-    /// СТРОКА-ОБЪЯВЛЕНИЕ в оверлее F3 на `ttl_ms`: «снимок: путь». Нужна для F5:
-    /// путь печатается в консоль и три секунды висит на экране. line == NULL —
-    /// убрать. Копируется внутрь окна (указатель живёт только на время вызова).
-    fn vf_view_notice(v: *mut c_void, line: *const c_char, ttl_ms: u32);
 }
 
 // ---------------------------------------------------------------- матрицы
