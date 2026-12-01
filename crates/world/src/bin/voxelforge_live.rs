@@ -1359,6 +1359,17 @@ fn main() {
     let mut substeps_arg: u32 = voxelforge_world::live::DEFAULT_SUBSTEPS;
     let mut iterations_arg: u32 = voxelforge_world::live::DEFAULT_ITERATIONS;
     let mut shots: Vec<u64> = Vec::new();
+    /* РУЧНОЙ ТЕСТ (обязательный шаг приёмки): N выстрелов в СЛУЧАЙНЫЕ кадры из
+     * СЛУЧАЙНЫХ точек. Ровно половина летит в куб, половина — в полностью
+     * случайном направлении (мимо). Сид печатается, поэтому прогон повторяем. */
+    let mut random_shots: usize = std::env::var("VF_RANDOM_SHOTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut seed: u64 = std::env::var("VF_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x5EED_1234_ABCD);
     let mut tets_at_start = false;
     /* --fill N — набить мир осколками до N тел ещё до окна: проверка того,
      * что ёмкость больше 64 и что в строке тел оверлея это видно. */
@@ -1377,6 +1388,10 @@ fn main() {
             "--fill" => {
                 fill_bodies = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             }
+            "--random-shots" => {
+                random_shots = it.next().and_then(|v| v.parse().ok()).unwrap_or(0)
+            }
+            "--seed" => seed = it.next().and_then(|v| v.parse().ok()).unwrap_or(seed),
             "--shots" => {
                 shots = it
                     .next()
@@ -1399,6 +1414,72 @@ fn main() {
     // Мир (и вместе с ним девайс Vulkan) создаётся ДО окна: окно рендерит на
     // том же девайсе, иначе буферы тел физически недоступны графике.
     let mut live = Live::new_windowed(&shaders);
+
+    /* ---- расписание случайных выстрелов (ручной тест) ---- */
+    let mut shot_sched: Vec<(u64, [f64; 3], [f64; 3], f64, bool)> = Vec::new();
+    if random_shots > 0 {
+        let mut st = seed | 1;
+        let mut rnd = move || {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((st >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        /* Центр куба: по умолчанию (0, 0.6, 0) — там стоит плита стартовой
+         * сцены; `VF_TARGET="x,y,z"` переопределяет. */
+        let target = std::env::var("VF_TARGET")
+            .ok()
+            .and_then(|q| {
+                let v: Vec<f64> = q.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                (v.len() == 3).then(|| [v[0], v[1], v[2]])
+            })
+            .unwrap_or([0.0, 0.6, 0.0]);
+        let span = max_frames.max(120) as f64;
+        println!(
+            "[random] сид {seed:#x} · выстрелов {random_shots} · цель ({:+.2},{:+.2},{:+.2}) · кадров {max_frames}",
+            target[0], target[1], target[2]
+        );
+        for i in 0..random_shots {
+            let frame = 10 + (rnd() * (span - 30.0).max(1.0)) as u64;
+            let aimed = i % 2 == 0; // ровно половина — в куб
+            let speed = 16.0 + 20.0 * rnd(); // 16…36 м/с
+            let (from, dir) = if aimed {
+                /* точка на сфере вокруг цели: сверху чаще, снизу тоже бывает */
+                let th = rnd() * std::f64::consts::TAU;
+                let ph = (1.7 * rnd() - 0.7).clamp(-1.0, 1.0).acos();
+                let r = 3.0 + 2.2 * rnd();
+                let from = [
+                    target[0] + r * ph.sin() * th.cos(),
+                    (target[1] + r * ph.cos()).max(0.35),
+                    target[2] + r * ph.sin() * th.sin(),
+                ];
+                /* цель + дрожание, чтобы не все попадали в одну точку */
+                let mut d = [
+                    target[0] - from[0] + (rnd() - 0.5) * 0.5,
+                    target[1] - from[1] + (rnd() - 0.5) * 0.5,
+                    target[2] - from[2] + (rnd() - 0.5) * 0.5,
+                ];
+                let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
+                for k in 0..3 {
+                    d[k] /= l;
+                }
+                (from, d)
+            } else {
+                /* полностью случайная точка и полностью случайное направление */
+                let from = [
+                    -6.0 + 12.0 * rnd(),
+                    0.5 + 3.0 * rnd(),
+                    -6.0 + 12.0 * rnd(),
+                ];
+                let th = rnd() * std::f64::consts::TAU;
+                let ph = (2.0 * rnd() - 1.0).clamp(-1.0, 1.0).acos();
+                (from, [ph.sin() * th.cos(), ph.cos(), ph.sin() * th.sin()])
+            };
+            shot_sched.push((frame, from, dir, speed, aimed));
+        }
+        shot_sched.sort_by_key(|s| s.0);
+    }
+    let mut shot_i = 0usize;
     /* --fill N: набиваем мир осколками до старта окна. Нужно, чтобы проверка
      * «ёмкость больше 64» была видна в строке тел оверлея, а не только в пробе. */
     if fill_bodies > 0 {
@@ -1725,6 +1806,21 @@ fn main() {
 
         if !shots.is_empty() && shots.contains(&frame_no) {
             shoot = true;
+        }
+        /* Случайные выстрелы: кадры упорядочены, идём одним указателем. */
+        while let Some(s) = shot_sched.get(shot_i) {
+            if s.0 > frame_no {
+                break;
+            }
+            if s.0 == frame_no {
+                println!(
+                    "[shot] кадр {frame_no:4} · {} · из ({:+.2},{:+.2},{:+.2}) · v ({:+.2},{:+.2},{:+.2}) · {:.1} м/с",
+                    if s.4 { "в куб" } else { "мимо" },
+                    s.1[0], s.1[1], s.1[2], s.2[0], s.2[1], s.2[2], s.3
+                );
+                sim.shoot(s.1, s.2, s.3);
+            }
+            shot_i += 1;
         }
         let eye = cam.pos;
         if shoot {
