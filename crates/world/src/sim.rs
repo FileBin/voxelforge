@@ -282,6 +282,10 @@ pub struct GpuBody {
     /// должен быть в разы «легче», чем опрокидывание, иначе он не падает с
     /// ребра и «крутится не вокруг центра».
     pub inv_i_body: [f32; 4],
+    /// ПАРАМЕТР ВОССТАНОВЛЕНИЯ: x — e (0 — неупругий удар), yzw — резерв.
+    /// Явный параметр, а не следствие bias: его выставляет `Live`
+    /// (`VF_RESTITUTION` — умолчание тела, поле `LiveBody::rest` — на тело).
+    pub rest_pad: [f32; 4],
 }
 
 impl GpuBody {
@@ -314,6 +318,7 @@ impl GpuBody {
                 b.inv_inertia as f32,
                 b.inv_inertia as f32,
             ],
+            rest_pad: [b.rest as f32, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -347,7 +352,7 @@ pub fn params_for(bodies: &[GpuBody], lo: [f32; 3], hi: [f32; 3], friction: f32)
 #[derive(Clone, Copy, Default)]
 struct Push {
     prm0: [f32; 4], // dt, gravity, ang_damp, friction
-    prm1: [f32; 4], // beta, max_push, margin, cell
+    prm1: [f32; 4], // beta(поворот), rest_static(e статики), margin, cell
     grid: [i32; 4], // nx, ny, nz, n_bodies
     lo: [f32; 4],
     hi: [f32; 4],
@@ -1463,6 +1468,15 @@ pub struct Params {
     pub lo: [f32; 3],
     pub hi: [f32; 3],
     pub cell: f32,
+    /// ГЛОБАЛЬНОЕ ВОССТАНОВЛЕНИЕ (`VF_RESTITUTION`, 0…0.9; по умолчанию 0).
+    /// Умолчание для тел, которые спавнит `Live` (`LiveBody::rest` может
+    /// переопределить на тело). В шейдер идёт не отсюда, а из записи тела —
+    /// так параметр на тело остаётся единственным источником истины.
+    pub restitution: f32,
+    /// ВОССТАНОВЛЕНИЕ СТАТИКИ (`VF_REST_STATIC`; по умолчанию 0 — пол
+    /// неупругий). Идёт в push-константы (`prm1.y`), потому что у статики нет
+    /// записи тела: контакт с ней приходит с `j < 0`.
+    pub rest_static: f32,
 }
 
 impl Default for Params {
@@ -1492,6 +1506,8 @@ impl Default for Params {
             lo: [-0.05, 0.0, -0.05],
             hi: [4.2, 3.0, 4.2],
             cell: 0.16,
+            restitution: 0.0,
+            rest_static: 0.0,
         }
     }
 }
@@ -3655,13 +3671,21 @@ impl GpuSim {
              * Раньше в этом поле лежал коэффициент Baumgarte: глубина
              * переводилась в СКОРОСТЬ, и тело выстреливало из пола.
              * prm1.y — предел сдвига, м/с × h (тоже прежний max_push). */
+            /* prm1.x — ДОЛЯ ПОВОРОТА позиционной коррекции за подшаг.
+             * prm1.y — ВОССТАНОВЛЕНИЕ СТАТИКИ (`Params::rest_static`,
+             * VF_REST_STATIC): у статики нет записи тела, а контакт с ней
+             * приходит с `j < 0` — число идёт push-константой.
+             * Прежний `max_push` здесь больше не нужен: позиция снимает весь
+             * избыток с потолком по размеру тела (`depenetrate.comp`). */
             prm1: [
                 if self.substeps > 1 {
                     1.0 - (1.0 - p.beta).powf(1.0 / self.substeps as f32)
                 } else {
                     p.beta
                 },
-                p.max_push,
+                /* Осторожно: это поле раньше называлось max_push (м/с × h) и
+                 * в шейдерах не читалось — свободно под e статики. */
+                p.rest_static,
                 p.margin,
                 p.cell,
             ],
@@ -3682,7 +3706,9 @@ impl GpuSim {
                     + (if self.warm_start { 0.0 } else { 16.0 })
                     + (if self.dep_rot { 0.0 } else { 32.0 })
                     + (if self.dep_move { 0.0 } else { 64.0 })
-                    + (if self.bias_on { 0.0 } else { 128.0 })
+                    /* 128 больше не используется: bias убран ИЗ СОЛВЕРА
+                     * полностью (глубину в скорость не переводим никогда).
+                     * `bias_on` оставлен только ради старых A/B-скриптов. */
                     + (if self.rot_gate { 512.0 } else { 0.0 }),
             ],
             /* x — маржа контакта в шагах узла: ОДНО значение на перебор
@@ -4429,6 +4455,25 @@ impl GpuSim {
                 if self.nan_trace {
                     steps.push(self.nan_step(a, push, 4));
                 }
+                /* ВОССТАНОВЛЕНИЕ (restitution) — ОДИН проход на подшаг, ДО
+                 * итераций: цель по нормали `v_n' = −e·v_n` считается от
+                 * ВХОДЯЩЕЙ скорости (после гравитации и прогрева). Проход
+                 * пустой при e = 0 (умолчание): тогда работает чистый кламп
+                 * в самом солвере. Биты флагов — отдельная копия push, иначе
+                 * 256 попал бы и в итерации. */
+                {
+                    let mut rp = push;
+                    rp.hi[3] += 256.0;
+                    steps.push(Step {
+                        indirect: None,
+                        pipe: P_SOLVE_CONTACTS,
+                        bufs: vec![a, self.list, self.lcount, self.imp],
+                        push: rp,
+                        groups: [((self.n * CAP) as u32 + WG - 1) / WG, 1, 1],
+                    });
+                    /* Применять нечего: проход только ЗАПИСАЛ цель в контакт
+                     * (`C.point.w`), импульсы считают итерации ниже. */
+                }
                 for it in 0..iterations {
                     let (src, dst) = if it % 2 == 0 { (a, b) } else { (b, a) };
                     steps.push(Step {
@@ -4727,6 +4772,20 @@ impl GpuSim {
             for it in 0..iterations {
                 let (src, dst) = if it % 2 == 0 { (a, b) } else { (b, a) };
                 if by_contacts {
+                    /* ВОССТАНОВЛЕНИЕ — до первой итерации, по входной
+                     * скорости (см. тот же проход в SDF-ветке). Проход только
+                     * пишет цель в контакт, применять нечего. */
+                    if it == 0 {
+                        let mut rp = push;
+                        rp.hi[3] += 256.0;
+                        steps.push(Step {
+                            indirect: None,
+                            pipe: P_SOLVE_CONTACTS,
+                            bufs: vec![a, self.list, self.lcount, self.imp],
+                            push: rp,
+                            groups: [g_contacts, 1, 1],
+                        });
+                    }
                     // A: по точкам контакта (одинаковая работа), B: по телам (сумма)
                     steps.push(Step {
                         indirect: None,
@@ -10574,11 +10633,39 @@ mod body_layout_tests {
 
     #[test]
     fn body_bytes_matches_glsl_vec4_layout() {
-        /* Десять vec4: pos_r, vel_m, ang_i, quat, misc, anchor, half_shape,
-         * prev_pos_r, prev_quat, inv_i_body. */
-        assert_eq!(std::mem::size_of::<GpuBody>(), 160);
-        assert_eq!(BODY_BYTES, 160);
+        /* ОДИННАДЦАТЬ vec4: pos_r, vel_m, ang_i, quat, misc, anchor,
+         * half_shape, prev_pos_r, prev_quat, inv_i_body, rest_pad.
+         *
+         * 176, а не 160: поле восстановления (`rest_pad`) добавлено в
+         * СОБСТВЕННЫЙ vec4, чтобы не переиспользовать чужое слово и не
+         * сломать совместимость старых A/B. Этот тест — ровно тот сторож,
+         * который ловит рассинхрон `BODY_BYTES`/`STRIDE` (144 и 9 уже ломали
+         * вращение и позы МОЛЧА). */
+        assert_eq!(std::mem::size_of::<GpuBody>(), 176);
+        assert_eq!(BODY_BYTES, 176);
         assert_eq!(std::mem::offset_of!(GpuBody, inv_i_body), 144);
+        assert_eq!(std::mem::offset_of!(GpuBody, rest_pad), 160);
         assert_eq!(std::mem::offset_of!(GpuBody, ang_i), 32);
+    }
+
+    /// СТРАЙД ВЕРШИННИКА — то же число, что запись тела. `view_mesh.vert`
+    /// читает буфер тел плоско (`vec4 b[]`) и зашивает `STRIDE`; разъехавшийся
+    /// страйд рисует тела со сдвигом на поле (поза одного тела, кватернион
+    /// другого). Здесь он сверяется с `BODY_BYTES` по исходнику шейдера.
+    #[test]
+    fn view_stride_matches_body_bytes() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/view_mesh.vert"),
+        )
+        .expect("нет shaders/view_mesh.vert");
+        let want = BODY_BYTES / 16;
+        let line = src
+            .lines()
+            .find(|l| l.trim_start().starts_with("const int STRIDE"))
+            .expect("в view_mesh.vert нет const int STRIDE");
+        assert!(
+            line.contains(&format!("= {want};")),
+            "STRIDE в view_mesh.vert разъехался с BODY_BYTES ({BODY_BYTES}): {line}"
+        );
     }
 }
