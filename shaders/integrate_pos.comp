@@ -1,31 +1,48 @@
 #version 450
 #include "common.glsl"
 
-/* Интегрирование поз + ЗАПИСЬ НАКОПЛЕННЫХ ИМПУЛЬСОВ В КЭШ КОНТАКТОВ.
+/* Интегрирование поз + ЗАПИСЬ ТОЧЕЧНОГО МАНИФОЛДА В КЭШ.
  *
  * Проход идёт ПОСЛЕ последней итерации солвера, поэтому `C.meta` содержит
- * итоговые λn и λt за подшаг. Кэш — по паре тел (см. `integrate.comp`):
- * контакты «живут» между подшагами/тактами, и следующий подшаг начинает с
- * этого приближения. Ошибка не копится — солвер умеет уменьшать λ.
+ * итоговые λn и λt за подшаг. Кэш — НА ТОЧКУ (см. `integrate.comp` и
+ * `common.glsl`): запись = (партнёр, точка в системе тела, импульс в системе
+ * тела). Импульс переводится в систему тела ПОВОРОТОМ, поэтому он переживает
+ * поворот тела между подшагами: следующий подшаг разложит его по своей
+ * нормали, а не будет считать в чужом базисе.
  *
- * Сумма по контактам ОДНОЙ пары: у тела может быть 4–8 точек с одним
- * партнёром; в кэш кладётся их сумма (распределение — дело `integrate.comp`,
- * он делит сумму на число контактов).
+ * Поза для перевода — ТА, по которой найден контакт (до интегрирования
+ * позы): точка и импульс относятся именно к ней. Область кэша у каждого тела
+ * своя, поэтому запись без гонок: тело пишет только свои MPT записей.
+ *
+ * СПЯЩЕЕ ТЕЛО кэш НЕ ПЕРЕЗАПИСЫВАЕТ: у него нет своих контактов (он статика
+ * для соседей), а старая запись — это ровно та опора, с которой тело должно
+ * проснуться. Пустой набор контактов у бодрствующего тела очищает записи.
  */
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) buffer Bodies { Body b[]; };
 layout(std430, set = 0, binding = 1) buffer Lists { C list[]; };
 layout(std430, set = 0, binding = 2) buffer ListCount { uint lc[]; };
-layout(std430, set = 0, binding = 3) buffer Warm { vec4 warm[]; };
+layout(std430, set = 0, binding = 3) buffer Manif { vec4 manif[]; };
 
-const uint WSTRIDE = 513u;
-const uint WGROUND = 512u;
-/* Сколько РАЗНЫХ партнёров у одного тела кэшируется за подшаг. У сферы 12
- * соседей по упаковке плюс пол и стены; больше — значит плотная куча, где
- * прогрев и так не нужен. */
-const uint WKEEP = 12u;
+const uint MPT = MANIF_PER_BODY;
+const float OTH_GROUND = 512.0;
 
 float fof(int i) { return intBitsToFloat(i); }
+
+vec3 qrot(vec4 q, vec3 v) {
+    vec3 u = q.yzw;
+    float w = q.x;
+    vec3 t = 2.0 * cross(u, v);
+    return v + w * t + cross(u, t);
+}
+
+vec3 qinv_rot(vec4 q, vec3 v) { return qrot(vec4(q.x, -q.yzw), v); }
+
+void tangents(vec3 n, out vec3 t1, out vec3 t2) {
+    vec3 a = abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    t1 = normalize(cross(n, a));
+    t2 = cross(n, t1);
+}
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -36,44 +53,51 @@ void main() {
     if (n > uint(CAP)) n = uint(CAP);
     bool warm_on = (int(pc.hi.w) & 16) == 0;
 
-    if (warm_on && n > 0u) {
-        uint who[WKEEP];
-        float s0[WKEEP];
-        float s1[WKEEP];
-        float s2[WKEEP];
-        uint m = 0u;
-        for (uint k = 0u; k < n; k++) {
-            C c = list[i * uint(CAP) + k];
-            int j = c.meta.x;
-            uint oth = (j < 0) ? WGROUND : uint(j);
-            float ln = fof(c.meta.y);
-            float l1 = fof(c.meta.z);
-            float l2 = fof(c.meta.w);
-            uint slot = m;
-            bool seen = false;
-            for (uint q = 0u; q < m; q++) {
-                if (who[q] == oth) { slot = q; seen = true; break; }
+    if (warm_on && x.misc.y <= 0.5) {
+        uint base = i * MPT * 2u;
+        uint m = min(n, MPT);
+        for (uint e = 0u; e < MPT; e++) {
+            if (e < m) {
+                C c = list[i * uint(CAP) + e];
+                vec3 nrm = c.n_pen.xyz;
+                vec3 t1, t2;
+                tangents(nrm, t1, t2);
+                vec3 P = nrm * fof(c.meta.y) + t1 * fof(c.meta.z) + t2 * fof(c.meta.w);
+                vec3 lp = qinv_rot(x.quat, c.point.xyz - x.pos_r.xyz);
+                vec3 jl = qinv_rot(x.quat, P);
+                float oth = (c.meta.x < 0) ? OTH_GROUND : float(c.meta.x);
+                manif[base + 2u * e] = vec4(lp, oth);
+                manif[base + 2u * e + 1u] = vec4(jl, 1.0);
+            } else {
+                manif[base + 2u * e] = vec4(0.0, 0.0, 0.0, -1.0);
+                manif[base + 2u * e + 1u] = vec4(0.0);
             }
-            if (!seen) {
-                if (m >= WKEEP) continue;   /* больше партнёров — не кэшируем */
-                who[m] = oth;
-                s0[m] = 0.0;
-                s1[m] = 0.0;
-                s2[m] = 0.0;
-                slot = m;
-                m++;
-            }
-            s0[slot] += ln;
-            s1[slot] += l1;
-            s2[slot] += l2;
-        }
-        for (uint q = 0u; q < m; q++) {
-            warm[i * WSTRIDE + who[q]] = vec4(0.0, s0[q], s1[q], s2[q]);
         }
     }
 
     if (x.misc.y > 0.5) return;
     float dt = pc.prm0.x;
+
+    /* ОСТАНОВКА ПОКОЯЩЕГОСЯ ТЕЛА: паразитная скорость меньше REST_STOP_V ГАСИТСЯ.
+     *
+     * Тело, стоящее на опоре, после солвера всё равно хранит остаток скорости:
+     * гравитация за подшаг (−g·h = 4.9 см/с) снимается импульсом не точно, а с
+     * погрешностью Jacobi; остаток меняет знак от подшага к подшагу — это и
+     * есть «дрожание в покое» (замер: 0.1–2.4 мм по y, 8–14 смен знака v за
+     * окно). Опора при этом есть (`pen > 0` — реальное перекрытие, а не спекулятивный
+     * зазор), то есть тело не в
+     * воздухе, и остаток — численный шум, а не движение: он гасится. Порог
+     * 5 см/с НИЖЕ «медленно ползущего» тела (куча едет 0.16 м/с) — такие тела
+     * не трогаются, и качение не останавливается. Импульсы и λ при этом
+     * посчитаны как обычно (позиционная коррекция и прогрев их видят). */
+    if (n > 0u && length(x.vel_m.xyz) < 0.05 && length(x.ang_i.xyz) < 1.0) {
+        float deepest = -1e9;
+        for (uint k = 0u; k < n; k++) deepest = max(deepest, list[i * uint(CAP) + k].n_pen.w);
+        if (deepest > 0.0) {
+            x.vel_m = vec4(0.0, 0.0, 0.0, x.vel_m.w);
+            x.ang_i = vec4(0.0, 0.0, 0.0, x.ang_i.w);
+        }
+    }
     /* ПОСЛЕДНИЙ РУБЕЖ ДЛЯ ПОЗЫ: НЕЧИСЛО НЕ ПРИМЕНЯЕТСЯ ВООБЩЕ.
      *
      * Все деления и нормировки, из которых рождается NaN, закрыты допусками

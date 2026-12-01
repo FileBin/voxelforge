@@ -517,9 +517,9 @@ pub const PIPE_NAMES: [&str; 48] = [
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
 const PIPE_BUFNS: [u32; 48] = [
-    /* integrate: + list/lcount/warm — прогрев импульсов контактов */
+    /* integrate: + list/lcount/manif — прогрев импульсов контактов */
     4, 3, 2, 3, 4, 2, 5, 4, 1,
-    /* integrate_pos: + те же list/lcount/warm (запись итоговых λ в кэш) */
+    /* integrate_pos: + те же list/lcount/manif (запись итоговых λ в кэш) */
     4, 4, 4,
     7,
     /* depenetrate: + поля тел (толщина для предела сдвига) */
@@ -1260,6 +1260,10 @@ pub const CAP: usize = 64;
 /// (`inv_i_body`) запись стала 160, и зашитое число молча обрезало её —
 /// солвер читал нулевую обратную инерцию и тела не вращались вообще.
 pub const BODY_BYTES: usize = std::mem::size_of::<GpuBody>();
+/// Записей точечного кэша манифолда на тело (`shaders/common.glsl`:
+/// `MANIF_PER_BODY`). Склеенный контакт даёт до 4 точек на пару, у тела в
+/// плотной куче 3–6 партнёров, 24 — с запасом. Запись — 2 vec4.
+pub const MANIF_PER_BODY: usize = 24;
 const WG: u32 = 64;
 pub const BODY_WG: u32 = 64;
 /// Размер рабочей группы `body_aabb.comp` (`local_size_x` в шейдере).
@@ -1429,8 +1433,10 @@ pub struct GpuSim {
     alloc_bytes: u64,
     /// Отключить сон (для отладки: видно всё, что не может разъехаться).
     pub skip_sleep: bool,
-    /// Прогрев импульсов контактов (warm start) между подшагами. `VF_WARM=0`
-    /// выключает — тогда каждый подшаг начинает с нуля, как раньше.
+    /// Прогрев импульсов контактов (warm start) между подшагами — ПО ТОЧКАМ
+    /// манифолда. ВКЛЮЧЁН по умолчанию: без него каждая точка начинает решение
+    /// заново, и тело в покое качается (замер: размах y до 12 мм). `VF_WARM=0`
+    /// выключает — тогда каждый подшаг начинает с нуля, как до правки.
     pub warm_start: bool,
     /// A/B позиционной коррекции (`depenetrate.comp`): `VF_DEP_ROT=0` —
     /// без ПОВОРОТА (перенос остаётся), `VF_DEP_MOVE=0` — без ПЕРЕНОСА
@@ -1485,8 +1491,9 @@ pub struct GpuSim {
     cellid: *mut c_void,
     /// Счётчик пар от tet_pairs.
     pair_count: *mut c_void,
-    /// Кэш накопленных импульсов контактов для прогрева (слот×слот).
-    warm: *mut c_void,
+    /// ТОЧЕЧНЫЙ КЭШ МАНИФОЛДА для прогрева импульсов (`integrate`/
+    /// `integrate_pos`): запись на (тело, точку контакта), см. `shaders/common.glsl`.
+    manif: *mut c_void,
     /// Энергия самого сильного удара на тело (2 vec4 на тело).
     impact: *mut c_void,
     /// Кольцо событий раскола (3 vec4 на событие) и его счётчик — CPU
@@ -2594,23 +2601,22 @@ impl GpuSim {
          * вместо бинарного поиска по префиксу на каждую запись. */
         let cellid = mk(MAX_CELL_TETS * 4, false);
         /* 8 слов: [0] пары, [1..] — диагностика прохода пар (см. bench). */
-        /* КЭШ КОНТАКТОВ ДЛЯ ПРОГРЕВА ИМПУЛЬСОВ (`integrate`/`integrate_pos`).
-         * Индекс — (слот тела)·(MAX_BODIES_CAP+1) + слот партнёра (512 — пол и
-         * стены), шаг фиксирован, поэтому спавн/деспавн не переставляет
-         * записи. 4 vec4-слова на пару: (метка, λn, λt1, λt2).
-         * При 512 слотах — 4.2 МБ, выделяется ОДИН раз: индексация не зависит
-         * от текущего числа тел.
+        /* ТОЧЕЧНЫЙ КЭШ МАНИФОЛДА ДЛЯ ПРОГРЕВА ИМПУЛЬСОВ (`integrate`/
+         * `integrate_pos`). Индекс записи — слот тела · MANIF_PER_BODY + e,
+         * запись — 2 vec4: (точка в системе тела, партнёр) и (импульс в системе
+         * тела). Шаг фиксирован, поэтому спавн/деспавн не переставляет записи;
+         * при 512 слотах — 393 КБ.
          *
          * Обнуляем с хоста: host-visible память не обязана быть нулевой, а
-         * мусор в λ — это импульс из ниоткуда. */
-        let warm_slots = (MAX_BODIES_CAP + 1) * (MAX_BODIES_CAP + 1);
-        let warm = mk(warm_slots * 16, true);
+         * мусор в λ — это импульс из ниоткуда. «Пустая» запись — партнёр −1. */
+        let manif_slots = MAX_BODIES_CAP * MANIF_PER_BODY;
+        let manif = mk(manif_slots * 32, true);
         {
-            let zeros = vec![0u8; warm_slots * 16];
+            let zeros = vec![0u8; manif_slots * 32];
             unsafe {
                 check_status(
-                    vf_buffer_write(ctx, warm, 0, zeros.as_ptr() as *const c_void, zeros.len()),
-                    "warm_zero",
+                    vf_buffer_write(ctx, manif, 0, zeros.as_ptr() as *const c_void, zeros.len()),
+                    "manif_zero",
                 );
             }
         }
@@ -2984,16 +2990,18 @@ impl GpuSim {
             bytes_down: 0,
             alloc_bytes: alloc.get(),
             skip_sleep: false,
-            /* ПО УМОЛЧАНИЮ ВЫКЛЮЧЕН — см. отчёт: прогрев по паре на
-             * плотной куче (25 тел, 200 тактов) подкачивал энергию: |v|max на
-             * 20-м такте 0.35 → 9.8 м/с, дрейф 0.63 → 18.3 м. Причина:
-             * солвер Jacobi делит импульс на число контактов, поэтому
-             * ЗАВЫШЕННОЕ начальное приближение снимается не за одну
-             * итерацию (как у последовательного), а за ~n, и остаток остаётся
-             * в скорости. Код оставлен целиком (VF_WARM=1) — он верен по
-             * постановке и работает на одиночных контактах, но на куче
-             * требует последовательного/блочного солвера, а не Jacobi. */
-            warm_start: matches!(std::env::var("VF_WARM").as_deref(), Ok("1")),
+            /* ВКЛЮЧЁН по умолчанию — прогрев теперь ПО ТОЧКАМ манифолда
+             * (`shaders/integrate.comp`): точка берёт СВОЙ импульс прошлого
+             * подшага, а не среднюю по паре, и ограничен тем же потолком
+             * «несколько шагов гравитации за подшаг».
+             *
+             * Прежний прогрев «одна λ на пару» на плотной куче подкачивал
+             * энергию (25 тел, 200 тактов: |v|max 0.35 → 9.8 м/с, дрейф
+             * 0.63 → 18.3 м): сумма пары размазывалась по изменившемуся набору
+             * точек, и завышенное приближение Jacobi снимал за ~n итераций.
+             * `VF_WARM=0` возвращает прежнее поведение (каждый подшаг с нуля)
+             * для A/B. */
+            warm_start: !matches!(std::env::var("VF_WARM").as_deref(), Ok("0")),
             dep_rot: !matches!(std::env::var("VF_DEP_ROT").as_deref(), Ok("0")),
             dep_move: !matches!(std::env::var("VF_DEP_MOVE").as_deref(), Ok("0")),
             bias_on: !matches!(std::env::var("VF_BIAS").as_deref(), Ok("0")),
@@ -3016,7 +3024,7 @@ impl GpuSim {
             cell_tets,
             cellid,
             pair_count,
-            warm,
+            manif,
             impact,
             impact_ring,
             impact_cnt,
@@ -4164,11 +4172,11 @@ impl GpuSim {
                 steps.push(Step {
                     indirect: None,
                     pipe: P_INTEGRATE,
-                    /* list/lcount/warm — прогрев импульсов контактов: список
+                    /* list/lcount/manif — прогрев импульсов контактов: список
                      * здесь ещё тот, что собран на этом подшаге (SDF-путь)
                      * или на прошлом (тет-путь), и кэш по паре тел даёт
                      * начальное приближение вместо нуля. */
-                    bufs: vec![a, self.list, self.lcount, self.warm],
+                    bufs: vec![a, self.list, self.lcount, self.manif],
                     push,
                     groups: [g_body, 1, 1],
                 });
@@ -4206,7 +4214,7 @@ impl GpuSim {
                     pipe: P_POS,
                     /* Тот же список + кэш: после последней итерации в
                      * C.meta лежат итоговые λ — их и записываем в кэш. */
-                    bufs: vec![a, self.list, self.lcount, self.warm],
+                    bufs: vec![a, self.list, self.lcount, self.manif],
                     push,
                     groups: [g_body, 1, 1],
                 });
@@ -4411,7 +4419,7 @@ impl GpuSim {
             steps.push(Step {
                 indirect: None,
                 pipe: P_INTEGRATE,
-                bufs: vec![a, self.list, self.lcount, self.warm],
+                bufs: vec![a, self.list, self.lcount, self.manif],
                 push,
                 groups: [g_body, 1, 1],
             });
@@ -4512,7 +4520,7 @@ impl GpuSim {
             steps.push(Step {
                 indirect: None,
                 pipe: P_POS,
-                bufs: vec![a, self.list, self.lcount, self.warm],
+                bufs: vec![a, self.list, self.lcount, self.manif],
                 push,
                 groups: [g_body, 1, 1],
             });
@@ -8445,7 +8453,7 @@ impl Drop for GpuSim {
                 self.tetcursor,
                 self.cell_tets,
                 self.pair_count,
-                self.warm,
+                self.manif,
                 self.impact,
                 self.impact_ring,
                 self.impact_cnt,
