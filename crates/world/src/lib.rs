@@ -10,6 +10,7 @@
 
 pub mod bank_audit;
 pub mod bcc;
+pub mod bbox;
 pub mod capacity;
 pub mod ccd;
 pub mod field;
