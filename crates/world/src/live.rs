@@ -370,6 +370,25 @@ impl LiveBody {
         r
     }
 
+    /// Габарит тела в СИСТЕМЕ ТЕЛА (OBB режима F3+B): полуразмеры и центр
+    /// относительно центроида. Считается по ЛОКАЛЬНЫМ вершинам тетов — то есть
+    /// это габарит того, что реально нарисовано, а не поля (поле шире тетов).
+    pub fn local_box(&self) -> crate::bbox::LocalBox {
+        if self.local.is_empty() {
+            return crate::bbox::LocalBox::cube(self.radius);
+        }
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for t in &self.local {
+            for p in t {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+        }
+        crate::bbox::box_from_bounds(lo, hi, false, self.radius)
+    }
+
     /// Тетраэдры в системе тела, ПОВЁРНУТЫЕ, но без переноса: `collide::build`
     /// сам прибавляет позицию тела. Раньше здесь прибавлялась ещё и позиция —
     /// коллайдер уезжал на удвоенную высоту: плита падала сквозь пол на 28 см,
@@ -416,6 +435,29 @@ pub fn model_matrix(pos: [f64; 3], quat: [f64; 4]) -> [f32; 16] {
         (2.0 * (xz + wy)) as f32, (2.0 * (yz - wx)) as f32, (1.0 - 2.0 * (xx + yy)) as f32, 0.0,
         pos[0] as f32, pos[1] as f32, pos[2] as f32, 1.0,
     ]
+}
+
+/// Матрица модели ГАБАРИТА тела (F3+B): `translate(pos + R·center) · R ·
+/// diag(half)`. Единичный куб (−1..1) превращается ровно в OBB тела — поворот
+/// виден, полуразмеры точные, а на GPU это один draw общим кубом.
+pub fn box_matrix(pos: [f64; 3], quat: [f64; 4], center: [f32; 3], half: [f32; 3]) -> [f32; 16] {
+    let m = model_matrix([0.0; 3], quat);
+    let mut o = [0.0f32; 16];
+    for c in 0..3 {
+        let s = half[c];
+        for r in 0..3 {
+            o[c * 4 + r] = m[c * 4 + r] * s;
+        }
+    }
+    let off = rot(
+        quat,
+        [center[0] as f64, center[1] as f64, center[2] as f64],
+    );
+    o[12] = (pos[0] + off[0]) as f32;
+    o[13] = (pos[1] + off[1]) as f32;
+    o[14] = (pos[2] + off[2]) as f32;
+    o[15] = 1.0;
+    o
 }
 
 /* Live владеет девайсом Vulkan и его буферами (сырые указатели) и переезжает
@@ -918,6 +960,14 @@ pub struct Live {
     split_log: SplitLog,
     pub last_log: String,
     pub lines_on: bool,
+    /// Отладочный режим БОКСОВ (`F3+B`, `VF_DEBUG_BOXES=1`): вокруг каждого
+    /// тела рисуется габарит и подпись `id/вид`. Включает ЧТЕНИЕ СНИМКА
+    /// УСТРОЙСТВА раз в такт (сон и NaN по телам, см. `dbg_state`); выключен —
+    /// ни чтения, ни карты, обычный путь не дорожает.
+    pub boxes_on: bool,
+    /// Состояние тел для боксов, по `id`: (спит, нечисло). Заполняется из
+    /// снимка устройства в такте и очищается, когда режим выключен.
+    dbg_state: std::collections::HashMap<u64, (bool, bool)>,
     pub near: f32,
     pub far: f32,
     /// Статистика прошлого такта: максимум |v| и число бодрствующих тел.
@@ -1150,6 +1200,8 @@ impl Live {
             split_log: SplitLog::from_env(),
             last_log: String::new(),
             lines_on: false,
+            boxes_on: matches!(std::env::var("VF_DEBUG_BOXES").as_deref(), Ok("1")),
+            dbg_state: std::collections::HashMap::new(),
             near: 0.0,
             far: 60.0,
             last_vmax: 0.0,
@@ -1734,6 +1786,30 @@ impl Live {
             }
         }
 
+        /* F3+B: сон и NaN по КАЖДОМУ телу — из снимка устройства, раз в такт.
+         * Только при включённом режиме: вне его здесь ни чтения буфера, ни
+         * карты, поэтому обычный такт не меняется вовсе. Состояние нужно
+         * кадру: спящее тело рисуется тусклым, тело с нечислом — красным. */
+        if self.boxes_on {
+            let snap = self.gpu.read_bodies();
+            self.dbg_state.clear();
+            for (i, b) in self.bodies.iter().enumerate() {
+                if !b.alive {
+                    continue;
+                }
+                if let Some(g) = snap.get(i) {
+                    let asleep = g.misc[1] > 0.5;
+                    let nan = !(g.pos_r[..3].iter().all(|v| v.is_finite())
+                        && g.quat.iter().all(|v| v.is_finite())
+                        && g.vel_m[..3].iter().all(|v| v.is_finite())
+                        && g.ang_i[..3].iter().all(|v| v.is_finite()));
+                    self.dbg_state.insert(b.id, (asleep, nan));
+                }
+            }
+        } else if !self.dbg_state.is_empty() {
+            self.dbg_state.clear();
+        }
+
         self.frames += 1;
     }
 
@@ -1804,6 +1880,22 @@ impl Live {
     /// Включить или выключить раскол.
     pub fn set_fracture(&mut self, on: bool) {
         self.fracture_enabled = on;
+    }
+
+    /// Включить или выключить отладочные БОКСЫ (F3+B). Включение лишь разрешает
+    /// раз в такт читать снимок устройства ради сна/NaN; выключение сразу
+    /// гасит карту состояния, чтобы обычный путь не держал лишнюю память.
+    pub fn set_boxes(&mut self, on: bool) {
+        self.boxes_on = on;
+        if !on {
+            self.dbg_state.clear();
+        }
+    }
+
+    /// Сон и нечисло тела для боксов: `None` — режим выключен и состояние не
+    /// читалось (подпись тогда рисуется как бодрствующая).
+    pub fn debug_state(&self, id: u64) -> Option<(bool, bool)> {
+        self.dbg_state.get(&id).copied()
     }
 
     /// Сколько GPU считал ПРОШЛЫЙ такт, мс — для ограничителя такта.
@@ -3908,24 +4000,8 @@ fn gpu_body(b: &LiveBody) -> GpuBody {
     // Настоящие полуразмеры, а не радиус: солвер берёт по ним плечо для
     // контактов, которые считает сам GPU. Точка контакта из SAT теперь
     // приходит отдельно, но габариты всё равно должны быть честными.
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for t in &b.local {
-        for p in t {
-            for k in 0..3 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
-        }
-    }
-    let half = if b.local.is_empty() {
-        [b.radius, b.radius, b.radius]
-    } else {
-        [
-            0.5 * (hi[0] - lo[0]),
-            0.5 * (hi[1] - lo[1]),
-            0.5 * (hi[2] - lo[2]),
-        ]
-    };
+    // Считает их `LiveBody::local_box` — та же коробка, что рисует F3+B.
+    let half = b.local_box().half;
     g.half_shape = [half[0], half[1], half[2], 1.0];
     g
 }

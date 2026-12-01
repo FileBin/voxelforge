@@ -51,6 +51,7 @@ struct VfInput {
     key_t: i32,
     key_f: i32,
     key_f3: i32,
+    key_b: i32,
     key_w: i32,
     key_a: i32,
     key_s: i32,
@@ -163,6 +164,43 @@ unsafe extern "C" {
     /// Мигание мешей: сколько тел в кадре и сколько нарисовано (F3). NULL —
     /// строку не рисовать. Числа за прошедшее окно, копируются внутрь окна.
     fn vf_view_mesh_stats(v: *mut c_void, s: *const VfMeshStats);
+    /// Габарит тела БЕЗ проверки глубины (F3+B): 12 рёбер единичного куба с
+    /// матрицей модели `translate·rotate·scale(half)`. Бокс виден сквозь меш.
+    fn vf_view_draw_lines_xray(v: *mut c_void, lines: i32, model: *const f32, tint: *const f32);
+    /// Подписи боксов на кадр (не больше VF_BOX_LABEL_MAX). labs == NULL —
+    /// подписей нет; вызов действует один кадр, копируется внутрь окна.
+    fn vf_view_box_labels(v: *mut c_void, labs: *const VfBoxLabel, n: u32);
+    /// Строка `[boxes]` в панели F3 (NULL — строки нет).
+    fn vf_view_boxes_line(v: *mut c_void, line: *const c_char);
+}
+
+/// Одна подпись бокса. Раскладка — ровно `vf_box_label` из
+/// `c/voxelforge_view.h`: float x,y; char text[24]; float r,g,b; float scale.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VfBoxLabel {
+    x: f32,
+    y: f32,
+    text: [c_char; 24],
+    r: f32,
+    g: f32,
+    b: f32,
+    scale: f32,
+}
+
+/// Не больше стольких подписей в кадре — как `VF_BOX_LABEL_MAX` в окне.
+const BOX_LABEL_MAX: usize = 64;
+
+impl VfBoxLabel {
+    /// Подпись из текста и цвета. Текст ASCII и короткий (буквы шрифта 5x7,
+    /// буфер 24 байта); длиннее — обрезается здесь, а не в C.
+    fn new(x: f32, y: f32, text: &str, rgb: [f32; 3], scale: f32) -> Self {
+        let mut t = [0 as c_char; 24];
+        for (i, b) in text.bytes().take(23).enumerate() {
+            t[i] = b as c_char;
+        }
+        Self { x, y, text: t, r: rgb[0], g: rgb[1], b: rgb[2], scale }
+    }
 }
 
 // ---------------------------------------------------------------- матрицы
@@ -302,6 +340,15 @@ struct BSnap {
     prev: [f64; 3],
     quat: [f64; 4],
     prevq: [f64; 4],
+    /// Габарит тела в системе тела (F3+B): полуразмеры и центр относительно
+    /// позы. Нули, когда режим боксов выключен, — в обычном прогоне коробка
+    /// не считается вовсе.
+    box_half: [f32; 3],
+    box_center: [f32; 3],
+    /// Тело спит / в его позе или скорости нечисло. Из снимка устройства,
+    /// раз в такт и только при включённом режиме боксов (см. `Live::dbg_state`).
+    asleep: bool,
+    nan: bool,
     /// Меш в ДВУХ банках: для банка b — `[b*4 .. b*4+4]` = (вершины, индексы,
     /// indirect-команда, смещение команды). Нули — меша нет (тело без
     /// геометрии). Хэндлы берутся из актуальных буферов при КАЖДОМ снимке:
@@ -529,6 +576,10 @@ struct Shared {
     shards: usize,
     alive: usize,
     lines_on: bool,
+    /// Режим боксов (F3+B) глазами такта: он же — разрешение читать снимок
+    /// устройства ради сна/NaN. Кадр берёт отсюда, чтобы рисовать ровно то,
+    /// что такт считает.
+    boxes_on: bool,
     /// Диагностика стадий включена (F3 / VF_PERF=1): показывать оверлей.
     perf_on: bool,
     /// Строки последнего окна диагностики и мин/сред/макс такта.
@@ -566,6 +617,8 @@ enum Cmd {
     Shoot([f64; 3], [f64; 3], f64),
     Reset,
     SetLines(bool),
+    /// F3+B: включить/выключить боксы тел (габарит + подпись id/вид).
+    SetBoxes(bool),
     /// F3: включить/выключить диагностику стадий (таблица + оверлей).
     TogglePerf,
     /// Остановить такт и подтвердить остановку. Пока такт стоит, он не трогает
@@ -602,6 +655,7 @@ struct SnapOut {
     shards: usize,
     alive: usize,
     lines_on: bool,
+    boxes_on: bool,
     perf_on: bool,
     perf_rows: Vec<VfPerfRow>,
     perf_tick: (f32, f32, f32),
@@ -674,6 +728,26 @@ fn pose_hash(bodies: &[BSnap], value: u64, alpha: f32) -> u64 {
     h
 }
 
+/// Поза тела на кадр ровно так, как её считает шейдер меша: линейная
+/// интерполяция позиции и slerp кватерниона между прошлым и текущим тактом.
+/// Бокс и подпись берут ТУ ЖЕ позу, иначе на быстром теле они отставали бы
+/// от меша на такт и «плавали».
+fn frame_pose(b: &BSnap, alpha: f32) -> ([f64; 3], [f64; 4]) {
+    if alpha < 0.999 {
+        let a = alpha as f64;
+        (
+            [
+                b.prev[0] + (b.pos[0] - b.prev[0]) * a,
+                b.prev[1] + (b.pos[1] - b.prev[1]) * a,
+                b.prev[2] + (b.pos[2] - b.prev[2]) * a,
+            ],
+            slerp(b.prevq, b.quat, a),
+        )
+    } else {
+        (b.pos, b.quat)
+    }
+}
+
 fn kind_code(k: voxelforge_world::live::Kind) -> u8 {
     match k {
         voxelforge_world::live::Kind::Bullet => 2,
@@ -729,6 +803,15 @@ fn snap_of(live: &Live, prev: &[([f64; 3], [f64; 4])]) -> Vec<BSnap> {
         .enumerate()
         .map(|(i, b)| {
             let (pp, pq) = prev.get(i).copied().unwrap_or((b.pos, b.quat));
+            /* Коробка и состояние нужны ТОЛЬКО режиму F3+B: вне его ни
+             * обхода тетов, ни карты — обычный снимок не дорожает. */
+            let (box_half, box_center, asleep, nan) = if live.boxes_on {
+                let lb = b.local_box();
+                let (s, n) = live.debug_state(b.id).unwrap_or((false, false));
+                (lb.half, lb.center, s, n)
+            } else {
+                ([0.0; 3], [0.0; 3], false, false)
+            };
             BSnap {
                 id: b.id,
                 kind: kind_code(b.kind),
@@ -737,6 +820,10 @@ fn snap_of(live: &Live, prev: &[([f64; 3], [f64; 4])]) -> Vec<BSnap> {
                 prev: pp,
                 quat: b.quat,
                 prevq: pq,
+                box_half,
+                box_center,
+                asleep,
+                nan,
                 mesh: mesh_handles_of(live, i),
             }
         })
@@ -790,6 +877,7 @@ impl Sim {
             shards: 0,
             alive: 0,
             lines_on,
+            boxes_on: live.boxes_on,
             perf_on: live.gpu.perf_on(),
             perf_rows: Vec::new(),
             perf_tick: (0.0, 0.0, 0.0),
@@ -828,6 +916,9 @@ impl Sim {
                         }
                         Cmd::Reset => live.reset(),
                         Cmd::SetLines(on) => live.lines_on = on,
+                        /* Боксы (F3+B): флаг живёт в такте, потому что он же
+                         * разрешает чтение снимка устройства ради сна/NaN. */
+                        Cmd::SetBoxes(on) => live.set_boxes(on),
                         Cmd::MeshMarched(generation, value) => {
                             live.note_frame_marched(generation, value);
                         }
@@ -963,6 +1054,7 @@ impl Sim {
                         g.shards = live.shards_made;
                         g.alive = live.alive_count();
                         g.lines_on = live.lines_on;
+                        g.boxes_on = live.boxes_on;
                         g.perf_on = live.gpu.perf_on();
                         if g.perf_on {
                             g.perf_rows = live.gpu.perf_overlay();
@@ -1051,6 +1143,17 @@ impl Sim {
             Sim::Direct(l, _) => l.lines_on = on,
             Sim::Thread { tx, .. } => {
                 let _ = tx.send(Cmd::SetLines(on));
+            }
+        }
+    }
+
+    /// F3+B: габариты и подписи тел. В потоковом режиме флаг уходит в такт —
+    /// он же разрешает чтение снимка устройства ради сна/NaN.
+    fn set_boxes(&mut self, on: bool) {
+        match self {
+            Sim::Direct(l, _) => l.set_boxes(on),
+            Sim::Thread { tx, .. } => {
+                let _ = tx.send(Cmd::SetBoxes(on));
             }
         }
     }
@@ -1214,6 +1317,7 @@ impl Sim {
                     shards: l.shards_made,
                     alive: l.alive_count(),
                     lines_on: l.lines_on,
+                    boxes_on: l.boxes_on,
                     perf_on: l.gpu.perf_on(),
                     perf_rows: if l.gpu.perf_on() { l.gpu.perf_overlay() } else { Vec::new() },
                     perf_tick: l.gpu.perf_tick_range(),
@@ -1308,6 +1412,7 @@ impl Sim {
                     shards: g.shards,
                     alive: g.alive,
                     lines_on: g.lines_on,
+                    boxes_on: g.boxes_on,
                     perf_on: g.perf_on,
                     perf_rows: g.perf_rows.clone(),
                     perf_tick: g.perf_tick,
@@ -1620,7 +1725,45 @@ fn main() {
     }
     let grid_id = unsafe { vf_view_add_lines(view, grid.as_ptr(), (grid.len() / 6) as u32) };
 
-    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, R сброс");
+    /* Единичный куб для габаритов (F3+B): 12 рёбер от −1 до 1 ОДИН на всю
+     * сцену. Тела отличаются только матрицей модели (поворот + полуразмеры),
+     * поэтому N тел — это N draw'ов одним и тем же буфером, без заливки
+     * вершин на кадр. */
+    let mut cub: Vec<f32> = Vec::with_capacity(24 * 3);
+    {
+        let corner = |i: usize| -> [f32; 3] {
+            [
+                if i & 1 != 0 { 1.0 } else { -1.0 },
+                if i & 2 != 0 { 1.0 } else { -1.0 },
+                if i & 4 != 0 { 1.0 } else { -1.0 },
+            ]
+        };
+        for a in 0..8usize {
+            for bit in [1usize, 2, 4] {
+                let b = a ^ bit;
+                if b > a {
+                    cub.extend_from_slice(&corner(a));
+                    cub.extend_from_slice(&corner(b));
+                }
+            }
+        }
+    }
+    let unit_cube = unsafe { vf_view_add_lines(view, cub.as_ptr(), (cub.len() / 6) as u32) };
+
+    /* Режим боксов: клавиша B (в панели — «F3+B», как в Minecraft) или
+     * VF_DEBUG_BOXES=1 для headless. `boxes_seen` держит строку `[boxes]` в
+     * панели F3 после первого включения: выключенный режим тоже должен быть
+     * виден числом (0.00 мс), но по умолчанию панель остаётся прежней. */
+    let mut boxes_on = matches!(std::env::var("VF_DEBUG_BOXES").as_deref(), Ok("1"));
+    /* Переменная ЗАДАНА (даже как 0) — значит режимом пользуются: строка
+     * `[boxes]` показывается и в выключенном состоянии, с ценой 0.00 мс.
+     * Не задана вовсе — кадр и панель остаются прежними, бит в бит. */
+    let mut boxes_seen = std::env::var("VF_DEBUG_BOXES").is_ok();
+    if boxes_on {
+        println!("[boxes] включены из VF_DEBUG_BOXES=1: габариты тел и подписи id/вид");
+    }
+
+    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, B боксы тел (F3+B), R сброс");
 
     let mut prev_lmb = 0;
     let mut pressed = false;
@@ -1802,6 +1945,19 @@ fn main() {
         }
         if input.key_f3 != 0 {
             sim.toggle_perf();
+        }
+        /* F3+B: боксы тел. Клавиша B работает и без зажатого F3 (F3 — это
+         * переключатель панели, а не модификатор): иначе комбинация требовала
+         * бы «сначала открыть панель, потом держать F3 и нажать B». */
+        if input.key_b != 0 {
+            boxes_on = !boxes_on;
+            boxes_seen = true;
+            sim.set_boxes(boxes_on);
+            println!(
+                "[boxes] {} · габариты OBB по тетам, подписи id k вид{}",
+                if boxes_on { "включены" } else { "выключены" },
+                if boxes_on { ", спящие тусклые" } else { "" }
+            );
         }
         if input.key_r != 0 {
             sim.reset();
@@ -2109,6 +2265,106 @@ fn main() {
                     let m = model_matrix(rpos, rquat);
                     vf_view_draw_lines(view, line_id, m.as_ptr(), [0.35, 0.42, 0.5, 0.0].as_ptr());
                 }
+            }
+            /* ── F3+B: габаритные боксы тел и подписи ──────────────────────
+             * Боксы рисуются ПОСЛЕ сцены и БЕЗ проверки глубины: габарит
+             * виден сквозь меш, иначе дальняя грань спрятана за телом.
+             * Один общий куб на все тела: у каждого своя матрица
+             * (translate·rotate·scale), поэтому поворот тела виден. Подписи
+             * экранные — проекцию считает этот поток по ТОЙ ЖЕ матрице vp,
+             * что уходит шейдеру, иначе текст «плавал» бы относительно бокса.
+             * Всё под `if`: без режима кадр не получает ни одной лишней
+             * команды, а стоимость в панели F3 честно 0.00 мс. */
+            let mut box_labels: Vec<VfBoxLabel> = Vec::new();
+            let mut box_bodies = 0u32;
+            let mut box_ms = 0.0f32;
+            /* Состояние глазами ТАКТА: именно оно решает, что считается, и
+             * ему же принадлежат флаги сна/NaN, поэтому кадр рисует ровно по
+             * нему, а не по намерению клавиши. */
+            let boxes_live = out.boxes_on;
+            if boxes_live {
+                let box_t0 = std::time::Instant::now();
+                /* (глубина, экран x, экран y, номер тела) — глубина нужна,
+                 * чтобы оставить 64 БЛИЖНИЕ подписи: 200 тел подряд умножили
+                 * бы текст на кадр втрое без единого нового пикселя пользы. */
+                let mut cand: Vec<(f32, f32, f32, usize)> = Vec::new();
+                for (i, b) in out.bodies.iter().enumerate() {
+                    if !b.alive {
+                        continue;
+                    }
+                    box_bodies += 1;
+                    let (_, line_c) = voxelforge_world::bbox::colors(b.nan, b.asleep);
+                    let (p, q) = frame_pose(b, out.alpha);
+                    let center = if b.nan {
+                        /* Нечисло: рёбра из NaN ушли бы за экран и залили кадр
+                         * линиями через полэкрана — рисуем только подпись, по
+                         * позиции из снимка (она тоже NaN, значит подпись
+                         * просто не спроецируется). */
+                        [p[0] as f32, p[1] as f32, p[2] as f32]
+                    } else {
+                        let m = voxelforge_world::live::box_matrix(
+                            p, q, b.box_center, b.box_half,
+                        );
+                        let tint = [line_c[0], line_c[1], line_c[2], 1.0f32];
+                        vf_view_draw_lines_xray(view, unit_cube, m.as_ptr(), tint.as_ptr());
+                        [m[12], m[13], m[14]]
+                    };
+                    if let Some((sx, sy, d)) =
+                        voxelforge_world::bbox::project(&vp, center, aw as f32, ah as f32)
+                    {
+                        if sx > -32.0 && sy > -32.0 && sx < aw as f32 + 32.0 && sy < ah as f32 + 32.0 {
+                            cand.push((d, sx, sy, i));
+                        }
+                    }
+                }
+                let depths: Vec<f32> = cand.iter().map(|c| c.0).collect();
+                let order = voxelforge_world::bbox::nearest_order(&depths, BOX_LABEL_MAX);
+                /* Мелкий шрифт: 5x7 при scale 1. На HiDPI (образ выше 960)
+                 * удваиваем — иначе подпись физически не читается. */
+                let scale = if ah >= 960 { 2.0 } else { 1.0 };
+                for k in order {
+                    let (_, sx, sy, i) = cand[k];
+                    let b = &out.bodies[i];
+                    let (text_c, _) = voxelforge_world::bbox::colors(b.nan, b.asleep);
+                    let txt = voxelforge_world::bbox::label_text(b.id, b.kind, b.box_half);
+                    /* Текст — чуть выше и правее центра бокса: так он не
+                     * закрывает сам габарит и читается на любом фоне (под
+                     * текстом окно рисует тёмную подложку). Подписи ближних
+                     * тел ложатся друг на друга — разводим их вверх лесенкой,
+                     * пока не перестанут пересекаться (не больше 6 шагов:
+                     * иначе подпись уедет от своего бокса). */
+                    let mut ly = sy - 10.0;
+                    for _ in 0..6 {
+                        let hit = box_labels.iter().any(|l| {
+                            (l.x - (sx + 5.0)).abs() < 64.0 && (l.y - ly).abs() < 9.0
+                        });
+                        if !hit {
+                            break;
+                        }
+                        ly -= 9.0;
+                    }
+                    box_labels.push(VfBoxLabel::new(sx + 5.0, ly, &txt, text_c, scale));
+                }
+                box_ms = box_t0.elapsed().as_secs_f32() * 1000.0;
+            }
+            /* Пока режим ни разу не включали, в окно не уходит НИ ОДНОГО
+             * вызова: кадр по умолчанию остаётся прежним и по содержимому, и
+             * по цене (строки `[boxes]` тоже нет — панель не меняется). */
+            if boxes_seen {
+                vf_view_box_labels(view, box_labels.as_ptr(), box_labels.len() as u32);
+                /* «bodies» — тела В КАДРЕ (при выключенном режиме — живые из
+                 * снимка, их габариты просто не строятся), «labels» — сколько
+                 * подписей реально нарисовано. */
+                let bodies = if boxes_live { box_bodies } else { out.alive as u32 };
+                let line = format!(
+                    "[boxes] {} | bodies {} | labels {} | {:.2} ms",
+                    if boxes_live { "on" } else { "off" },
+                    bodies,
+                    box_labels.len(),
+                    box_ms
+                );
+                let cl = std::ffi::CString::new(line).unwrap_or_default();
+                vf_view_boxes_line(view, cl.as_ptr());
             }
             /* Оверлей стадий: рисуется последним, поверх сцены. Числа те же,
              * что в консольной таблице, — F3 включает и выключает оба. Пустой

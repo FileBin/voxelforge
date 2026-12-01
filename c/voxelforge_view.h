@@ -18,7 +18,7 @@ typedef struct vf_input {
     float wheel;    // прокрутка за кадр
     int lmb, rmb;   // кнопки сейчас
     int lmb_pressed;    // нажатие в этом кадре
-    int key_space, key_r, key_t, key_f, key_f3;
+    int key_space, key_r, key_t, key_f, key_f3, key_b;
     int key_w, key_a, key_s, key_d, key_q, key_e;
     int shift, ctrl;
 } vf_input;
@@ -236,6 +236,37 @@ typedef struct vf_frame_log {
 int vf_view_frame_log(const vf_view *v, vf_frame_log *out);
 
 void vf_view_draw_lines(vf_view *v, int32_t lines, const float *model, const float *tint);
+
+/* --- F3+B: габаритные боксы тел -----------------------------------------
+ *
+ * Бокс тела — OBB, а не AABB мира: у хоста это единый куб из 12 рёбер
+ * (`vf_view_add_lines`), а поворот и полуразмеры приходят матрицей модели
+ * (translate · rotate(quat) · scale(half)). Поэтому на экране видно, что тело
+ * повёрнуто, и стоит это ровно один draw на тело.
+ *
+ * _xray рисует БЕЗ проверки глубины: бокс виден сквозь меш. Иначе дальняя
+ * грань габарита прячется за самим телом, и «коробка» читается как половина
+ * коробки. Цвет непрозрачный (альфа во фрагментном шейдере линий не идёт):
+ * спящее тело — тёмный цвет, бодрствующее — яркий, с NaN — красный.
+ */
+void vf_view_draw_lines_xray(vf_view *v, int32_t lines, const float *model, const float *tint);
+
+/* Подписи боксов на кадр: НЕ больше VF_BOX_LABEL_MAX (дальние отбрасывает
+ * хост — он же сортирует их по расстоянию). x,y — пиксели от левого верхнего
+ * угла образа, текст ASCII и копируется внутрь окна. labs == NULL или n == 0 —
+ * подписей нет; вызов действует один кадр. */
+#define VF_BOX_LABEL_MAX 64
+typedef struct {
+    float x, y;      /* пиксели, от левого верхнего угла образа */
+    char text[24];   /* ASCII, с нулём (шрифт 5x7) */
+    float r, g, b;   /* цвет текста */
+    float scale;     /* увеличение пикселя шрифта; <=0 — как 1 */
+} vf_box_label;
+void vf_view_box_labels(vf_view *v, const vf_box_label *labs, uint32_t n);
+
+/* Строка `[boxes]` в панели F3: «[boxes] on · bodies 12 · labels 12 · 0.07 ms».
+ * line == NULL — строку не рисовать (режим ни разу не включался). */
+void vf_view_boxes_line(vf_view *v, const char *line);
 void vf_view_end(vf_view *v);
 /* Реальная работа последнего кадра, мс: запись команд и submit (CPU-часть
  * кадра). Ожидание fence/acquire, пауза развёртки и сам present не входят —
