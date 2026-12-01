@@ -792,6 +792,9 @@ fn mask_field(
 }
 
 pub struct Live {
+    /// ЛОГ ПОЗ (`VF_POSE_LOG=/путь`): блок на такт — индекс, вид, поза,
+    /// кватернион, скорость и ω всех живых тел. ВЫКЛ по умолчанию.
+    pose_log: Option<std::io::BufWriter<std::fs::File>>,
     pub bodies: Vec<LiveBody>,
     pub gpu: GpuSim,
     /// Зеркало поз на CPU. Нужно ТОЛЬКО CPU-солверу (эталон в тестах): на
@@ -1006,6 +1009,19 @@ impl Live {
     }
 
     fn with_window(shader_dir: &std::path::Path, windowed: bool) -> Live {
+        let pose_log = match std::env::var("VF_POSE_LOG") {
+            Ok(q) if !q.is_empty() && q != "0" => match std::fs::File::create(&q) {
+                Ok(f) => {
+                    eprintln!("[pose] лог поз: {q}");
+                    Some(std::io::BufWriter::new(f))
+                }
+                Err(e) => {
+                    eprintln!("[pose] не открыть {q}: {e}");
+                    None
+                }
+            },
+            _ => None,
+        };
         let (params, body, gpu_bodies) = scene_plate();
         /* Замеры фаз CCD включаются диагностикой производительности: таймеры
          * в горячем пути сами стоят времени, поэтому по умолчанию их нет. */
@@ -1048,6 +1064,7 @@ impl Live {
         gpu.set_inline_pairs(gpu_pairs && !pairs_old);
 
         let mut live = Live {
+            pose_log,
             next_id: 1 + (MAX_BODIES as u64),
             ticks: 0,
             free_list: Vec::new(),
@@ -1615,6 +1632,35 @@ impl Live {
             t_submit,
             self.tick_wall_ms,
         );
+        if self.pose_log.is_some() {
+            use std::io::Write as _;
+            let snap = self.gpu.read_bodies();
+            let mut out = String::with_capacity(80 + 96 * self.bodies.len());
+            out.push_str(&format!("T {}\n", self.ticks));
+            for (i, b) in self.bodies.iter().enumerate() {
+                if !b.alive {
+                    continue;
+                }
+                let (v, w) = match snap.get(i) {
+                    Some(g) => (
+                        [g.vel_m[0], g.vel_m[1], g.vel_m[2]],
+                        [g.ang_i[0], g.ang_i[1], g.ang_i[2]],
+                    ),
+                    None => ([0.0; 3], [0.0; 3]),
+                };
+                out.push_str(&format!(
+                    "  {i} k{} p({:.4},{:.4},{:.4}) q({:.3},{:.3},{:.3},{:.3}) v({:.3},{:.3},{:.3}) w({:.3},{:.3},{:.3})\n",
+                    b.kind as u8,
+                    b.pos[0], b.pos[1], b.pos[2],
+                    b.quat[0], b.quat[1], b.quat[2], b.quat[3],
+                    v[0], v[1], v[2], w[0], w[1], w[2],
+                ));
+            }
+            if let Some(f) = self.pose_log.as_mut() {
+                let _ = f.write_all(out.as_bytes());
+            }
+        }
+
         self.frames += 1;
     }
 
