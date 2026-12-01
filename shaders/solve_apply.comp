@@ -7,6 +7,11 @@
  * нормалей: тяжёлая часть (разбор контакта) уже сделана в проходе A, и она
  * там равномерная. Порядок суммирования фиксирован (по k), поэтому результат
  * не зависит от того, как GPU распланировал вызовы.
+ *
+ * МНОЖИТЕЛЯ ЗДЕСЬ НЕТ. Релаксация входит в приращение в проходе A, и тем же
+ * множителем копится накопленный импульс контакта (`C.meta`): сумма обязана
+ * быть ровно тем, что записано в контакт, иначе накопление разъедется с
+ * приложенным и следующий проход начнёт с неверной точки.
  */
 
 layout(local_size_x = 64) in;
@@ -14,10 +19,6 @@ layout(std430, set = 0, binding = 0) buffer BodiesIn { Body bin[]; };
 layout(std430, set = 0, binding = 1) buffer ListCount { uint lc[]; };
 layout(std430, set = 0, binding = 2) buffer Imp { vec4 imp[]; };
 layout(std430, set = 0, binding = 3) buffer BodiesOut { Body bout[]; };
-
-/* Лёгкая страховка на случай разнонаправленных контактов: полная сумма
- * без множителя звенит на плотной куче. */
-const float RELAX = 0.85;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -37,8 +38,8 @@ void main() {
         dw += imp[2u * id + 1u].xyz;
     }
 
-    vec3 v = me.vel_m.xyz + dv * RELAX;
-    vec3 w = me.ang_i.xyz + dw * RELAX;
+    vec3 v = me.vel_m.xyz + dv;
+    vec3 w = me.ang_i.xyz + dw;
 
     if (any(isnan(v)) || any(isnan(w))) {
         /* отладка: помечаем тело, а не разносим мир молча */

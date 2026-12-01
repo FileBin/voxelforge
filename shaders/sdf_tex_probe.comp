@@ -1,0 +1,179 @@
+#version 450
+#include "common.glsl"
+
+/* СВЕРКА ВЫБОРКИ ПОЛЯ: аппаратная (sampler3D, VK_FILTER_LINEAR) против ручной
+ * трилинейной из SSBO — на ОДНИХ И ТЕХ ЖЕ данных и в ОДНОМ шейдере.
+ *
+ * Зачем отдельный проход, а не «поверить, что линейная фильтрация — это
+ * трилинейная интерполяция»: у неё другая арифметика (позиция в текселе,
+ * округление, зажим края), и расхождение в 1/255 было бы невидимо глазом, но
+ * сдвинуло бы нормали контакта. Здесь на N псевдослучайных точках считается
+ * max и сумма |tex − manual|; тест (`sdf_tex_parity`) гоняет это на четырёх
+ * формах тел и сверяет с порогом формата.
+ *
+ * Раскладка: set 0 — дескриптор поля, значения SSBO и счётчики; set 1 —
+ * массив образов поля (тот же, что у sdf_contact/ccd/marching_tets).
+ * Push (общий `Push` из common.glsl):
+ *   prm0.x — слот поля, prm0.y — число точек, prm0.z — зерно ГПСЧ,
+ *   prm0.w — режим границы (точки на краю/за краем области).
+ *   prm1.x — построчная детализация, prm1.y — ВИД ПРОБЫ:
+ *     0 — дробная точка: `texture()` против ручной трилинейной (шум фильтра);
+ *     1 — УЗЕЛ: `texelFetch` против чтения того же узла из SSBO. Здесь эталон
+ *         не интерполяция, а тот же тексель, поэтому годный ответ один —
+ *         БИТ В БИТ. Точки — целые индексы узлов (и 0.3 узла за краем в режиме
+ *         границы), так что проверяются и адрес области, и зажим.
+ * Выход (uint): [0] точек, [1] max|Δ| битами float, [2] Σ|Δ|×1e6,
+ *   [3] max|значение| битами float. У вида 1 |Δ| — это 0 или 1 (несовпадение
+ *   битов), поэтому средняя величина [2]/точек — ДОЛЯ несовпадений.
+ */
+layout(local_size_x = 64) in;
+
+/* Слов на слот в пуле значений (`sim::SDF_STRIDE`). */
+const uint SDF_STRIDE = 65024u;
+
+layout(std430, set = 0, binding = 0) readonly buffer Descs { SdfDesc descs[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Values { float vals[]; };
+layout(std430, set = 0, binding = 2) buffer Out { uint outw[]; };
+/* Таблица областей текстуры поля — та же, что у контакта/CCD/марчера. */
+layout(std430, set = 0, binding = 3) readonly buffer Regs { vec4 regs[]; };
+/* Построчная детализация (только когда просят, prm1.x): (ошибка, точка). */
+layout(std430, set = 0, binding = 4) writeonly buffer Detail { vec4 det[]; };
+#ifdef VF_FIELD_TEX
+layout(set = 1, binding = 0) uniform sampler3D field;
+#endif
+
+/* Ручная трилинейная выборка — БИТ В БИТ та же, что в старом пути
+ * sdf_contact.comp (8 чтений углов ячейки, зажим индекса, 7 смешиваний). */
+float manual_at(SdfDesc d, uint slot, vec3 n) {
+    ivec3 dm = sdf_dims(d);
+    vec3 p = n - vec3(d.lo_dims.xyz);
+    vec3 f = floor(p);
+    vec3 t = p - f;
+    ivec3 i = ivec3(f);
+    uint base = slot * SDF_STRIDE;
+    float c[8];
+    for (int k = 0; k < 8; k++) {
+        ivec3 o = ivec3(k & 1, (k >> 1) & 1, (k >> 2) & 1);
+        ivec3 cc = clamp(i + o, ivec3(0), dm - 1);
+        c[k] = vals[base + uint((cc.z * dm.y + cc.y) * dm.x + cc.x)];
+    }
+    float a = mix(mix(c[0], c[1], t.x), mix(c[2], c[3], t.x), t.y);
+    float b = mix(mix(c[4], c[5], t.x), mix(c[6], c[7], t.x), t.y);
+    return mix(a, b, t.z);
+}
+
+uint hash_u(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float rnd(inout uint s) {
+    s = hash_u(s);
+    return float(s >> 8) * (1.0 / 16777216.0);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint slot = uint(pc.prm0.x + 0.5);
+    uint npts = uint(pc.prm0.y + 0.5);
+    if (i >= npts) return;
+    SdfDesc d = descs[slot];
+    if (!sdf_has_field(d)) return;
+
+#ifdef VF_FIELD_TEX
+    ivec3 dm = sdf_dims(d);
+    vec4 ra = regs[1u + slot * 2u];
+    uint s = hash_u(i * 747796405u + uint(pc.prm0.z) * 2891336453u + 1u);
+    vec3 u;
+    u.x = rnd(s);
+    u.y = rnd(s);
+    u.z = rnd(s);
+
+    /* ---------- ВИД 1: texelFetch ПРОТИВ SSBO, БИТ В БИТ ----------
+     * Гибридный режим (`VF_FIELD_TEX=2`) читает ранний отсев через
+     * `texelFetch`: это ДОЛЖЕН быть ровно тот тексель, что залит из SSBO.
+     * Всякая разница (адрес области, зажим края, округление формата) тут —
+     * ошибка, а не шум фильтра: допуск 0 бит. */
+    if (pc.prm1.y > 0.5) {
+        if (ra.w < 0.5) return;               /* области нет — сверять нечего */
+        /* Внутри сетки — случайный ЦЕЛЫЙ узел; в режиме границы одна ось
+         * уводится на 0.3 узла за край (зажим обязаны повторить оба пути). */
+        vec3 p = floor(u * vec3(dm));
+        if (pc.prm0.w > 0.5) {
+            ivec3 q = ivec3(min(p, vec3(dm - ivec3(1))));
+            float side = floor(u.z * 6.0);
+            bool outside = fract(u.z * 6.0) > 0.5;
+            int axis = int(min(side, 5.0)) % 3;
+            int at_hi = int(side) & 1;
+            p = vec3(q);
+            float edge = at_hi == 1 ? float(dm[axis] - 1) : 0.0;
+            if (outside) edge += at_hi == 1 ? 0.3 : -0.3;
+            p[axis] = edge;
+        }
+        ivec3 c = clamp(ivec3(p), ivec3(0), dm - ivec3(1));
+        float a = vals[slot * SDF_STRIDE + uint((c.z * dm.y + c.y) * dm.x + c.x)];
+        float b = texelFetch(field, ivec3(ra.xyz) + c, 0).r;
+        uint bits_a = floatBitsToUint(a);
+        uint bits_b = floatBitsToUint(b);
+        float e = bits_a == bits_b ? 0.0 : 1.0;
+        atomicAdd(outw[0], 1u);
+        atomicMax(outw[1], floatBitsToUint(e));
+        atomicAdd(outw[2], uint(e * 1e6));
+        atomicMax(outw[3], floatBitsToUint(abs(a)));
+        if (pc.prm1.x > 0.5) det[i] = vec4(e, p);
+        return;
+    }
+
+    /* Точка внутри сетки: координата узла дробная, в [0, dims−1]. */
+    vec3 span = vec3(dm - ivec3(1));
+    vec3 p = u * span;                        /* координаты узла, локальные */
+    /* РЕЖИМ ГРАНИЦЫ (prm0.w = 1): ось выбирается случайно, поперёк неё точка
+     * лежит РОВНО на крайнем узле или на 0.3 узла ЗА краем, а две другие
+     * координаты — ЦЕЛЫЕ узлы.
+     *
+     * Почему целые: у аппаратной линейной фильтрации позиция внутри текселя
+     * квантуется (на lavapipe ~1/256 текселя), и на дробной точке ошибка
+     * «сэмплер против ручной» сама по себе ~1e-4 узла — это шум фильтра, а не
+     * утечка соседа. На целом узле веса интерполяции 0/1, значение читается
+     * ТОЧНО, и остаётся только проверяемое: адрес области и зажим края. Без
+     * зажима точка «на 0.3 за краем» взяла бы соседнюю область с весом 0.7 —
+     * разница в разы, а не в микрометрах. */
+    if (pc.prm0.w > 0.5) {
+        vec3 r = vec3(rnd(s), rnd(s), rnd(s));
+        ivec3 q = ivec3(floor(r * vec3(dm - ivec3(1)) + vec3(0.5)));
+        float side = floor(u.z * 6.0);
+        bool outside = fract(u.z * 6.0) > 0.5;
+        int axis = int(min(side, 5.0)) % 3;
+        int at_hi = int(side) & 1;
+        p = vec3(q);
+        float edge = at_hi == 1 ? span[axis] : 0.0;
+        if (outside) edge += at_hi == 1 ? 0.3 : -0.3;
+        p[axis] = edge;
+    }
+    /* Эталон — ручная выборка по СВОИМ узлам области: точку за краем зажимаем
+     * так же, как её зажимает шейдер, — иначе сравнивались бы не две выборки,
+     * а ручная арифметика `mix(v, v, 0.7)` против точного текселя (это ~1 ulp
+     * на значение, к шву отношения не имеет). */
+    vec3 pm = pc.prm0.w > 0.5 ? clamp(p, vec3(0.0), span) : p;
+    float a = manual_at(d, slot, pm + vec3(d.lo_dims.xyz));
+    /* Та же адресация, что в бою: область в общей текстуре + зажим в шейдере. */
+    vec4 rb = regs[2u + slot * 2u];
+    vec3 td = regs[0].xyz;
+    vec3 t = clamp(ra.xyz + p, ra.xyz, ra.xyz + rb.xyz - vec3(1.0));
+    float b = textureLod(field, (t + 0.5) / td, 0.0).r;
+    float e = abs(a - b);
+    if (isnan(a) || isnan(b) || isinf(a) || isinf(b)) e = 1.0e30;
+    atomicAdd(outw[0], 1u);
+    atomicMax(outw[1], floatBitsToUint(e));
+    atomicAdd(outw[2], uint(min(e * 1e6, 4.0e9)));
+    atomicMax(outw[3], floatBitsToUint(abs(a)));
+    if (pc.prm1.x > 0.5) det[i] = vec4(e, p);
+#else
+    /* Вариант без sampler3D (VF_FIELD_TEX=0): сверять нечего. */
+    atomicAdd(outw[0], 0u);
+#endif
+}

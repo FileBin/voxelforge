@@ -43,6 +43,13 @@ layout(std430, set = 0, binding = 1) readonly buffer Values { float vals[]; };
 layout(std430, set = 0, binding = 2) buffer Verts { float vtx[]; };
 layout(std430, set = 0, binding = 3) buffer Idx { uint idx[]; };
 layout(std430, set = 0, binding = 4) buffer Cmds { uint cmd[]; };
+/* Таблица областей текстуры поля (см. sdf_contact.comp). Читается только для
+ * НОРМАЛЕЙ вершин (дробные точки): углы ячеек идут из SSBO, чтобы геометрия
+ * осталась бит-в-бит прежней. */
+layout(std430, set = 0, binding = 5) readonly buffer Regs { vec4 regs[]; };
+#ifdef VF_FIELD_TEX
+layout(set = 1, binding = 0) uniform sampler3D field;
+#endif
 /* Счётчик ГОТОВНОСТИ банка: сколько слотов дали хотя бы один треугольник
  * (indexCount > 0). Пишется сюда же марчером, читается CPU тем же путём, что
  * `stat` такта. pc.grid.z — номер банка (0/1). */
@@ -56,19 +63,56 @@ const int CUBE_TETS[48] = int[48](
     0, 1, 3, 8,  0, 3, 2, 8,
     4, 6, 7, 8,  4, 7, 5, 8);
 
-float at_node(SdfDesc d, uint base, ivec3 n) {
+float at_node(SdfDesc d, uint slot, ivec3 n) {
     ivec3 dm = sdf_dims(d);
     ivec3 c = clamp(n - d.lo_dims.xyz, ivec3(0), dm - ivec3(1));
     uint i = (uint(c.z) * uint(dm.y) + uint(c.y)) * uint(dm.x) + uint(c.x);
-    return vals[base + i];
+    return vals[slot * SDF_STRIDE + i];
 }
+
+#ifdef VF_FIELD_TEX
+/* Аппаратная выборка (sampler3D, VK_FILTER_LINEAR): узел поля — тексель,
+ * uv = (узел + 0.5)/dims, край зажат в [0.5/dims, 1−0.5/dims] — та же
+ * семантика, что у зажима индекса в `at_node`. В УЗЛЕ (целые координаты)
+ * веса фильтра равны 0/1, поэтому значение узла читается точно: углы ячеек
+ * для марчинга те же, что из SSBO. Индекс слота в массиве образов
+ * динамически однороден по группе (марчится одно тело). */
+float tex_node(uint slot, SdfDesc d, vec3 n) {
+    vec4 a = regs[1u + slot * 2u];
+    vec4 b = regs[2u + slot * 2u];
+    vec3 td = regs[0].xyz;
+    if (a.w < 0.5) {
+        /* Области нет — слот читается из SSBO (хост уже сказал об этом). */
+        vec3 p = n - vec3(d.lo_dims.xyz);
+        vec3 f = floor(p);
+        vec3 t = p - f;
+        ivec3 i = ivec3(f) + d.lo_dims.xyz;
+        float v000 = at_node(d, slot, i + ivec3(0, 0, 0));
+        float v100 = at_node(d, slot, i + ivec3(1, 0, 0));
+        float v010 = at_node(d, slot, i + ivec3(0, 1, 0));
+        float v110 = at_node(d, slot, i + ivec3(1, 1, 0));
+        float v001 = at_node(d, slot, i + ivec3(0, 0, 1));
+        float v101 = at_node(d, slot, i + ivec3(1, 0, 1));
+        float v011 = at_node(d, slot, i + ivec3(0, 1, 1));
+        float v111 = at_node(d, slot, i + ivec3(1, 1, 1));
+        float lo = mix(mix(v000, v100, t.x), mix(v010, v110, t.x), t.y);
+        float hi = mix(mix(v001, v101, t.x), mix(v011, v111, t.x), t.y);
+        return mix(lo, hi, t.z);
+    }
+    vec3 t = clamp(a.xyz + (n - vec3(d.lo_dims.xyz)), a.xyz, a.xyz + b.xyz - vec3(1.0));
+    return textureLod(field, (t + 0.5) / td, 0.0).r;
+}
+#endif
 
 /* Трилинейная выборка в ДРОБНОЙ точке сетки (в узлах, как `NodeField::sample`
  * на CPU). Нужна для нормали В ТОЧКЕ ВЕРШИНЫ: нормаль по узлу `gradient_node`
  * постоянна в пределах ячейки, а на стыке среза и грани тела её направление
  * скачет на десятки градусов — в кадре это «воксельные» квадраты затенения на
  * геометрически правильной поверхности. */
-float at_f(SdfDesc d, uint base, vec3 n) {
+float at_f(SdfDesc d, uint slot, vec3 n) {
+#ifdef VF_FIELD_TEX
+    return tex_node(slot, d, n);
+#else
     ivec3 dm = sdf_dims(d);
     vec3 rel = n - vec3(d.lo_dims.xyz);
     vec3 fl = floor(rel);
@@ -76,34 +120,35 @@ float at_f(SdfDesc d, uint base, vec3 n) {
     /* `at_node` принимает АБСОЛЮТНЫЕ узлы и сам вычитает lo — поэтому сюда
      * возвращаем абсолютный индекс, иначе lo вычитается дважды. */
     ivec3 i = ivec3(fl) + d.lo_dims.xyz;
-    float v000 = at_node(d, base, i + ivec3(0, 0, 0));
-    float v100 = at_node(d, base, i + ivec3(1, 0, 0));
-    float v010 = at_node(d, base, i + ivec3(0, 1, 0));
-    float v110 = at_node(d, base, i + ivec3(1, 1, 0));
-    float v001 = at_node(d, base, i + ivec3(0, 0, 1));
-    float v101 = at_node(d, base, i + ivec3(1, 0, 1));
-    float v011 = at_node(d, base, i + ivec3(0, 1, 1));
-    float v111 = at_node(d, base, i + ivec3(1, 1, 1));
+    float v000 = at_node(d, slot, i + ivec3(0, 0, 0));
+    float v100 = at_node(d, slot, i + ivec3(1, 0, 0));
+    float v010 = at_node(d, slot, i + ivec3(0, 1, 0));
+    float v110 = at_node(d, slot, i + ivec3(1, 1, 0));
+    float v001 = at_node(d, slot, i + ivec3(0, 0, 1));
+    float v101 = at_node(d, slot, i + ivec3(1, 0, 1));
+    float v011 = at_node(d, slot, i + ivec3(0, 1, 1));
+    float v111 = at_node(d, slot, i + ivec3(1, 1, 1));
     float a = mix(mix(v000, v100, t.x), mix(v010, v110, t.x), t.y);
     float c = mix(mix(v001, v101, t.x), mix(v011, v111, t.x), t.y);
     return mix(a, c, t.z);
+#endif
 }
 
 /* Градиент поля в дробной точке — ровно как `NodeField::gradient` на CPU
  * (центральные разности с шагом пол-узла по трилинейной выборке). Так нормаль
  * GPU совпадает с нормалью CPU-мешера, а не «одна на ячейку». */
-vec3 gradient_at(SdfDesc d, uint base, vec3 pn) {
+vec3 gradient_at(SdfDesc d, uint slot, vec3 pn) {
     const float h = 0.5;
-    float gx = at_f(d, base, pn + vec3(h, 0.0, 0.0)) - at_f(d, base, pn - vec3(h, 0.0, 0.0));
-    float gy = at_f(d, base, pn + vec3(0.0, h, 0.0)) - at_f(d, base, pn - vec3(0.0, h, 0.0));
-    float gz = at_f(d, base, pn + vec3(0.0, 0.0, h)) - at_f(d, base, pn - vec3(0.0, 0.0, h));
+    float gx = at_f(d, slot, pn + vec3(h, 0.0, 0.0)) - at_f(d, slot, pn - vec3(h, 0.0, 0.0));
+    float gy = at_f(d, slot, pn + vec3(0.0, h, 0.0)) - at_f(d, slot, pn - vec3(0.0, h, 0.0));
+    float gz = at_f(d, slot, pn + vec3(0.0, 0.0, h)) - at_f(d, slot, pn - vec3(0.0, 0.0, h));
     return vec3(gx, gy, gz);
 }
 
 /* Нормаль в точке вершины (pw — метры в системе тела, как pos[] ячейки). */
-vec3 normal_at(SdfDesc d, uint base, vec3 pw) {
+vec3 normal_at(SdfDesc d, uint slot, vec3 pw) {
     vec3 pn = (pw - d.shift.xyz) / max(d.step_pad.x, 1e-9);
-    vec3 g = gradient_at(d, base, pn);
+    vec3 g = gradient_at(d, slot, pn);
     float l2 = dot(g, g);
     if (l2 < 1e-24) return vec3(0.0);   /* вырожденный: решает геометрия */
     return g / sqrt(l2);
@@ -143,7 +188,7 @@ void put_tri(uint slot, uint at) {
  * взаимно уничтожался (шар r=1: 0.688 вместо 4.16), а нормали у двух вершин
  * принадлежали соседним — отсюда «изъеденная» поверхность. */
 void emit_tri(uint slot, vec3 va, vec3 vb, vec3 vc, vec3 cen_in,
-              SdfDesc d, uint base) {
+              SdfDesc d, uint fslot) {
     vec3 n = cross(vb - va, vc - va);
     vec3 mid = (va + vb + vc) / 3.0 - cen_in;
     /* счётчик индексов двигаем ДО записи (нужна атомарная выдача слота), но
@@ -168,9 +213,9 @@ void emit_tri(uint slot, vec3 va, vec3 vb, vec3 vc, vec3 cen_in,
      * бралась в узле `kn` (градиент «на воксель»), и на стыке среза с гранью
      * тела направление скакало на десятки градусов (p99 67–91°, до 162° —
      * то есть вывернутые): поверхность была верной, а затенение — квадратами. */
-    vec3 ga = normal_at(d, base, va);
-    vec3 gb = normal_at(d, base, vb);
-    vec3 gc = normal_at(d, base, vc);
+    vec3 ga = normal_at(d, fslot, va);
+    vec3 gb = normal_at(d, fslot, vb);
+    vec3 gc = normal_at(d, fslot, vc);
     /* Вырожденный градиент (плоское поле/край) — берём нормаль грани. */
     if (dot(ga, ga) < 0.5) ga = vec3(0.0);
     if (dot(gb, gb) < 0.5) gb = vec3(0.0);
@@ -211,7 +256,7 @@ void main() {
     if (slot >= uint(pc.grid.w)) return;
     SdfDesc d = descs[slot];
     if (!sdf_has_field(d)) return;
-    uint base = slot * SDF_STRIDE;
+    uint base = slot;   /* теперь это НОМЕР СЛОТА: SSBO адресуется slot*SDF_STRIDE */
     ivec3 dm = sdf_dims(d);
     ivec3 flo = d.lo_dims.xyz;
     ivec3 fhi = flo + dm - ivec3(1);

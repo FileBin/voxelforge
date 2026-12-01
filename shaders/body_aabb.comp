@@ -1,10 +1,24 @@
 #version 450
 #include "common.glsl"
 
-/* AABB тела для префильтра пар: один вызов на тело, цикл по его тетам.
- * Без этого tet_pairs отдаёт пары тел, которые вообще не соприкасаются
- * (просто делят клетку), и SAT тратит на них время. */
-layout(local_size_x = 64) in;
+/* AABB тела для префильтра пар: ОДНА РАБОЧАЯ ГРУППА НА ТЕЛО, потоки группы
+ * идут по его тетам с шагом `gl_WorkGroupSize.x`, габарит сводится веерной
+ * редукцией в разделяемой памяти.
+ *
+ * ПОЧЕМУ ТАК (найдено на реальном GPU, RX 6600): раньше потоков было 64 и
+ * каждый поток считал ОДНО тело — на сцене из 6 тел работали 6 потоков из 64,
+ * а каждый из них ПОСЛЕДОВАТЕЛЬНО обходил все теты своего тела. 59 % такта
+ * (17.5 мс из 29.7) уходило в простаивающий GPU. Теперь число групп = числу
+ * тел (`sim::P_BODYAABB`), внутри группы теты делятся между 256 потоками:
+ * тело из тысячи тетов — четыре итерации цикла и логарифмическая редукция.
+ *
+ * Формулы и СМЫСЛ не изменились: AABB = объединение габарита ТЕТОВ и
+ * ГАБАРИТА ПОЛЯ, раздутие — `0.5 * sdf_thick_of(d)`, без скорости. Поле и
+ * раздутие считает поток 0 (8 углов сетки — это десяток операций, делить их
+ * между потоками незачем). Порядок min/max не влияет на результат: min и max
+ * ассоциативны и точны, поэтому ответ ПОБИТОВО тот же, что у старого цикла. */
+
+layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) buffer Bodies { Body b[]; };
 layout(std430, set = 0, binding = 1) buffer Pool { vec4 tets[]; };
 layout(std430, set = 0, binding = 2) buffer Span { uvec2 span[]; };
@@ -27,18 +41,64 @@ vec3 qrot(vec4 q, vec3 v) {
     return v + w * t + cross(u, t);
 }
 
+/* Разделяемая память веера: vec4, а не vec3 — vec3 в std430 выравнивается на 16
+ * байт, отдельного выигрыша по памяти нет, а vec4 не даёт драйверу поводов
+ * для сюрпризов в раскладке. w не используется. */
+shared vec4 s_lo[gl_WorkGroupSize.x];
+shared vec4 s_hi[gl_WorkGroupSize.x];
+
 void main() {
-    uint i = gl_GlobalInvocationID.x;
+    /* Тело — номер ГРУППЫ, а не потока: все 256 потоков группы видят одно и то
+     * же тело, поэтому и ранний выход ниже, и `barrier()` исполняются всей
+     * группой (барьер в неоднородной ветке — неопределённое поведение). */
+    uint i = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
     if (i >= uint(pc.grid.w)) return;
 
-    Body x = b[i];
+    /* СПЯЩЕЕ ТЕЛО НЕ ДВИГАЕТСЯ: позу и поворот меняет только `integrate_pos`,
+     * а он спящие тела не трогает, — значит AABB в буфере от прошлого раза
+     * всё ещё верен, и пересчитывать его нечего. Исключение — первый такт
+     * после роста ёмкости: буфер `baabb` пересоздан и прошлых значений в нём
+     * нет, поэтому такт просит пересчитать ВСЕ тела (`prm2.y`, см. `sim::push`
+     * и `grow_capacity`). */
+    if (b[i].misc.y > 0.5 && pc.prm2.y <= 0.5) return;
+
     uint cnt = span[i].y;
     uint base = span[i].x;
     /* Кламп на чтение: пул — потолок и для span[] (см. TET_POOL_TETS). */
     if (base >= TET_POOL_TETS) cnt = 0u;
     else cnt = min(cnt, TET_POOL_TETS - base);
+
+    vec4 q = b[i].quat;
+    vec3 org = b[i].pos_r.xyz;
     vec3 lo = vec3(1e30);
     vec3 hi = vec3(-1e30);
+    /* Теты делятся между потоками группы: нет ни одного потока, который
+     * обходил бы всё тело целиком (раньше именно это и стояло в узком месте). */
+    for (uint t = lid; t < cnt; t += gl_WorkGroupSize.x) {
+        for (uint v = 0u; v < 4u; v++) {
+            vec3 p = qrot(q, tets[(base + t) * 4u + v].xyz) + org;
+            lo = min(lo, p);
+            hi = max(hi, p);
+        }
+    }
+    s_lo[lid] = vec4(lo, 0.0);
+    s_hi[lid] = vec4(hi, 0.0);
+    barrier();
+    /* Веерная редукция: половина потоков, потом четверть, ... Все потоки
+     * проходят все итерации барьера, работу делает только `lid < s`. */
+    for (uint s = gl_WorkGroupSize.x >> 1u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            s_lo[lid] = min(s_lo[lid], s_lo[lid + s]);
+            s_hi[lid] = max(s_hi[lid], s_hi[lid + s]);
+        }
+        barrier();
+    }
+    if (lid != 0u) return;
+
+    /* --- ДАЛЬШЕ ТОЛЬКО ПОТОК 0: габарит поля, раздутие, запись. ----------- */
+    lo = s_lo[0].xyz;
+    hi = s_hi[0].xyz;
     SdfDesc d = descs[i];
     /* РАЗДУТИЕ — КОНСТАНТА ТЕЛА: ПОЛОВИНА ЕГО СОБСТВЕННОЙ ТОЛЩИНЫ.
      * Никакого `|v|·dt` (раньше стояло именно оно): скорость в раздутии делает
@@ -63,13 +123,6 @@ void main() {
      * строится вовсе (`sdf_has_field` в проходе пар). */
     float infl = 0.5 * sdf_thick_of(d);
 
-    for (uint t = 0u; t < cnt; t++) {
-        for (uint v = 0u; v < 4u; v++) {
-            vec3 p = qrot(x.quat, tets[(base + t) * 4u + v].xyz) + x.pos_r.xyz;
-            lo = min(lo, p);
-            hi = max(hi, p);
-        }
-    }
     if (cnt == 0u && !sdf_has_field(d)) { lo = vec3(0.0); hi = vec3(0.0); }
     /* Габарит ПОЛЯ: он и есть настоящая поверхность контакта. Углы его сетки
      * в системе тела — shift + (lo .. lo+dims-1)*step. */
@@ -78,7 +131,7 @@ void main() {
         for (int c = 0; c < 8; c++) {
             vec3 n = (vec3(float(c & 1), float((c >> 1) & 1), float((c >> 2) & 1)) * dmax
                     + vec3(d.lo_dims.xyz)) * d.step_pad.x + d.shift.xyz;
-            vec3 p = qrot(x.quat, n) + x.pos_r.xyz;
+            vec3 p = qrot(q, n) + org;
             lo = min(lo, p);
             hi = max(hi, p);
         }

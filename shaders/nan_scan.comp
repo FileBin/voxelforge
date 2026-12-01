@@ -1,0 +1,165 @@
+#version 450
+#include "common.glsl"
+
+/* ДЕТЕКТОР НЕЧИСЕЛ (`VF_NAN_TRACE=1`).
+ *
+ * Симптом, ради которого он написан: после мержа вектора в игре ВСЯ арена
+ * схлопывалась в точку в центре — куб раскалывался, осколки и шар стягивались
+ * к нулю координат рывком, с мерцанием. Это классическая картина нечисла:
+ * поза становится NaN, и вся геометрия рисуется в нуле (а мерцание — чётные
+ * кадры считаются нормально, нечётные получают NaN).
+ *
+ * Проход НИЧЕГО НЕ МЕНЯЕТ в телах: он только читает их и складывает отчёт в
+ * маленький host-visible буфер. Хост ставит его ПОСЛЕ КАЖДОЙ стадии подшага
+ * (см. `Step` в sim.rs), поэтому отчёт отвечает на вопрос «на какой стадии
+ * поле впервые стало нечислом», а не только «стало ли».
+ *
+ * Что считается нечислом: `isnan` ИЛИ `isinf` — для физики это одно и то же
+ * (обе величины непригодны, и inf в позе через такт даёт NaN: inf−inf).
+ *
+ * Раскладка отчёта — 40 слов, зеркало `NAN_REP_WORDS`/`nan_report` в sim.rs:
+ *   0      — сколько тел сошли с ума на ЭТОЙ стадии (atomicAdd, копится за
+ *            прогон: итог «0» и есть приёмка «нечисла нет»);
+ *   1      — номер стадии (см. `nan_stage_name`);
+ *   2      — индекс тела;
+ *   3      — БИТОВАЯ МАСКА полей (1 pos, 2 quat, 4 vel, 8 ω, 16 inv_mass,
+ *            32 inv_i, 64 ang_i.w, 128 misc, 256 контакт в списке тела);
+ *   4..7   — pos_r, 8..11 — quat, 12..15 — vel_m, 16..19 — ang_i,
+ *   20..23  — inv_i_body, 24..27 — half_shape;
+ *   28     — такт (номер такта с начала прогона, задаёт хост);
+ *   29     — ЗАХВАТ: 0 — записи ещё нет, 1 — уже есть (atomicCompSwap).
+ *            Захват нужен, чтобы в отчёте остался ПЕРВЫЙ случай за прогон, а
+ *            не последний: пишет только тот поток, который захватил слово;
+ *   30     — номер контакта в списке тела (0xFFFFFFFF — контактов нет);
+ *   31..34 — n_pen этого контакта, 35..38 — point, 39 — meta (битами).
+ *
+ * Счётчик (слово 0) НЕ обнуляется сам: хост обнуляет буфер при создании, и
+ * «0 после 200 тактов» — это и есть доказательство отсутствия нечисел, а не
+ * отсутствие проверок.
+ */
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Bodies { Body b[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Lists { C list[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ListCount { uint lc[]; };
+layout(std430, set = 0, binding = 3) buffer Rep { uint rep[]; };
+
+bool bad(float v) { return isnan(v) || isinf(v); }
+bool bad3(vec3 v) { return any(isnan(v)) || any(isinf(v)); }
+bool bad4(vec4 v) { return any(isnan(v)) || any(isinf(v)); }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(pc.grid.w)) return;
+
+    Body x = b[i];
+    uint m = 0u;
+    if (bad3(x.pos_r.xyz) || bad(x.pos_r.w)) m |= 1u;
+    if (bad4(x.quat)) m |= 2u;
+    if (bad3(x.vel_m.xyz) || bad(x.vel_m.w)) m |= 4u;
+    if (bad3(x.ang_i.xyz)) m |= 8u;
+    if (bad(x.vel_m.w)) m |= 16u;              /* обратная масса */
+    if (bad3(x.inv_i_body.xyz)) m |= 32u;      /* обратный тензор */
+    if (bad(x.ang_i.w)) m |= 64u;
+    if (bad4(x.misc)) m |= 128u;
+
+    /* КОНТАКТ В СПИСКЕ ТЕЛА. Нечисло здесь ещё не поза, но оно уже
+     * приговор: `solve_contacts` умножит его на массу, и через такт поза
+     * будет в нуле. Отдельный бит нужен, чтобы отличить «шейдер контакта
+     * написал NaN» от «тело пришло с NaN». */
+    uint n = lc[i];
+    if (n > uint(CAP)) n = uint(CAP);
+    uint cbad = 0xFFFFFFFFu;
+    for (uint k = 0u; k < n; k++) {
+        C c = list[i * uint(CAP) + k];
+        bool bN = any(isnan(c.n_pen)) || any(isinf(c.n_pen));
+        bool bP = any(isnan(c.point)) || any(isinf(c.point));
+        if (bN || bP) { cbad = k; m |= 256u; break; }
+    }
+    if (m == 0u) {
+        /* ВОССТАНОВЛЕННЫЕ ПОЗЫ (`anchor.w < 0`): не нечисло, а срабатывание
+         * последнего рубежа в `integrate_pos` — там поза-нечисло не
+         * применяется, тело откатывается к прежней позе и СКОРОСТИ ГАСЯТСЯ.
+         * Считаем отдельно от нечисел: приёмка «0 нечисел» не должна прятать
+         * тот факт, что рубеж сработал (значит, нечисло где-то всё же было). */
+        if (x.anchor.w < 0.0) {
+            atomicAdd(rep[48], 1u);
+            atomicCompSwap(rep[49], 0u, i + 1u);
+        }
+        return;
+    }
+
+    atomicAdd(rep[0], 1u);
+    /* СТОРОЖ ХОСТА (ставится в конце такта, `prm2.y == 0`): первый испорченный
+     * слот ЭТОГО такта вместе с его маской, УПАКОВАННЫЕ в одно слово
+     * (`слот << 16 | маска`). Хост обнуляет слово 50 в 0xFFFFFFFF перед каждым
+     * тактом, поэтому `atomicMin` оставляет минимальный слот (и его маску) —
+     * одна атомарная операция вместо двух. Слово 51 — сколько тел нашлось.
+     * По номеру слота хост уничтожает ОДНО тело (политика владельца: лучше
+     * потерять тело, чем мир) и печатает `[invalid]`. */
+    atomicMin(rep[50], (i << 16) | m);
+    atomicAdd(rep[51], 1u);
+    if (atomicCompSwap(rep[29], 0u, 1u) != 0u) return;
+
+    rep[1] = uint(pc.prm2.y);
+    rep[2] = i;
+    rep[3] = m;
+    rep[4] = floatBitsToUint(x.pos_r.x);
+    rep[5] = floatBitsToUint(x.pos_r.y);
+    rep[6] = floatBitsToUint(x.pos_r.z);
+    rep[7] = floatBitsToUint(x.pos_r.w);
+    rep[8] = floatBitsToUint(x.quat.x);
+    rep[9] = floatBitsToUint(x.quat.y);
+    rep[10] = floatBitsToUint(x.quat.z);
+    rep[11] = floatBitsToUint(x.quat.w);
+    rep[12] = floatBitsToUint(x.vel_m.x);
+    rep[13] = floatBitsToUint(x.vel_m.y);
+    rep[14] = floatBitsToUint(x.vel_m.z);
+    rep[15] = floatBitsToUint(x.vel_m.w);
+    rep[16] = floatBitsToUint(x.ang_i.x);
+    rep[17] = floatBitsToUint(x.ang_i.y);
+    rep[18] = floatBitsToUint(x.ang_i.z);
+    rep[19] = floatBitsToUint(x.ang_i.w);
+    rep[20] = floatBitsToUint(x.inv_i_body.x);
+    rep[21] = floatBitsToUint(x.inv_i_body.y);
+    rep[22] = floatBitsToUint(x.inv_i_body.z);
+    rep[23] = floatBitsToUint(x.inv_i_body.w);
+    rep[24] = floatBitsToUint(x.half_shape.x);
+    rep[25] = floatBitsToUint(x.half_shape.y);
+    rep[26] = floatBitsToUint(x.half_shape.z);
+    rep[27] = floatBitsToUint(x.half_shape.w);
+    rep[28] = uint(pc.prm2.z);
+    rep[30] = cbad;
+    if (cbad != 0xFFFFFFFFu) {
+        C c = list[i * uint(CAP) + cbad];
+        rep[31] = floatBitsToUint(c.n_pen.x);
+        rep[32] = floatBitsToUint(c.n_pen.y);
+        rep[33] = floatBitsToUint(c.n_pen.z);
+        rep[34] = floatBitsToUint(c.n_pen.w);
+        rep[35] = floatBitsToUint(c.point.x);
+        rep[36] = floatBitsToUint(c.point.y);
+        rep[37] = floatBitsToUint(c.point.z);
+        rep[38] = floatBitsToUint(c.point.w);
+        rep[39] = uint(c.meta.x);
+        /* ПАРТНЁР: если нечисло «пришло» из его позы (контакт считается в мире
+         * ОБОИХ тел), это видно здесь — иначе искать надо в самом проходе
+         * контакта. Слова 40..47 — поза партнёра и его собственная маска. */
+        int j = c.meta.x;
+        if (j >= 0) {
+            Body o = b[uint(j)];
+            rep[40] = floatBitsToUint(o.pos_r.x);
+            rep[41] = floatBitsToUint(o.pos_r.y);
+            rep[42] = floatBitsToUint(o.pos_r.z);
+            rep[43] = floatBitsToUint(o.quat.x);
+            rep[44] = floatBitsToUint(o.quat.y);
+            rep[45] = floatBitsToUint(o.quat.z);
+            rep[46] = floatBitsToUint(o.quat.w);
+            uint om = 0u;
+            if (bad3(o.pos_r.xyz)) om |= 1u;
+            if (bad4(o.quat)) om |= 2u;
+            if (bad3(o.vel_m.xyz)) om |= 4u;
+            if (bad3(o.ang_i.xyz)) om |= 8u;
+            rep[47] = om;
+        }
+    }
+}

@@ -23,6 +23,19 @@ pub struct VfSemWait {
     pub value: u64,
 }
 
+/// Прямоугольник внутри 3D-образа (совпадает с `vf_img_rect` в C).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VfImgRect {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub w: u32,
+    pub h: u32,
+    pub d: u32,
+    pub src_off: usize,
+}
+
 #[repr(C)]
 pub struct VfDispatch {
     pub pipeline: *mut c_void,
@@ -53,17 +66,17 @@ pub struct VfDispatch {
 /// Раскладка обязана совпадать с `vf_step` в c/voxelforge_core.h.
 pub struct VfStep {
     pub pipeline: usize,
-    pub buffers: [usize; 5],
+    pub buffers: [usize; 6],
     pub n_buffers: u32,
     /// Push-константы как есть (96 Б максимум = 6 × vec4: добавился `prm2`
     /// маржи контакта) — POD, без выравниваний Rust.
     pub push: [u32; 24],
     pub groups: [u32; 3],
-    pub buf_off: [u64; 5],
-    pub buf_range: [u64; 5],
+    pub buf_off: [u64; 6],
+    pub buf_range: [u64; 6],
 }
 
-const _: () = assert!(std::mem::size_of::<VfStep>() == 240);
+const _: () = assert!(std::mem::size_of::<VfStep>() == 264);
 
 unsafe extern "C" {
     pub fn vf_init(out: *mut *mut c_void) -> VfStatus;
@@ -74,6 +87,8 @@ unsafe extern "C" {
     /// Предел диапазона одного дескриптора SSBO и его выравнивание.
     pub fn vf_max_storage_range(c: *mut c_void) -> u64;
     pub fn vf_storage_offset_align(c: *mut c_void) -> u64;
+    /// Предел стороны 3D-образа (maxImageDimension3D).
+    pub fn vf_max_3d_dim(c: *mut c_void) -> u32;
     pub fn vf_idle(c: *mut c_void) -> VfStatus;
 
     /// Погасить записанные команды (обнулить command buffer'ы и пулы
@@ -115,6 +130,49 @@ unsafe extern "C" {
         name: *const c_char,
         out: *mut *mut c_void,
     ) -> VfStatus;
+    /// Пайплайн с массивом образов поля в наборе 1 (`sampler3D field[]`).
+    /// `n_images` — размер массива (число слотов SDF); 0 — как `vf_pipeline_new`.
+    pub fn vf_pipeline_new_img(
+        c: *mut c_void,
+        spirv: *const u32,
+        bytes: usize,
+        n_buf: u32,
+        n_images: u32,
+        push: u32,
+        name: *const c_char,
+        out: *mut *mut c_void,
+    ) -> VfStatus;
+    /// Формат образа поля: 0 — R32_SFLOAT, 1 — R16_SFLOAT, -1 — линейная
+    /// фильтрация не поддержана (путь через sampler3D недоступен).
+    pub fn vf_field_format(c: *mut c_void) -> i32;
+    pub fn vf_field_format_note(c: *mut c_void) -> *const c_char;
+    pub fn vf_field_slots_max(c: *mut c_void) -> u32;
+    pub fn vf_image_new3d(
+        c: *mut c_void,
+        w: u32,
+        h: u32,
+        d: u32,
+        fmt: i32,
+        out: *mut *mut c_void,
+    ) -> VfStatus;
+    pub fn vf_image_free(c: *mut c_void, im: *mut c_void);
+    pub fn vf_image_upload(
+        c: *mut c_void,
+        im: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+    ) -> VfStatus;
+    /// Заливка ПАЧКИ прямоугольников в один образ одним submit'ом.
+    pub fn vf_image_upload_rects(
+        c: *mut c_void,
+        im: *mut c_void,
+        rects: *const VfImgRect,
+        n: u32,
+        src: *const c_void,
+    ) -> VfStatus;
+    pub fn vf_image_handle(im: *mut c_void) -> *mut c_void;
+    pub fn vf_image_bytes(im: *mut c_void) -> u32;
+    pub fn vf_images_bind(c: *mut c_void, imgs: *mut *mut c_void, n: u32) -> VfStatus;
     pub fn vf_pipeline_free(c: *mut c_void, p: *mut c_void);
     pub fn vf_run(c: *mut c_void, list: *mut VfDispatch, count: u32) -> VfStatus;
     /// Отправить такт и не ждать: результат читается на следующем.
@@ -217,6 +275,13 @@ pub struct GpuBody {
     /// Поза на начало такта — от неё рендер интерполирует между кадрами.
     pub prev_pos_r: [f32; 4],
     pub prev_quat: [f32; 4],
+    /// ОБРАТНЫЕ ГЛАВНЫЕ МОМЕНТЫ В СИСТЕМЕ ТЕЛА. xyz — 1/Ixx, 1/Iyy, 1/Izz
+    /// (диагональ тензора в собственных осях тела), w — скаляр-представитель
+    /// след/3, тот же, что в `ang_i.w`. Солвер применяет I⁻¹ в мире как
+    /// R·diag(xyz)·Rᵀ: у плоского осколка поворот вокруг нормали к плоскости
+    /// должен быть в разы «легче», чем опрокидывание, иначе он не падает с
+    /// ребра и «крутится не вокруг центра».
+    pub inv_i_body: [f32; 4],
 }
 
 impl GpuBody {
@@ -241,6 +306,14 @@ impl GpuBody {
             half_shape: [b.half[0] as f32, b.half[1] as f32, b.half[2] as f32, shape],
             prev_pos_r: [b.pos[0] as f32, b.pos[1] as f32, b.pos[2] as f32, b.radius],
             prev_quat: [b.rot[0] as f32, b.rot[1] as f32, b.rot[2] as f32, b.rot[3] as f32],
+            /* По умолчанию тензор изотропен — ровно прежний скаляр. Живой
+             * путь (`live::gpu_body`) подменяет xyz настоящей диагональю. */
+            inv_i_body: [
+                b.inv_inertia as f32,
+                b.inv_inertia as f32,
+                b.inv_inertia as f32,
+                b.inv_inertia as f32,
+            ],
         }
     }
 }
@@ -375,12 +448,24 @@ const P_MESHCMD: usize = 43;
 /// Второй источник пар (`sdf_ccd_pairs.comp`): кандидаты CCD по коридору
 /// ПОДШАГА дописываются в тот же буфер, где лежит результат AABB.
 const P_SDFCCDP: usize = 44;
+/// Сверка выборки поля (аппаратная линейная фильтрация против ручной): тест
+/// `sdf_tex_parity` — 10 000 точек на форму, max/средняя ошибка.
+const P_TEXPROBE: usize = 45;
+/// Карта минимумов по блокам 4³ (`sdf_blockmin.comp`): слово на блок поля —
+/// по ней контакт пропускает блоки перебора БЕЗ запаса маржи (точное условие).
+const P_SDFBLOCK: usize = 46;
+/// ДЕТЕКТОР НЕЧИСЕЛ (`VF_NAN_TRACE=1`, `nan_scan.comp`): читает буфер тел и
+/// складывает в отчёт первый случай, когда поле позы/скорости стало NaN/inf.
+/// Ставится хостом ПОСЛЕ КАЖДОЙ стадии подшага — так видно, на какой именно
+/// стадии поле впервые испортилось, а не только «испортилось». В обычном
+/// прогоне шагов с этим пайплайном в очереди нет вовсе.
+const P_NANSCAN: usize = 47;
 
 /// Имена пайплайнов в порядке `pipes` — ТОТ ЖЕ порядок, что у `P_*` выше и у
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
 /// стадии в диагностике производительности, поэтому список — единственный
 /// источник правды и для загрузки, и для таблицы.
-pub const PIPE_NAMES: [&str; 45] = [
+pub const PIPE_NAMES: [&str; 48] = [
     "integrate",
     "clear",
     "count",
@@ -426,14 +511,46 @@ pub const PIPE_NAMES: [&str; 45] = [
     "sdf_contact_cmd",
     "mesh_cmd",
     "sdf_ccd_pairs",
+    "sdf_tex_probe",
+    "sdf_blockmin",
+    "nan_scan",
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
-const PIPE_BUFNS: [u32; 45] = [
-    1, 3, 2, 3, 4, 2, 5, 4, 1, 1, 4, 4,
-    7, 3, 2, 4, 3, 8, 8, 6, 5, 1, 2, 3,
-    2, 2, 4, 9, 1, 9, 5, 6, 5, 6, 2, 2,
-    12, 6, 5, 5, 8, 7, 2, 1, 4,
+const PIPE_BUFNS: [u32; 48] = [
+    /* integrate: + list/lcount/warm — прогрев импульсов контактов */
+    4, 3, 2, 3, 4, 2, 5, 4, 1,
+    /* integrate_pos: + те же list/lcount/warm (запись итоговых λ в кэш) */
+    4, 4, 4,
+    7,
+    /* depenetrate: + поля тел (толщина для предела сдвига) */
+    4, 2, 4, 3, 8, 8, 6, 5, 1, 2, 3,
+    2, 2, 4, 9, 1,
+    /* sdf_contact: + таблица областей (sdf_regs) и карта минимумов (sdf_blocks) */
+    11,
+    5, 6, 5,
+    /* static_emit: + sdf_desc/sdf_vals (глубина — с изоповерхности поля) */
+    8, 2, 2,
+    /* ccd: + таблица областей текстуры; marching_tets: + она же */
+    12, 8, 5, 6, 8, 7, 2, 1, 4,
+    /* sdf_tex_probe — проба режимов текстуры */
+    5, 3,
+    /* nan_scan: тела + список контактов + счётчики + отчёт */
+    4,
 ];
+/// Пайплайны, которые читают поле через `sampler3D` (`set = 1`): массив
+/// образов по числу слотов. У остальных набора 1 нет вовсе, поэтому их SPIR-V
+/// собирается ровно один раз.
+pub fn pipe_uses_tex(name: &str) -> bool {
+    matches!(name, "sdf_contact" | "ccd" | "marching_tets" | "sdf_tex_probe")
+}
+/// Пайплайны, у которых есть ГИБРИДНЫЙ вариант SPIR-V (`VF_FIELD_TEX=2`):
+/// ранний отсев по одному значению в узле — `texelFetch` вместо `texture()`.
+/// Сейчас это только контакт: в CCD коридор считает `path_d` в ДРОБНОЙ точке
+/// пути (трилинейно — никуда не денешься), а марчер берёт углы ячеек из SSBO
+/// и `texture()` только для нормалей.
+pub fn pipe_has_hybrid(name: &str) -> bool {
+    matches!(name, "sdf_contact")
+}
 /// Ячеек на блок в параллельном скане (совпадает с 16 * 64 в шейдере).
 pub const SCAN_BLOCK: usize = 1024;
 /// Потолок изменений тел за одно событие (спавн/деспавн).
@@ -587,6 +704,109 @@ const PAIR_STAGE_IDS: [u32; 6] = [
 /// Совпадает с SDF_STRIDE в sdf_contact.comp / ccd.comp / shard_field.comp /
 /// marching_tets.comp (проверяет `shader_caps_match_sim`).
 pub const SDF_STRIDE: usize = 65024;
+/// ТРАССИРОВКА CCD (`VF_CCD_TRACE=1`): записи «что проход увидел и почему
+/// отказал» — по 16 чисел на запись, слоты нумеруются `atomicAdd` в слово 0.
+///
+/// Нужна для разбора промахов: без неё «пара не попала в CCD» и «пара попала,
+/// но поиск не нашёл корень» неразличимы снаружи (оба дают нулевые события), и
+/// приходится гадать по константам. Выключенный флаг — один целочисленный
+/// счётчик в такте, ни одной записи.
+pub const CCD_TRACE_W: usize = 16;
+pub const CCD_TRACE_RECS: usize = 2048;
+pub const CCD_TRACE_WORDS: usize = 1 + CCD_TRACE_RECS * CCD_TRACE_W;
+
+/// СТАДИИ, ПОСЛЕ КОТОРЫХ ДЕТЕКТОР НЕЧИСЕЛ СМОТРИТ ТЕЛА (`VF_NAN_TRACE=1`).
+///
+/// Номер — это `pc.prm2.y` в `nan_scan.comp`; имена печатает хост. Порядок —
+/// порядок подшага: контакты → коррекция → интеграция скоростей → солвер →
+/// интеграция поз. Именно поэтому отчёт отвечает «где впервые», а не «где-то».
+pub const NAN_STAGES: [&str; 6] = [
+    "static_emit",   /* 1: контакты со статикой */
+    "sdf_contact",   /* 2: контакты пар по полям */
+    "depenetrate",   /* 3: позиционная коррекция */
+    "integrate",     /* 4: гравитация + прогрев (скорости) */
+    "solve_apply",   /* 5: последняя итерация решателя (скорости) */
+    "integrate_pos", /* 6: поза из скорости */
+];
+/// Слов в отчёте детектора нечисел — зеркало раскладки в `nan_scan.comp`.
+/// 40 слов: счётчик, стадия, тело, маска, 6×vec4 тела, такт, захват, контакт.
+/// +8 слов (40..47) — поза ПАРТНЁРА того контакта и его собственная маска.
+/// 48 — сколько поз пришлось восстановить последним рубежом (`integrate_pos`),
+/// 49 — первое такое тело + 1 (0 — не было).
+pub const NAN_REP_WORDS: usize = 56;
+/// Слово «захват» (0 — отчёта нет, 1 — первый случай уже записан).
+const NAN_REP_CLAIM: usize = 29;
+/// Слово-счётчик срабатываний (копится за прогон; приёмка — «0»).
+const NAN_REP_COUNT: usize = 0;
+
+/// ОТЧЁТ ДЕТЕКТОРА НЕЧИСЕЛ (`VF_NAN_TRACE=1`, `GpuSim::read_nan_report`).
+///
+/// Один на прогон: пишется ПЕРВЫЙ случай, когда поле тела стало NaN/inf, —
+/// стадия, тело и маска полей. Счётчик `count` при этом копится, поэтому
+/// «count == 0» после прогона и есть доказательство, что нечисел не было.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NanReport {
+    /// Сколько раз детектор поймал нечисло за прогон (0 — нечисел не было).
+    pub count: u32,
+    /// Номер стадии с `NAN_STAGES` (0 — стадия не записана).
+    pub stage: u32,
+    /// Индекс тела.
+    pub body: u32,
+    /// Битовая маска испорченных полей (1 pos, 2 quat, 4 vel, 8 ω, 16 inv_mass,
+    /// 32 inv_i, 64 ang_i.w, 128 misc, 256 контакт в списке тела).
+    pub mask: u32,
+    pub pos: [f32; 4],
+    pub quat: [f32; 4],
+    pub vel: [f32; 4],
+    pub ang: [f32; 4],
+    pub inv_i: [f32; 4],
+    pub half: [f32; 4],
+    /// Номер такта с начала прогона.
+    pub tick: u32,
+    /// Номер контакта в списке тела (0xFFFFFFFF — нечисла в контакте нет).
+    pub contact: u32,
+    /// Партнёр того контакта (`C.meta.x`): −1 (0xFFFFFFFF) — статика.
+    pub partner: u32,
+    pub n_pen: [f32; 4],
+    pub point: [f32; 4],
+    /// Поза партнёра контакта (pos, quat) и его собственная маска нечисел
+    /// (`0` — партнёр чист, значит мусор родился в самом проходе контакта).
+    pub partner_pos: [f32; 3],
+    pub partner_quat: [f32; 4],
+    pub partner_mask: u32,
+    /// Сколько поз последний рубеж (`integrate_pos`) восстановил: нечисло не
+    /// применилось, тело осталось на прежней позе, скорости погашены.
+    pub restored: u32,
+    /// Первое восстановленное тело (0 — не было).
+    pub restored_body: u32,
+}
+
+impl NanReport {
+    /// Имя стадии для печати.
+    pub fn stage_name(&self) -> &'static str {
+        NAN_STAGES
+            .get(self.stage.saturating_sub(1) as usize)
+            .copied()
+            .unwrap_or("?")
+    }
+    /// Какие поля испорчены — строкой (`pos quat vel ω inv_mass …`).
+    pub fn fields(&self) -> String {
+        const NAMES: [&str; 9] = [
+            "pos", "quat", "vel", "ang", "inv_mass", "inv_i", "ang_w", "misc", "contact",
+        ];
+        let mut out: Vec<&str> = Vec::new();
+        for (k, nm) in NAMES.iter().enumerate() {
+            if (self.mask >> k) & 1 != 0 {
+                out.push(nm);
+            }
+        }
+        if out.is_empty() {
+            "-".into()
+        } else {
+            out.join(" ")
+        }
+    }
+}
 /// Слотов в таблице SDF: по слоту на тело плюс ОДИН служебный.
 ///
 /// Служебный слот нужен расколу: осколок №0 наследует слот родителя, а
@@ -650,6 +870,25 @@ pub const SDF_PAIR_CORNER: usize = 42;
 /// реально перебрал (не объём бокса, а число обработанных узлов). Пишется
 /// только при `VF_PAIR_HIST=1` — наблюдаемость, как и остальная гистограмма.
 pub const SDF_HIST_VISITED: usize = 43;
+/// Блоки карты минимумов: сколько блоков 4³ выставил перебор и сколько из них
+/// пропущено (`min_fs + min_ft > marg`). Только при `VF_PAIR_HIST=1`.
+pub const SDF_HIST_BLOCKS: usize = 44;
+pub const SDF_HIST_SKIP: usize = 45;
+/// Проверка точности отсева (`VF_BLOCKMAP=9`): ложные пропуски блоков и худший
+/// недобор маржи в микронах. В обычном прогоне не пишутся.
+pub const SDF_HIST_FALSESKIP: usize = 46;
+pub const SDF_HIST_FALSEDEF: usize = 47;
+/// КАРТА МИНИМУМОВ ПО БЛОКАМ `SDF_BLOCK³` узлов: слово на блок, то есть 1/64
+/// памяти поля. `SDF_BLOCK`/`SDF_BLOCK_STRIDE` — 1:1 с `common.glsl`.
+///
+/// По карте `sdf_contact.comp` пропускает блок перебора целиком: условие
+/// `min_fs(блок) + min_ft(блок) > marg` ТОЧНОЕ (трилинейная интерполяция не
+/// выходит за углы ячейки), поэтому запас не нужен и поведение не меняется.
+/// Блоков у поля ≤ `ceil(nx/4)·ceil(ny/4)·ceil(nz/4)`; при `SDF_STRIDE` узлах
+/// это ≤ 4096 для полей с наименьшей стороной ≥ 2. Не влезло — слот получает
+/// `dims2.w = 0` и считается старым перебором (карта не читается).
+pub const SDF_BLOCK: usize = 4;
+pub const SDF_BLOCK_STRIDE: usize = 4096;
 /// Слов в `sdf_paircnt` (1:1 с `SDF_CNT_WORDS` в `common.glsl`).
 ///
 /// Было 4 (пары, дроп, покрытие, сумма). Выросло под гистограмму пар: 32
@@ -685,6 +924,15 @@ pub struct SdfPairHist {
     /// Пары, отсеянные широкой фазой по ТОЧНОМУ расстоянию AABB там, где
     /// покомпонентный тест их пропускал (диагональный зазор).
     pub cut_corner: u32,
+    /// Блоки 4³, которые перебор выставил, и сколько из них пропущено картой
+    /// минимумов. Доля `skip / blocks` — прямой ответ «сколько дал отсев».
+    pub blocks: u64,
+    pub blocks_skip: u64,
+    /// `VF_BLOCKMAP=9`: блоков, пропущенных картой, в которых по узлам
+    /// НАШЁЛСЯ годный узел (ложный пропуск = потерянный контакт), и худший
+    /// недобор маржи в микрометрах. В обычном прогоне оба — ноль.
+    pub false_skip: u32,
+    pub false_def_um: u32,
     pub total_work: f64,
     pub buckets: [u32; SDF_HIST_BUCKETS],
 }
@@ -862,6 +1110,85 @@ fn mesh_buf_count(slots: usize, slots_per_buf: u32) -> usize {
     slots.div_ceil(spb).max(1)
 }
 
+/// Уложить область поля `need` (в текселях, кратно 4) в общую 3D-текстуру
+/// поля: (1) из списка освобождённых областей, (2) в существующую полосу по Z,
+/// (3) новой полосой. Возвращает тексельный origin или `None` — не влезло.
+///
+/// `bands`: `[z0, x-курсор, y-курсор, занятая глубина, высота полки]`.
+/// `reg_z` — курсор, с которого начнётся СЛЕДУЮЩАЯ полоса.
+///
+/// ИНВАРИАНТ: возвращённые прямоугольники не пересекаются — ни в XY (курсоры
+/// полок), ни по Z. Полоса вправе принять область ГЛУБЖЕ своей, пока та не
+/// залезает в следующую полосу; тогда её z-конец уходит за `reg_z`, поэтому
+/// курсор двигается за неё. Иначе следующая полоса легла бы поверх хвоста
+/// этой области, и два поля писались бы в одни тексели (это и давало
+/// расхождение образа с SSBO на 4 слотах из 47).
+///
+/// Чистая функция: тест `field_regions_never_overlap` проверяет инвариант
+/// без устройства.
+fn field_region_pack(
+    free: &mut Vec<[u32; 6]>,
+    bands: &mut Vec<[u32; 5]>,
+    reg_z: &mut u32,
+    tex: [u32; 3],
+    need: [u32; 3],
+) -> Option<[u32; 3]> {
+    let [w, h, d] = need;
+    let [tw, th, td] = tex;
+    if w > tw || h > th || d > td {
+        return None;
+    }
+    /* 1) точное/большее место из списка свободных */
+    for k in 0..free.len() {
+        let f = free[k];
+        if f[3] >= w && f[4] >= h && f[5] >= d {
+            free.remove(k);
+            return Some([f[0], f[1], f[2]]);
+        }
+    }
+    /* 2) существующая полоса по Z */
+    for k in 0..bands.len() {
+        let z0 = bands[k][0];
+        let limit = if k + 1 < bands.len() {
+            bands[k + 1][0]
+        } else {
+            td
+        };
+        if z0 + d > limit {
+            continue;
+        }
+        let b = &mut bands[k];
+        if b[1] + w > tw {
+            b[1] = 0;
+            b[2] += b[4];
+            b[4] = 0;
+        }
+        if b[1] + w <= tw && b[2] + h <= th {
+            let p = [b[1], b[2], b[0]];
+            b[1] += w;
+            if h > b[4] {
+                b[4] = h;
+            }
+            if d > b[3] {
+                b[3] = d;
+            }
+            let end = z0 + ((d + 3) & !3);
+            if end > *reg_z {
+                *reg_z = end;
+            }
+            return Some(p);
+        }
+    }
+    /* 3) новая полоса по Z */
+    if *reg_z + d <= td {
+        let z0 = *reg_z;
+        *reg_z += (d + 3) & !3;
+        bands.push([z0, w, 0, d, h]);
+        return Some([0, 0, z0]);
+    }
+    None
+}
+
 /// Плоскостей Вороного на осколок в запекании (совпадает с MAX_PLANES в
 /// shard_field.comp). У Вороного их n−1, у нас тел не больше 64.
 pub const SHARD_MAX_PLANES: usize = 64;
@@ -926,10 +1253,21 @@ pub const VF_STREAM_FRAME: u32 = 1;
 /// Контактов на тело. Было 24 — в плотной куче этого мало: часть контактов
 /// просто не попадала в список. Память: 64 тела x 64 контакта x 48 Б ≈ 200 КБ.
 pub const CAP: usize = 64;
-/// Body = 5 × vec4.
-pub const BODY_BYTES: usize = 144;
+/// Размер записи тела на устройстве. СЧИТАЕТСЯ ИЗ СТРУКТУРЫ, а не числом:
+/// раскладка обязана совпадать с `Body` в `shaders/common.glsl` (std430,
+/// vec4-поля без зазоров), и единственное, что нельзя рассинхронизировать, —
+/// это `size_of`. Раньше здесь стояло 144; с добавлением тензора инерции
+/// (`inv_i_body`) запись стала 160, и зашитое число молча обрезало её —
+/// солвер читал нулевую обратную инерцию и тела не вращались вообще.
+pub const BODY_BYTES: usize = std::mem::size_of::<GpuBody>();
 const WG: u32 = 64;
 pub const BODY_WG: u32 = 64;
+/// Размер рабочей группы `body_aabb.comp` (`local_size_x` в шейдере).
+/// Одна группа на ТЕЛО: потоки группы делят теты тела между собой, поэтому
+/// размер группы — это степень параллелизма ВНУТРИ тела, а не число тел в
+/// диспатче. Обязан совпадать с `layout(local_size_x = …)` в шейдере (сверяет
+/// тест `body_aabb_is_one_group_per_body`).
+pub const BODY_AABB_WG: u32 = 256;
 
 struct Step {
     pipe: usize,
@@ -966,6 +1304,21 @@ impl Default for Params {
             max_push: 3.0,
             margin: 5e-4,
             friction: 0.7,
+            /* УГЛОВОЕ ДЕМПФИРОВАНИЕ — ГЛОБАЛЬНАЯ КОНСТАНТА, ОДНА НА ВСЕ ФОРМЫ.
+             *
+             * 1.5 — прежнее значение, и оно возвращено: подбирать константу
+             * под один класс формы (шар) запрещено, потому что она меняет
+             * физику всем остальным. Именно подкрутка «1.5 → 0.2 под качение
+             * шара» и убила диссипацию вращения у плоских осколков: ω в покое
+             * перестала убывать (замер probe_rest_ball: спад за 50 тактов
+             * 37.6 % вместо ≥95 % — осколок с остаточным вращением «сам
+             * крутится»).
+             *
+             * Скорость качения задаёт НЕ эта константа, а трение в точке
+             * контакта: при правильной точке (на изоповерхности, одна для
+             * нормального и касательного импульса) момент трения ω×r
+             * физический. Если качение «вязнет», виновато трение, а не
+             * демпфирование. */
             ang_damp: 1.5,
             lo: [-0.05, 0.0, -0.05],
             hi: [4.2, 3.0, 4.2],
@@ -1032,6 +1385,22 @@ pub fn find_shaders(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+thread_local! {
+    /// ПРИНУДИТЕЛЬНЫЙ РЕЖИМ ВЫБОРКИ ПОЛЯ для текущего потока. Окружение
+    /// (`VF_FIELD_TEX`) читается как обычно, но тестам нужен явный режим: env
+    /// в параллельных тестах общий, а путь через образ надо проверять всегда.
+    /// Поток-локально, поэтому тесты не мешают друг другу.
+    static FIELD_TEX_FORCE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Выполнить `f` с принудительным режимом поля (0 SSBO, 1 texture, 2 гибрид).
+pub fn with_field_tex<T>(mode: u8, f: impl FnOnce() -> T) -> T {
+    FIELD_TEX_FORCE.with(|c| c.set(Some(mode)));
+    let out = f();
+    FIELD_TEX_FORCE.with(|c| c.set(None));
+    out
+}
+
 pub struct GpuSim {
     ctx: *mut c_void,
     pub name: String,
@@ -1060,6 +1429,26 @@ pub struct GpuSim {
     alloc_bytes: u64,
     /// Отключить сон (для отладки: видно всё, что не может разъехаться).
     pub skip_sleep: bool,
+    /// Прогрев импульсов контактов (warm start) между подшагами. `VF_WARM=0`
+    /// выключает — тогда каждый подшаг начинает с нуля, как раньше.
+    pub warm_start: bool,
+    /// A/B позиционной коррекции (`depenetrate.comp`): `VF_DEP_ROT=0` —
+    /// без ПОВОРОТА (перенос остаётся), `VF_DEP_MOVE=0` — без ПЕРЕНОСА
+    /// (поворот остаётся). Нужны, чтобы мерить вклад коррекции в поворот
+    /// числами, а не догадками; по умолчанию обе включены.
+    pub dep_rot: bool,
+    pub dep_move: bool,
+    /// A/B bias глубины в солвере: `VF_BIAS=0` выключает (`solve_contacts.comp`,
+    /// бит 128 в `pc.hi.w`).
+    pub bias_on: bool,
+    /// Поворот коррекции только когда РАЗБРОС глубин по пятну больше полшага
+    /// поля: ниже этого поверхность просто не известна точнее (шум поля
+    /// сравним с сигналом наклона). `VF_ROTGATE=0` выключает гейт (A/B).
+    pub rot_gate: bool,
+    /// Подшагов в текущем такте. Нужно только для пересчёта «доля за такт» в
+    /// «долю за подшаг» для позиционной коррекции (`depenetrate.comp`):
+    /// правило владельца — 20 % избытка за ТАКТ, а проход идёт на подшаге.
+    pub substeps: u32,
     bodies: [*mut c_void; 2],
     list: *mut c_void,
     imp: *mut c_void,
@@ -1096,6 +1485,8 @@ pub struct GpuSim {
     cellid: *mut c_void,
     /// Счётчик пар от tet_pairs.
     pair_count: *mut c_void,
+    /// Кэш накопленных импульсов контактов для прогрева (слот×слот).
+    warm: *mut c_void,
     /// Энергия самого сильного удара на тело (2 vec4 на тело).
     impact: *mut c_void,
     /// Кольцо событий раскола (3 vec4 на событие) и его счётчик — CPU
@@ -1138,8 +1529,35 @@ pub struct GpuSim {
     /// константа, потому что это политика (запас на дискретность затравок), и
     /// её цена меряется сравнением двух колонок на ОДНОМ бинаре.
     pub marg_steps: f32,
+    /// Отсев БЛОКОВ 4³ по карте минимумов (`VF_BLOCKMAP`, по умолчанию ВКЛ).
+    /// `0` — шейдер идёт прежним путём (карта строится, но не читается): так
+    /// цена и физика меряются ОДНИМ бинарём, без пересборки шейдеров.
+    pub block_skip: bool,
+    /// `VF_BLOCKMAP=9` — РЕЖИМ ПРОВЕРКИ отсева: пропущенные блоки
+    /// пересчитываются по узлам, ложные пропуски видны в гистограмме
+    /// (`SDF_HIST_FALSESKIP`). Только для замеров; по умолчанию выкл.
+    pub block_map_check: bool,
+    /// ЗАПАС ДЕШЁВОГО ОТСЕВА В ШАГАХ УЗЛА (`VF_REJECT_STEPS`, дефолт 2.0).
+    ///
+    /// Узел выбрасывается по ОДНОМУ чтению ближайшего узла чужого поля, если
+    /// `fs + ftn - K·шаг ≥ marg`. Ближайший узел отличается от трилинейного
+    /// значения не больше чем на 0.87 шага, поэтому безопасно любое K ≥ 0.87, а
+    /// большее K лишь ПЕРЕНОСИТ отсев раньше (дешевле) и поведения не меняет.
+    /// Меньшее — пускает заведомо негодные узлы (дороже). Параметр, а не
+    /// константа: этим замером проверяется, сколько стоит перестраховка.
+    pub reject_steps: f32,
     /// AABB тел для префильтра пар (2 vec4 на тело).
     baabb: *mut c_void,
+    /// ПЕРВЫЙ ТАКТ ПОСЛЕ ПЕРЕСОЗДАНИЯ `baabb`: просить `body_aabb.comp`
+    /// пересчитать AABB ВСЕХ тел, включая спящих (`prm2.y`).
+    ///
+    /// Зачем: спящее тело AABB не пересчитывает — его поза не меняется, и
+    /// прошлое значение в буфере верно (см. `body_aabb.comp`). Но рост ёмкости
+    /// (`grow_capacity`) освобождает `baabb` и выделяет новый, а в новом
+    /// буфере прошлых значений НЕТ — спящее тело унаследовало бы мусор, и
+    /// широкий проход считал бы пары по случайным числам. Флаг ставится в
+    /// `grow_capacity` и снимается в такте, когда push'и уже построены.
+    aabb_force: bool,
     /// Пары и их число известны только устройству (SAT берёт число из буфера).
     pub pairs_on_gpu: bool,
     /// Пары тетов строятся ВНУТРИ такта (одним submit'ом с ним), а не
@@ -1159,8 +1577,55 @@ pub struct GpuSim {
     /// смене геометрии; поза и поворот берутся шейдером из буфера тел.
     sdf_desc: *mut c_void,
     sdf_vals: *mut c_void,
+    /// КАРТА МИНИМУМОВ по блокам `SDF_BLOCK³` (`SDF_BLOCK_STRIDE` слов на слот):
+    /// по ней `sdf_contact.comp` пропускает блоки перебора целиком. Хранит
+    /// минимум значений узлов блока, то есть нижнюю границу поля — условие
+    /// пропуска точное, без запаса маржи. Перестраивается только на смену
+    /// геометрии (`build_block_maps`), не на такт.
+    sdf_blocks: *mut c_void,
     sdf_pairs: *mut c_void,
     sdf_paircnt: *mut c_void,
+    /// ПОЛЕ КАК 3D-ОБРАЗ (`VF_FIELD_TEX=1|2`, по умолчанию ВЫКЛ — SSBO): поле
+    /// слота — ОБЛАСТЬ в одной общей 3D-текстуре, шейдеры читают её через
+    /// `sampler3D` с `VK_FILTER_LINEAR`. `VF_FIELD_TEX=0` — прежний путь:
+    /// ручная трилинейная выборка из SSBO `sdf_vals` (он остаётся источником
+    /// истины: заливка идёт в оба, а запечённые шейдером поля копируются в
+    /// текстуру).
+    pub field_tex: bool,
+    /// Режим выборки поля: 0 — SSBO, 1 — всё через `texture()`, 2 — гибрид
+    /// (`texelFetch` на ранний отсев). 0 — когда путь через текстуру выключен.
+    pub field_tex_mode: u8,
+    /// Формат образа: 0 — R32_SFLOAT, 1 — R16_SFLOAT, -1 — нельзя (драйвер не
+    /// фильтрует линейно ни один из них).
+    pub field_fmt: i32,
+    /// Текстура (одна), её размеры в текселях и предел измерения устройства.
+    field_img: *mut c_void,
+    /// ПРЕЖНИЕ текстуры поля: кадр мог записать марчер с их дескриптором в
+    /// ещё не исполненный command buffer, поэтому при росте ёмкости образ НЕ
+    /// освобождается тут же, а живёт до `Drop` (как `mesh_retired`).
+    field_img_retired: Vec<*mut c_void>,
+    field_tex_dims: [u32; 3],
+    max_3d: u32,
+    /// Сколько слотов закладывается в объём текстуры (= sdf_slots).
+    field_img_slots: u32,
+    /// Запас объёма текстуры на укладку (полки тратят место на выравнивание
+    /// и остатки строк). Растёт, если область не поместилась.
+    field_tex_scale: f64,
+    /// Идёт пересоздание раскладки: повторных пересозданий из него не делаем.
+    field_tex_rebuilding: bool,
+    /// Таблица областей: `[0]` — размеры текстуры, `[1+2s]` — origin+признак,
+    /// `[2+2s]` — dims+step. Уходит в SSBO `sdf_regs`.
+    field_tab: Vec<[f32; 4]>,
+    field_tab_dirty: bool,
+    /// Размещение областей: по слоту (origin xyz + dims xyz) и свободные места.
+    field_regions: Vec<[u32; 6]>,
+    field_reg_used: Vec<bool>,
+    /// Полосы по Z: [z0, x-курсор, y-курсор, глубина, высота полки].
+    reg_bands: Vec<[u32; 5]>,
+    reg_free: Vec<[u32; 6]>,
+    reg_z: u32,
+    /// SSBO таблицы областей (читается шейдерами как `binding = bricks`).
+    sdf_regs: *mut c_void,
     /// `VkDispatchIndirectCommand` для контактов: x — сколько групп запускать
     /// (= реальное число пар), y = z = 1. Пишется стадией `sdf_contact_cmd`
     /// из счётчика пар, читается `vkCmdDispatchIndirect`. DEVICE-local: хост
@@ -1207,8 +1672,31 @@ pub struct GpuSim {
     pub sdf_collide: bool,
     /// CCD по SDF на устройстве (по умолчанию включён; VF_CCD=0 выключает).
     pub ccd: bool,
+    /// Трассировка CCD (`VF_CCD_TRACE=1`): проход пишет в `ccd_dbg`, что увидел
+    /// и почему отказал. На поведение не влияет — только записи.
+    pub ccd_trace: bool,
     /// Претензии CCD: пары и тела. Сбрасывается в нули перед тактом.
     ccd_claim: *mut c_void,
+    /// Трассировка CCD (`VF_CCD_TRACE=1`): 16 чисел на запись + счётчик.
+    ccd_dbg: *mut c_void,
+    /// ДЕТЕКТОР НЕЧИСЕЛ (`VF_NAN_TRACE=1`): после каждой стадии подшага хост
+    /// ставит `nan_scan.comp`, и тот пишет в этот буфер ПЕРВЫЙ случай, когда
+    /// поле тела стало NaN/inf (см. раскладку в `nan_scan.comp`). Счётчик
+    /// слова 0 копится за прогон, поэтому «0» после N тактов — это и есть
+    /// доказательство отсутствия нечисел. Буфер есть ВСЕГДА (160 Б): без
+    /// флага в него никто не пишет, и на такт не уходит ни одного лишнего
+    /// диспатча.
+    nan_rep: *mut c_void,
+    /// Включён ли детектор нечисел (env `VF_NAN_TRACE=1`).
+    pub nan_trace: bool,
+    /// СТОРОЖ ХОСТА: в конце каждого такта `nan_scan.comp` ищет тела с
+    /// нечислом в позе/скорости, хост уничтожает ОДНО такое тело за такт и
+    /// печатает `[invalid]`. Стоит ОДИН диспатч (n/64 групп) и 4 слова
+    /// чтения за такт — это дешевле, чем «мир схлопнулся в точку» у игрока.
+    /// `VF_NAN_WATCH=0` выключает (A/B и тесты на скорость).
+    pub nan_watch: bool,
+    /// Номер такта для отчёта детектора (растёт только при включённом флаге).
+    nan_tick: u32,
     /// Буферы меша на устройстве: вершины (6 float), индексы (u32) и
     /// indirect-команды — по буферам пула.
     ///
@@ -1501,6 +1989,12 @@ impl GpuSim {
         self.cap
     }
 
+    /// Сколько тел СЧИТАЕТСЯ сейчас (`pc.grid.w`) — по нему считается число
+    /// групп диспатча `body_aabb` (`g_aabb`). Пробам и тестам.
+    pub fn active_bodies(&self) -> usize {
+        self.n
+    }
+
     /// Потолок пула тетов на этот запуск (растёт вместе с ёмкостью).
     pub fn tets_capacity(&self) -> usize {
         self.pool_tets
@@ -1591,6 +2085,11 @@ impl GpuSim {
         let work_data = read(self.work, (old_pool + WG as usize) * 4);
         let desc_data = read(self.sdf_desc, old_sdf * 64);
         let sdf_data = read(self.sdf_vals, old_sdf * SDF_STRIDE * 4);
+        /* Карта минимумов переносится как есть: она зависит ТОЛЬКО от значений
+         * поля и размеров сетки (слот → блок), а слоты при росте сохраняются.
+         * Пересчитывать её проходом не нужно и нельзя: рост идёт между тактами,
+         * а лишний диспатч здесь — лишний submit в чужой поток. */
+        let blocks_data = read(self.sdf_blocks, old_sdf * SDF_BLOCK_STRIDE * 4);
         let part_words = old_cap * PARTS_PER_BODY * PART_WORDS * 4;
         let part_tab_data = read(self.part_tab, part_words);
         let part_cnt_data = read(self.part_cnt, old_cap * 4);
@@ -1632,10 +2131,18 @@ impl GpuSim {
          * и буферы мешей. */
         self.mesh_retired.push(self.sdf_desc);
         self.mesh_retired.push(self.sdf_vals);
+        /* Карта минимумов читает только тактовый поток (`sdf_contact`), а рост
+         * начинается с `vf_wait_stream(ctx, 0, 0)` — кадр её не видит и в
+         * command buffer не связывает, поэтому освобождаем сразу. */
+        free(self.sdf_blocks, old_sdf * SDF_BLOCK_STRIDE * 4);
+        /* Таблицу областей читает МАРЧЕР кадра — как и дескрипторы, она уходит
+         * в `retired` до Drop. */
+        self.mesh_retired.push(self.sdf_regs);
         free(self.sdf_pairs, sdf_pair_slots_for(old_cap) * 8);
         free(self.part_tab, part_words);
         free(self.part_cnt, old_cap * 4);
         free(self.ccd_claim, (CCD_PAIR_SLOTS + old_cap) * 4);
+        free(self.ccd_dbg, CCD_TRACE_WORDS * 4);
         /* Банки состояния ЧИТАЕТ КАДР: их хэндлы сидят в снимке, снятом до
          * роста, и могут быть привязаны в ещё ЗАПИСЫВАЕМОМ command buffer
          * окна. Уничтожить такой буфер — это VUID-vkDestroyBuffer-buffer-
@@ -1683,16 +2190,19 @@ impl GpuSim {
         let cand = mk((new_pool_tets + WG as usize) * STATIC_CH * 4, false);
         let static_score = mk(static_slots * 4, false);
         let static_win = mk(static_slots * 4, false);
-        let baabb = mk(new_cap * 32, false);
+        let baabb = mk(new_cap * 32, std::env::var("VF_AABB_DEBUG").is_ok());
         let lcount = mk(new_cap * 4, true);
         let cbody = mk(new_cap * 4, false);
         let impact = mk(new_cap * 32, true);
         let sdf_desc = mk(new_sdf * 64, true);
         let sdf_vals = mk(new_sdf * SDF_STRIDE * 4, true);
+        let sdf_blocks = mk(new_sdf * SDF_BLOCK_STRIDE * 4, true);
+        let sdf_regs = mk((1 + new_sdf * 2) * 16, true);
         let sdf_pairs = mk(new_pair_slots * 8, true);
         let part_tab = mk(new_cap * PARTS_PER_BODY * PART_WORDS * 4, true);
         let part_cnt = mk(new_cap * 4, true);
         let ccd_claim = mk((CCD_PAIR_SLOTS + new_cap) * 4, true);
+        let ccd_dbg = mk(CCD_TRACE_WORDS * 4, true);
         let bank = [
             mk(new_cap * BODY_BYTES, true),
             mk(new_cap * BODY_BYTES, true),
@@ -1742,6 +2252,8 @@ impl GpuSim {
             wr(span, &span_data);
             wr(work, &work_data);
             wr(sdf_vals, &sdf_data);
+            wr(sdf_blocks, &blocks_data);
+            wr(sdf_regs, &vec![0u8; (1 + new_sdf * 2) * 16]);
             wr(part_tab, &part_tab_data);
             for b in bank {
                 let zeros = vec![0u8; new_cap * BODY_BYTES];
@@ -1772,15 +2284,21 @@ impl GpuSim {
         self.static_win = static_win;
         self.static_slots = static_slots;
         self.baabb = baabb;
+        /* Свежий `baabb` прошлых AABB не содержит — спящие тела унаследовали бы
+         * мусор (см. поле `aabb_force`). Первый же такт пересчитает ВСЕ. */
+        self.aabb_force = true;
         self.lcount = lcount;
         self.cbody = cbody;
         self.impact = impact;
         self.sdf_desc = sdf_desc;
         self.sdf_vals = sdf_vals;
+        self.sdf_blocks = sdf_blocks;
+        self.sdf_regs = sdf_regs;
         self.sdf_pairs = sdf_pairs;
         self.part_tab = part_tab;
         self.part_cnt = part_cnt;
         self.ccd_claim = ccd_claim;
+        self.ccd_dbg = ccd_dbg;
         self.bank = bank;
         self.draw = draw;
         self.mesh_verts = mesh_verts;
@@ -1799,6 +2317,9 @@ impl GpuSim {
         self.alloc_bytes = self.alloc_bytes - removed.get() + added.get();
         self.cap = new_cap;
         self.sdf_slots = new_sdf;
+        /* Текстура поля была выделена по прежнему числу слотов — пересоздать
+         * под новую ёмкость и перелить поля (рост уже скопировал SSBO). */
+        self.field_tex_grow();
         self.sdf_pair_slots = new_pair_slots;
         self.pool_tets = new_pool_tets;
         /* Банк кадра пересоздан пустым: опубликовать тела заново, иначе
@@ -2025,6 +2546,12 @@ impl GpuSim {
         ];
         let ncells = dims[0] * dims[1] * dims[2];
 
+        /* AABB тел читаются хостом ТОЛЬКО в тестах и пробах (сверка формы после
+         * `body_aabb.comp`): по умолчанию буфер device-local, как и был.
+         * `VF_AABB_DEBUG=1` делает его host-visible — тогда `read_body_aabb`
+         * отдаёт содержимое, но платится PCIe за каждый доступ. */
+        let aabb_host = std::env::var("VF_AABB_DEBUG").is_ok();
+
         /* Всего выделено — для строки `[mem]`: без неё «стало меньше» не
          * отличить от «стало меньше, но всё ещё 1.4 ГиБ». */
         let alloc = std::cell::Cell::new(0u64);
@@ -2067,6 +2594,26 @@ impl GpuSim {
          * вместо бинарного поиска по префиксу на каждую запись. */
         let cellid = mk(MAX_CELL_TETS * 4, false);
         /* 8 слов: [0] пары, [1..] — диагностика прохода пар (см. bench). */
+        /* КЭШ КОНТАКТОВ ДЛЯ ПРОГРЕВА ИМПУЛЬСОВ (`integrate`/`integrate_pos`).
+         * Индекс — (слот тела)·(MAX_BODIES_CAP+1) + слот партнёра (512 — пол и
+         * стены), шаг фиксирован, поэтому спавн/деспавн не переставляет
+         * записи. 4 vec4-слова на пару: (метка, λn, λt1, λt2).
+         * При 512 слотах — 4.2 МБ, выделяется ОДИН раз: индексация не зависит
+         * от текущего числа тел.
+         *
+         * Обнуляем с хоста: host-visible память не обязана быть нулевой, а
+         * мусор в λ — это импульс из ниоткуда. */
+        let warm_slots = (MAX_BODIES_CAP + 1) * (MAX_BODIES_CAP + 1);
+        let warm = mk(warm_slots * 16, true);
+        {
+            let zeros = vec![0u8; warm_slots * 16];
+            unsafe {
+                check_status(
+                    vf_buffer_write(ctx, warm, 0, zeros.as_ptr() as *const c_void, zeros.len()),
+                    "warm_zero",
+                );
+            }
+        }
         let pair_count = mk(256, true);
         let impact = mk(cap * 32, true);
         let impact_ring = mk(MAX_EVENTS * 3 * 16, true);
@@ -2078,7 +2625,7 @@ impl GpuSim {
         let tetsums = mk(nblocks * 4, true);
         let bslots = mk(MAX_CHANGES * 4, true);
         let bstage = mk(MAX_CHANGES * BODY_BYTES, true);
-        let baabb = mk(cap * 32, false);
+        let baabb = mk(cap * 32, aabb_host);
         let lcount = mk(cap * 4, true);
         let cellcnt = mk(ncells as usize * 4, false);
         let starts = mk((ncells as usize + 1) * 4, false);
@@ -2090,6 +2637,15 @@ impl GpuSim {
          * с таким телом пропускает. */
         let sdf_desc = mk(sdf_slots * 64, true);
         let sdf_vals = mk(sdf_slots * SDF_STRIDE * 4, true);
+        /* Таблица областей текстуры поля: [0] — размеры текстуры (тексели),
+         * [1+2s] — тексельный origin области и признак «область есть»,
+         * [2+2s] — dims области в узлах и шаг. Пустая (нули) = областей нет,
+         * поле читается из SSBO. */
+        let sdf_regs = mk((1 + sdf_slots * 2) * 16, true);
+        /* Карта минимумов по блокам 4³: слово на блок, 1/64 памяти поля.
+         * host-visible, как и `sdf_vals`: её содержимое переносится при росте
+         * ёмкости обычным чтением/записью, отдельного прохода не нужно. */
+        let sdf_blocks = mk(sdf_slots * SDF_BLOCK_STRIDE * 4, true);
         let sdf_pairs = mk(sdf_pair_slots * 8, true);
         /* Счётчики дропа SDF-пар: [0] — число пар, [1..] — переполнение.
          * Host-visible: читаются по требованию (VF_DEBUG/проба), в такте
@@ -2119,6 +2675,24 @@ impl GpuSim {
          * там же, где его ждёт ccd.comp, поэтому первые PAIR_SLOTS слов
          * остаются (1 МиБ), а хвост под тела масштабируется. */
         let ccd_claim = mk((CCD_PAIR_SLOTS + cap) * 4, true);
+        let ccd_dbg = mk(CCD_TRACE_WORDS * 4, true);
+        /* Детектор нечисел: 160 Б host-visible. Размер НЕ зависит от cap —
+         * отчёт один на прогон, поэтому `grow` его не пересоздаёт. Память
+         * выделяется не нулевой: счётчик и слово-захват обнуляем ЯВНО, иначе
+         * «0 срабатываний» могло бы значить «а что там лежало?». */
+        let nan_rep = mk(NAN_REP_WORDS * 4, true);
+        unsafe {
+            check_status(
+                vf_buffer_write(
+                    ctx,
+                    nan_rep,
+                    0,
+                    [0u8; NAN_REP_WORDS * 4].as_ptr() as *const c_void,
+                    NAN_REP_WORDS * 4,
+                ),
+                "zero_nan_rep",
+            );
+        }
         /* Меши: вершины и индексы — только на устройстве (окно рисует из них),
          * indirect-команды — host-visible: их поля (instanceCount, firstIndex)
          * ставит CPU, а count набирает atomicAdd в шейдере. */
@@ -2201,6 +2775,13 @@ impl GpuSim {
                 vf_buffer_write(ctx, part_cnt, 0, zeros.as_ptr() as *const c_void, zeros.len()),
                 "part_cnt zero",
             );
+            /* Таблица областей текстуры поля — нули: «областей нет», пока поле
+             * не залито. Нулевой origin без признака активен=0 не читается. */
+            let zeros = vec![0u8; (1 + sdf_slots * 2) * 16];
+            check_status(
+                vf_buffer_write(ctx, sdf_regs, 0, zeros.as_ptr() as *const c_void, zeros.len()),
+                "sdf_regs zero",
+            );
         }
 
         /* Диагностика стадий: спрашиваем у драйвера, умеет ли он таймстемпы, и
@@ -2240,9 +2821,82 @@ impl GpuSim {
         }
 
         let mut pipes = Vec::new();
+        /* Поле как 3D-образ: формат выбирает ядро по фиче линейной фильтрации
+         * (R32, иначе R16), размер массива образов — число слотов SDF.
+         * `VF_FIELD_TEX=0` возвращает прежний путь (ручная трилинейная из
+         * SSBO) — на нём снимается база и проверяется паритет. */
+        /* ТРИ РЕЖИМА НА ОДНОМ БИНАРЕ (`VF_FIELD_TEX`):
+         *   0 — SSBO: ручная трилинейная из `sdf_vals` (база «до текстуры»);
+         *   1 — полное значение через `texture()`, ранний отсев — из SSBO;
+         *   2 — ГИБРИД: полное значение так же `texture()`, а ранний отсев по
+         *       ОДНОМУ значению — `texelFetch` (один тексель, без фильтра).
+         *
+         * Различие 1 и 2 — ровно в том, ОТКУДА берётся одно значение отсева:
+         * SSBO-чтение против выборки текселя. После карты минимумов блоков
+         * отсев стоит дороже прочего вместе взятого (`texture()` тянет 8 тапов
+         * даже в узле, где веса 0/1), и на RADV это стоило 14.3 мс против 10.9
+         * у SSBO. Шейдеры отличаются ВАРИАНТОМ SPIR-V (`_ssbo`/`_hybrid`), а не
+         * исполняемым файлом: замер «до/после» не зависит от сборки. */
+        let forced = FIELD_TEX_FORCE.with(|c| c.get());
+        let tex_mode: u8 = match forced {
+            Some(m) => m,
+            None => match std::env::var("VF_FIELD_TEX").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            /* ПО УМОЛЧАНИЮ — SSBO. После появления карты блоков путь через
+             * текстуру на RADV оказался на 20-30 % ДОРОЖЕ (14.3 против 10.9 мс
+             * на куче 45+шар): ранний отсев берёт одно значение, а
+             * фильтрованная выборка всегда тянет восемь тапов. Гибрид (2)
+             * пока не замерен на реальной карте — включать только по числу. */
+            _ => 0,
+            },
+        };
+        let want_tex = tex_mode != 0;
+        let fmt = unsafe { vf_field_format(ctx) };
+        let slots_max = unsafe { vf_field_slots_max(ctx) };
+        let self_field_tex = want_tex && fmt >= 0 && (sdf_slots as u32) <= slots_max;
+        if want_tex && !self_field_tex {
+            let why = if fmt < 0 {
+                "драйвер не фильтрует линейно R32/R16".to_string()
+            } else {
+                format!("слотов {sdf_slots} больше лимита массива сэмплеров {slots_max}")
+            };
+            eprintln!("[field] sampler3D выключен: {why} — остаётся ручная выборка из SSBO");
+        }
+        let field_img_slots = if self_field_tex { sdf_slots as u32 } else { 0 };
+        let _ = field_img_slots;
+        if self_field_tex {
+            let note = unsafe { CStr::from_ptr(vf_field_format_note(ctx)) }.to_string_lossy();
+            println!(
+                "[field] sampler3D включён: {note} · слотов {} · режим {}",
+                field_img_slots,
+                if tex_mode == 2 {
+                    "2 (гибрид: texelFetch на отсев)"
+                } else {
+                    "1 (texture на полное значение, отсев из SSBO)"
+                }
+            );
+        }
         for (i, nm) in PIPE_NAMES.iter().enumerate() {
             let nb = PIPE_BUFNS[i];
-            let path = shader_dir.join(format!("{nm}.spv"));
+            /* Поле как 3D-образ: у этих пайплайнов есть набор 1 — массив
+             * сэмплеров `field[slot]`. Имя файла SPIR-V зависит от пути:
+             * `X.spv` собран с `sampler3D` (аппаратная выборка), `X_ssbo.spv`
+             * — прежняя ручная трилинейная из SSBO. Один и тот же бинарь
+             * выбирает вариант по `VF_FIELD_TEX`. */
+            let tex = self_field_tex && pipe_uses_tex(nm);
+            let file = if !tex {
+                if pipe_uses_tex(nm) {
+                    format!("{nm}_ssbo.spv")
+                } else {
+                    format!("{nm}.spv")
+                }
+            } else if tex_mode == 2 && pipe_has_hybrid(nm) {
+                format!("{nm}_hybrid.spv")
+            } else {
+                format!("{nm}.spv")
+            };
+            let path = shader_dir.join(&file);
             let bytes = std::fs::read(&path)
                 .unwrap_or_else(|e| panic!("нет {path:?}: {e} (соберите: glslc)"));
             // Пустой .spv — это молча испорченная сборка шейдеров (так бывает, если
@@ -2264,14 +2918,26 @@ impl GpuSim {
             assert!(bytes.len() % 4 == 0, "SPIR-V не кратен 4 байтам");
             let mut p: *mut c_void = std::ptr::null_mut();
             let cname = std::ffi::CString::new(*nm).unwrap();
+            let n_img = if tex { 1 } else { 0 };
             unsafe {
                 check_status(
-                    vf_pipeline_new(
+                    vf_pipeline_new_img(
                         ctx,
                         bytes.as_ptr() as *const u32,
                         bytes.len(),
                         nb,
-                        80,
+                        n_img,
+                        /* ПРОБРАСЫВАЕТСЯ ВСЁ, ЧТО ОБЪЯВЛЕНО В `Push` (96 Б:
+                         * prm0..prm2). Было 80 — на vec4 меньше, чем в
+                         * `common.glsl`, и валидация ругалась ДВУМЯ VUID на
+                         * каждый пайплайн (`VkComputePipelineCreateInfo-layout-
+                         * 10069`: блок [0,96] вне диапазона [0,80] и
+                         * `vkCmdPushConstants-offset-01795`: CPU кладёт 96 Б в
+                         * 80-байтовый диапазон). На RADV это проходило молча
+                         * только потому, что драйвер не проверяет; на слое
+                         * валидации движок не проходил гейт ни на одном
+                         * коммите. Число обязано следовать за структурой. */
+                        std::mem::size_of::<Push>() as u32,
                         cname.as_ptr(),
                         &mut p,
                     ),
@@ -2318,6 +2984,21 @@ impl GpuSim {
             bytes_down: 0,
             alloc_bytes: alloc.get(),
             skip_sleep: false,
+            /* ПО УМОЛЧАНИЮ ВЫКЛЮЧЕН — см. отчёт: прогрев по паре на
+             * плотной куче (25 тел, 200 тактов) подкачивал энергию: |v|max на
+             * 20-м такте 0.35 → 9.8 м/с, дрейф 0.63 → 18.3 м. Причина:
+             * солвер Jacobi делит импульс на число контактов, поэтому
+             * ЗАВЫШЕННОЕ начальное приближение снимается не за одну
+             * итерацию (как у последовательного), а за ~n, и остаток остаётся
+             * в скорости. Код оставлен целиком (VF_WARM=1) — он верен по
+             * постановке и работает на одиночных контактах, но на куче
+             * требует последовательного/блочного солвера, а не Jacobi. */
+            warm_start: matches!(std::env::var("VF_WARM").as_deref(), Ok("1")),
+            dep_rot: !matches!(std::env::var("VF_DEP_ROT").as_deref(), Ok("0")),
+            dep_move: !matches!(std::env::var("VF_DEP_MOVE").as_deref(), Ok("0")),
+            bias_on: !matches!(std::env::var("VF_BIAS").as_deref(), Ok("0")),
+            rot_gate: !matches!(std::env::var("VF_ROTGATE").as_deref(), Ok("0")),
+            substeps: 1,
             bodies: [bodies_a, bodies_b],
             list,
             imp,
@@ -2335,6 +3016,7 @@ impl GpuSim {
             cell_tets,
             cellid,
             pair_count,
+            warm,
             impact,
             impact_ring,
             impact_cnt,
@@ -2360,7 +3042,24 @@ impl GpuSim {
             /* Маржа контакта в шагах узла: VF_MARG_STEPS (дефолт 3). Одно
              * значение на оба прохода — см. поле `marg_steps`. */
             marg_steps: marg_steps_of(std::env::var("VF_MARG_STEPS").ok().as_deref()),
+            /* Отсев блоков 4³ по карте минимумов — по умолчанию ВКЛ.
+             * `VF_BLOCKMAP=0` оставляет карту построенной, но не читаемой:
+             * A/B на одном бинаре. */
+            block_skip: !matches!(std::env::var("VF_BLOCKMAP").as_deref(), Ok("0")),
+            block_map_check: matches!(std::env::var("VF_BLOCKMAP").as_deref(), Ok("9")),
+            /* Запас дешёвого отсева в шагах узла (VF_REJECT_STEPS, дефолт 2).
+             * Политика: больше — раньше отсев (дешевле), меньше — осторожнее
+             * (дороже) при том же результате, пока K ≥ 0.87. */
+            reject_steps: std::env::var("VF_REJECT_STEPS")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| *v >= 0.5 && *v <= 8.0)
+                .unwrap_or(2.0),
             baabb,
+            /* Спящие тела AABB не пересчитывают (см. `body_aabb.comp`): в
+             * свежем буфере прошлых значений нет, поэтому ПЕРВЫЙ такт считает
+             * всех — и на создании, и после каждого роста ёмкости. */
+            aabb_force: true,
             pairs_on_gpu: false,
             inline_pairs: false,
             last_pairs_ms: 0.0,
@@ -2368,8 +3067,29 @@ impl GpuSim {
             n_pairs: 0,
             sdf_desc,
             sdf_vals,
+            sdf_blocks,
             sdf_pairs,
             sdf_paircnt,
+            /* Поле как 3D-образ: включено, если драйвер фильтрует линейно
+             * выбранный формат и слотов не больше лимита массива сэмплеров. */
+            field_tex: self_field_tex,
+            field_tex_mode: if self_field_tex { tex_mode } else { 0 },
+            field_fmt: fmt,
+            field_img: std::ptr::null_mut(),
+            field_img_retired: Vec::new(),
+            field_tex_dims: [0; 3],
+            max_3d: unsafe { vf_max_3d_dim(ctx) },
+            field_img_slots: if self_field_tex { sdf_slots as u32 } else { 0 },
+            field_tex_scale: 1.0,
+            field_tex_rebuilding: false,
+            field_tab: vec![[0.0f32; 4]; 1 + sdf_slots * 2],
+            field_tab_dirty: false,
+            field_regions: Vec::new(),
+            field_reg_used: Vec::new(),
+            reg_bands: Vec::new(),
+            reg_free: Vec::new(),
+            reg_z: 0,
+            sdf_regs,
             sdf_cmd,
             part_tab,
             part_cnt,
@@ -2405,7 +3125,13 @@ impl GpuSim {
              * VF_COLLIDE=gpu: он «жидкий», тела проходят друг сквозь друга. */
             sdf_collide: !matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("gpu")),
             ccd: !matches!(std::env::var("VF_CCD").as_deref(), Ok("0")),
+            ccd_trace: std::env::var("VF_CCD_TRACE").is_ok(),
             ccd_claim,
+            ccd_dbg,
+            nan_rep,
+            nan_trace: std::env::var("VF_NAN_TRACE").is_ok(),
+            nan_watch: !matches!(std::env::var("VF_NAN_WATCH").as_deref(), Ok("0")),
+            nan_tick: 0,
             ccd_zero: vec![0u8; (CCD_PAIR_SLOTS + cap) * 4],
             mesh_verts,
             mesh_idx,
@@ -2624,10 +3350,44 @@ impl GpuSim {
         steps.push(Step {
             indirect: None,
             pipe: P_STATEMIT,
-            bufs: vec![a, self.tets, self.span, self.static_win, self.list, self.lcount],
+            bufs: vec![
+                a,
+                self.tets,
+                self.span,
+                self.static_win,
+                self.list,
+                self.lcount,
+                /* Поле тела: по нему считается ГЛУБИНА контакта со статикой
+                 * (тет — только разметка занятости, поверхность — изополе).
+                 * Без этого шар r=0.14 садился на пол по оболочке тетов
+                 * (±0.105) и «тонул» на 3.5 см — см. шапку static_emit.comp. */
+                self.sdf_desc,
+                self.sdf_vals,
+            ],
             push,
             groups: [g_body, 1, 1],
         });
+    }
+
+    /// ШАГ ДЕТЕКТОРА НЕЧИСЕЛ (`VF_NAN_TRACE=1`).
+    ///
+    /// Читает текущий буфер тел и список контактов, ничего не меняя, и, если
+    /// нашёл NaN/inf, кладёт в отчёт ПЕРВЫЙ случай (стадия, тело, маска полей,
+    /// значения). Хост ставит его после каждой стадии подшага — поэтому
+    /// отчёт отвечает «на какой стадии поле впервые испортилось», а не «где-то
+    /// испортилось». `stage` — номер в `NAN_STAGES` (1..6), он же `pc.prm2.y`.
+    fn nan_step(&self, buf: *mut c_void, base: Push, stage: u32) -> Step {
+        let mut p = base;
+        p.prm2[1] = stage as f32;
+        p.prm2[2] = self.nan_tick as f32;
+        let g = ((self.n + WG as usize - 1) / WG as usize) as u32;
+        Step {
+            indirect: None,
+            pipe: P_NANSCAN,
+            bufs: vec![buf, self.list, self.lcount, self.nan_rep],
+            push: p,
+            groups: [g.max(1), 1, 1],
+        }
     }
 
     fn push(&self, h: f32, cell_groups: u32) -> Push {
@@ -2635,7 +3395,25 @@ impl GpuSim {
         let p = self.params;
         Push {
             prm0: [h, p.gravity, p.ang_damp, p.friction],
-            prm1: [p.beta, p.max_push, p.margin, p.cell],
+            /* prm1.x — ДОЛЯ ИЗБЫТКА ГЛУБИНЫ ЗА ПОДШАГ для позиционной
+             * коррекции (`depenetrate.comp`). Политика задана «20 % за такт»
+             * (`Params::beta`), а проход идёт на каждом из `substeps`
+             * подшагов — поэтому переводим так, чтобы за такт вышло ровно
+             * 1−(1−beta): f = 1−(1−beta)^(1/substeps).
+             *
+             * Раньше в этом поле лежал коэффициент Baumgarte: глубина
+             * переводилась в СКОРОСТЬ, и тело выстреливало из пола.
+             * prm1.y — предел сдвига, м/с × h (тоже прежний max_push). */
+            prm1: [
+                if self.substeps > 1 {
+                    1.0 - (1.0 - p.beta).powf(1.0 / self.substeps as f32)
+                } else {
+                    p.beta
+                },
+                p.max_push,
+                p.margin,
+                p.cell,
+            ],
             grid: [self.dims[0], self.dims[1], self.dims[2], self.n as i32],
             /* lo.w — порог энергии раскола: отдельного vec4 в push-константах
              * нет (128 Б — гарантированный минимум), а это поле пустовало. */
@@ -2648,12 +3426,39 @@ impl GpuSim {
                 p.hi[1],
                 p.hi[2],
                 (if self.ccd { 1.0 } else { 0.0 }) + (if self.pair_stats { 2.0 } else { 0.0 })
-                    + (if self.pair_hist { 4.0 } else { 0.0 }),
+                    + (if self.pair_hist { 4.0 } else { 0.0 })
+                    + (if self.ccd_trace { 8.0 } else { 0.0 })
+                    + (if self.warm_start { 0.0 } else { 16.0 })
+                    + (if self.dep_rot { 0.0 } else { 32.0 })
+                    + (if self.dep_move { 0.0 } else { 64.0 })
+                    + (if self.bias_on { 0.0 } else { 128.0 })
+                    + (if self.rot_gate { 512.0 } else { 0.0 }),
             ],
             /* x — маржа контакта в шагах узла: ОДНО значение на перебор
              * (`sdf_contact.comp`) и на отсев широкой фазы
-             * (`sdf_pairs_parts.comp`). */
-            prm2: [self.marg_steps, 0.0, 0.0, 0.0],
+             * (`sdf_pairs_parts.comp`).
+             * y — ПЕРЕСЧИТАТЬ AABB И СПЯЩИМ (`body_aabb.comp`): 1 в первом
+             * такте после создания/роста буфера `baabb`, иначе 0. Остальные
+             * проходы поле не читают.
+             * z — РЕЖИМ ОТСЕВА БЛОКОВ по карте минимумов:
+             *   0  — ВЫКЛ (`VF_BLOCKMAP=0`): шейдер идёт прежним путём;
+             *   1  — ВКЛ (по умолчанию);
+             *   9  — ВКЛ + ПРОВЕРКА (пропущенные блоки пересчитываются по
+             *        узлам, ложные пропуски — в счётчики гистограммы).
+             * Одно поле на A/B и на проверку — сборка шейдеров одна.
+             * w — запас дешёвого отсева в шагах узла (`VF_REJECT_STEPS`). */
+            prm2: [
+                self.marg_steps,
+                if self.aabb_force { 1.0 } else { 0.0 },
+                if self.block_map_check {
+                    9.0
+                } else if self.block_skip {
+                    1.0
+                } else {
+                    0.0
+                },
+                self.reject_steps,
+            ],
         }
     }
 
@@ -2968,12 +3773,29 @@ impl GpuSim {
     ) {
         /* Подшагов всегда ровно substeps: от скорости зависит только то, как
          * часто пересобираются контакты (группы), а не длина шага. */
+        /* Образы слотов, если состав тел менялся с прошлого такта: правка
+         * дескрипторного набора ждёт тишину устройства, поэтому делается
+         * ОДИН раз здесь, а не в каждом dispatch. */
+        self.field_tex_bind();
         let total = substeps.max(1);
+        /* Доля позиционной коррекции задана «за такт» — проходу нужен счётчик
+         * подшагов (см. `push`). */
+        self.substeps = total;
+        /* Номер такта — только для отчёта детектора нечисел: без флага счётчик
+         * не растёт вовсе, и на такт не уходит ни одной лишней операции. */
+        if self.nan_trace {
+            self.nan_tick = self.nan_tick.wrapping_add(1);
+        }
         let groups = chunks.clamp(1, total);
         let per_group = (total + groups - 1) / groups;
         let mut left = total;
         let h = dt / total as f32;
         let g_body = ((self.n as u32) + WG - 1) / WG;
+        /* `body_aabb.comp` — ОДНА РАБОЧАЯ ГРУППА НА ТЕЛО (см. `BODY_AABB_WG`):
+         * групп ровно n, а не ceil(n/64). Раньше делилось на группы по 64
+         * потока, и на сцене из 6 тел работали 6 потоков из 64 — это и было
+         * 59 % такта на реальном GPU (17.5 мс из 29.7, RX 6600). */
+        let g_aabb = self.n as u32;
         let g_pairs = if self.pairs_on_gpu {
             ((MAX_PAIRS as u32) + WG - 1) / WG
         } else {
@@ -3032,6 +3854,23 @@ impl GpuSim {
                         self.ccd_zero.len(),
                     );
                 }
+                if self.ccd && self.ccd_trace {
+                    /* счётчик записей трассировки: слово 0 буфера */
+                    vf_buffer_write(self.ctx, self.ccd_dbg, 0, [0u8; 4].as_ptr() as *const c_void, 4);
+                }
+                /* СТОРОЖ ХОСТА: слово 50 — «минимальный испорченный слот»
+                 * (упакован `слот << 16 | маска`), поэтому перед тактом оно
+                 * взводится в максимум, а 51 (их число) — в ноль. 8 байт
+                 * на такт: дешевле любого чтения тел. */
+                if self.nan_watch || self.nan_trace {
+                    vf_buffer_write(
+                        self.ctx,
+                        self.nan_rep,
+                        50 * 4,
+                        [0xFFFF_FFFFu32, 0u32].as_ptr() as *const c_void,
+                        8,
+                    );
+                }
                 if self.sdf_collide {
                     /* Счётчики широкого прохода SDF — в ноль НА ТАКТ: дроп по
                      * буферу/покрытию и СУММА пар (`SDF_PAIR_SUM`) копятся по
@@ -3079,6 +3918,8 @@ impl GpuSim {
                     self.impact_ring,
                     self.impact_cnt,
                     self.ccd_claim,
+                    self.sdf_regs,
+                    self.ccd_dbg,
                 ],
                 push: push_ccd,
                 groups: [self.n as u32, 1, 1],
@@ -3175,8 +4016,12 @@ impl GpuSim {
                         pipe: P_BODYAABB,
                         bufs: vec![a, self.tets, self.span, self.baabb, self.sdf_desc],
                         push: push_ab,
-                        groups: [g_body, 1, 1],
+                        groups: [g_aabb, 1, 1],
                     });
+                    /* Флаг «пересчитать и спящим» израсходован: `push_ab` уже
+                     * несёт его в себе, а последующие такты снова полагаются
+                     * на прошлые AABB спящих тел. */
+                    self.aabb_force = false;
                     steps.push(Step {
                         indirect: None,
                         pipe: if self.sdf_parts { P_SDFPAIRSP } else { P_SDFPAIRS },
@@ -3229,6 +4074,12 @@ impl GpuSim {
                 }
                 /* 3. Статика и пары полей — в ТОТ ЖЕ список контактов. */
                 self.push_static(&mut steps, a, push, g_body);
+                /* ДЕТЕКТОР НЕЧИСЕЛ: после контактов со статикой. Именно здесь
+                 * рождается `C.n_pen`/`C.point`, и нечисло в НИХ ещё не поза,
+                 * но уже приговор (солвер умножит на массу). */
+                if self.nan_trace {
+                    steps.push(self.nan_step(a, push, 1));
+                }
                 if self.sdf_collide {
                     /* Контакты по полям: пары уже лежат в буфере, число пар
                      * шейдер читает сам — CPU его не знает и не ждёт.
@@ -3252,6 +4103,12 @@ impl GpuSim {
                             self.sdf_paircnt,
                             self.part_tab,
                             self.part_cnt,
+                            /* Таблица областей текстуры (binding 9) и карта
+                             * минимумов блоков (binding 10) — обе нужны
+                             * контакту: первая адресует поле в текстуре,
+                             * вторая пропускает блоки перебора. */
+                            self.sdf_regs,
+                            self.sdf_blocks,
                         ],
                         push,
                         groups: [g_sdf.max(1), 1, 1],
@@ -3272,6 +4129,11 @@ impl GpuSim {
                     push,
                     groups: [g_body, 1, 1],
                 });
+                /* ДЕТЕКТОР НЕЧИСЕЛ: список контактов собран целиком — статика,
+                 * пары полей и отбор. Отсюда начинается всё, что меняет тела. */
+                if self.nan_trace {
+                    steps.push(self.nan_step(a, push, 2));
+                }
                 /* Энергия удара — по снимку скоростей ПОДШАГА; проход идёт на
                  * каждом подшаге и копит максимум (снаряд долетает не сразу). */
                 steps.push(Step {
@@ -3284,18 +4146,37 @@ impl GpuSim {
                 steps.push(Step {
                     indirect: None,
                     pipe: P_DEP,
-                    bufs: vec![a, self.list, self.lcount],
+                    /* Поля тел: у позиционной коррекции предел сдвига — ДОЛЯ
+                     * СВОЕЙ ТОЛЩИНЫ (`sdf_thick_of` + габарит тетов), а не
+                     * сантиметры: тонкий осколок не должен выталкиваться из
+                     * окна обнаружения контакта. */
+                    bufs: vec![a, self.list, self.lcount, self.sdf_desc],
                     push,
                     groups: [g_body, 1, 1],
                 });
+                /* ДЕТЕКТОР НЕЧИСЕЛ: после позиционной коррекции. Здесь тело
+                 * первый раз ДВИГАЕТСЯ в этом подшаге, и именно здесь формула
+                 * `θ = M⁻¹·Σ r×n·excess` может выдать мусор. */
+                if self.nan_trace {
+                    steps.push(self.nan_step(a, push, 3));
+                }
                 /* 4. Подшаг: интеграция → итерации → позиции. */
                 steps.push(Step {
                     indirect: None,
                     pipe: P_INTEGRATE,
-                    bufs: vec![a],
+                    /* list/lcount/warm — прогрев импульсов контактов: список
+                     * здесь ещё тот, что собран на этом подшаге (SDF-путь)
+                     * или на прошлом (тет-путь), и кэш по паре тел даёт
+                     * начальное приближение вместо нуля. */
+                    bufs: vec![a, self.list, self.lcount, self.warm],
                     push,
                     groups: [g_body, 1, 1],
                 });
+                /* ДЕТЕКТОР НЕЧИСЕЛ: после интеграции скоростей (гравитация,
+                 * демпфирование, прогрев импульсов). */
+                if self.nan_trace {
+                    steps.push(self.nan_step(a, push, 4));
+                }
                 for it in 0..iterations {
                     let (src, dst) = if it % 2 == 0 { (a, b) } else { (b, a) };
                     steps.push(Step {
@@ -3312,15 +4193,38 @@ impl GpuSim {
                         push,
                         groups: [g_body, 1, 1],
                     });
+                    /* ДЕТЕКТОР НЕЧИСЕЛ: после ПОСЛЕДНЕЙ итерации солвера —
+                     * только там итог, и только там имеет смысл смотреть;
+                     * на каждой из 50 итераций это стоило бы 50 диспатчей
+                     * ради того же ответа. */
+                    if self.nan_trace && it + 1 == iterations {
+                        steps.push(self.nan_step(dst, push, 5));
+                    }
                 }
                 steps.push(Step {
                     indirect: None,
                     pipe: P_POS,
-                    bufs: vec![a],
+                    /* Тот же список + кэш: после последней итерации в
+                     * C.meta лежат итоговые λ — их и записываем в кэш. */
+                    bufs: vec![a, self.list, self.lcount, self.warm],
                     push,
                     groups: [g_body, 1, 1],
                 });
+                /* ДЕТЕКТОР НЕЧИСЕЛ: после интегрирования ПОЗЫ — последнее место,
+                 * где рождается NaN в позиции/кватернионе. Если он появился
+                 * здесь, виновато интегрирование позы (или мусор в скорости,
+                 * принесённый предыдущими стадиями). */
+                if self.nan_trace {
+                    steps.push(self.nan_step(a, push, 6));
+                }
             }
+        }
+        /* СТОРОЖ ХОСТА: ОДИН скан тел в конце такта (не по стадиям — стадии
+         * нужны только разбору). Политика владельца: «лучше потерять одно
+         * тело, чем весь мир» — по этому скану хост уничтожает испорченное
+         * тело и пишет `[invalid]`, а мир продолжает считать. */
+        if self.nan_watch || self.nan_trace {
+            steps.push(self.nan_step(a, push, 0));
         }
         if !self.skip_sleep {
             steps.push(Step {
@@ -3493,6 +4397,7 @@ impl GpuSim {
     }
 
     fn frame_ex(&mut self, dt: f32, substeps: u32, iterations: u32, external_contacts: bool) {
+        self.substeps = substeps.max(1);
         let h = dt / substeps as f32;
         let g_body = ((self.n as u32) + WG - 1) / WG;
         let biggest = (self.n as u32).max(self.ncells as u32);
@@ -3506,7 +4411,7 @@ impl GpuSim {
             steps.push(Step {
                 indirect: None,
                 pipe: P_INTEGRATE,
-                bufs: vec![a],
+                bufs: vec![a, self.list, self.lcount, self.warm],
                 push,
                 groups: [g_body, 1, 1],
             });
@@ -3607,7 +4512,7 @@ impl GpuSim {
             steps.push(Step {
                 indirect: None,
                 pipe: P_POS,
-                bufs: vec![a],
+                bufs: vec![a, self.list, self.lcount, self.warm],
                 push,
                 groups: [g_body, 1, 1],
             });
@@ -3735,6 +4640,511 @@ impl GpuSim {
     /// Элемент — `Some((поле, shift))`, где `shift` = `origin - центроид` в
     /// системе тела (см. `LiveBody::sdf_shift`). `None` или поле, не влезающее
     /// в слот, оставляют дескриптор нулевым: шейдер такую пару пропускает.
+    ///
+    /// ---------- ПОЛЕ КАК 3D-ОБРАЗ (`VF_FIELD_TEX`) ----------
+    /// ТЕКСТУРА одна на контекст (создаётся при создании мира), а поле каждого
+    /// слота — ОБЛАСТЬ в ней. Таблица областей уходит в SSBO `sdf_regs`:
+    /// `[0]` — размеры текстуры, `[1+s*2]` — тексельный origin и признак
+    /// «область есть», `[2+s*2]` — размеры области в узлах и шаг.
+    ///
+    /// Адресация в шейдере: `t = origin + (узел − lo)`, зажим в
+    /// `[origin, origin + dims − 1]`, затем `uv = (t + 0.5)/размеры текстуры`.
+    /// Зажим — В ШЕЙДЕРЕ, поэтому край области не смешивается с соседней, а
+    /// крайние тексели свои (прежняя семантика «зажим индекса на край»).
+    ///
+    /// Почему область, а не образ на тело: лист дерева тетов — такая же
+    /// область со своим шагом, то есть адаптив — смена ДАННЫХ в таблице, а не
+    /// кода выборки.
+    fn field_tex_create(&mut self) {
+        if !self.field_tex || !self.field_img.is_null() {
+            return;
+        }
+        /* Объём — как у SSBO значений (слот · SDF_STRIDE) плюс запас на укладку:
+         * полки тратят место на выравнивание и остатки строк, поэтому при
+         * неудаче запас растёт (`field_tex_rebuild`). */
+        let texels =
+            (((self.field_img_slots as f64) * SDF_STRIDE as f64) * self.field_tex_scale).ceil() as u64;
+        let texels = texels.max(4);
+        let side = (texels as f64).cbrt().ceil().max(1.0) as u32;
+        let side = side.next_power_of_two().min(self.max_3d);
+        let d = ((texels + (side as u64 * side as u64) - 1) / (side as u64 * side as u64))
+            .max(1) as u32;
+        let d = ((d + 3) / 4 * 4).min(self.max_3d);
+        if (side as u64) * (side as u64) * (d as u64) < texels {
+            /* Не влезло в предел измерения 3D-текстуры: путь через sampler3D
+             * выключается, поле читается из SSBO (см. `field_tex`). */
+            eprintln!(
+                "[field] {texels} текселей не влезают в 3D-текстуру {side}×{side}×{d} (предел {}) — остаётся SSBO",
+                self.max_3d
+            );
+            self.field_tex = false;
+            return;
+        }
+        let mut im: *mut c_void = std::ptr::null_mut();
+        let st = unsafe { vf_image_new3d(self.ctx, side, side, d, self.field_fmt, &mut im) };
+        if st.code != 0 {
+            let msg = unsafe { CStr::from_ptr(st.msg) }.to_string_lossy();
+            eprintln!("[field] текстура {side}×{side}×{d} не создалась: {msg} — остаётся SSBO");
+            self.field_tex = false;
+            return;
+        }
+        self.field_img = im;
+        self.field_tex_dims = [side, side, d];
+        self.field_tab[0] = [side as f32, side as f32, d as f32, 0.0];
+        /* Пул областей: полосы по Z, внутри полосы — полки в XY. */
+        self.field_regions = vec![[0u32; 6]; self.sdf_slots];
+        self.field_reg_used = vec![false; self.sdf_slots];
+        self.reg_bands.clear();
+        self.reg_free.clear();
+        self.reg_z = 0;
+        println!(
+            "[field] текстура поля {}×{}×{} = {} МиБ ({} текселей, формат {})",
+            side,
+            side,
+            d,
+            (side as u64 * side as u64 * d as u64 * if self.field_fmt == 0 { 4 } else { 2 }) >> 20,
+            side as u64 * side as u64 * d as u64,
+            if self.field_fmt == 0 { "R32_SFLOAT" } else { "R16_SFLOAT" }
+        );
+        /* Дескриптор один и на весь мир: сэмплер + текстура, набор set 1. */
+        let mut one = [im];
+        let st = unsafe { vf_images_bind(self.ctx, one.as_mut_ptr(), 1) };
+        check_status(st, "vf_images_bind");
+        self.field_tab_dirty = true;
+    }
+
+    /// Тексельная область под размеры поля: переиспользуется, если новая
+    /// сетка не больше прежней (типичный случай — раскол даёт поле мельче).
+    fn field_region_get(&mut self, slot: usize, dims: [usize; 3]) -> Option<[u32; 3]> {
+        let need = [
+            ((dims[0] + 3) & !3) as u32,
+            ((dims[1] + 3) & !3) as u32,
+            ((dims[2] + 3) & !3) as u32,
+        ];
+        if self.field_reg_used.get(slot).copied().unwrap_or(false) {
+            let cur = self.field_regions[slot];
+            if cur[3] >= dims[0] as u32 && cur[4] >= dims[1] as u32 && cur[5] >= dims[2] as u32 {
+                return Some([cur[0], cur[1], cur[2]]);
+            }
+            /* Старая область мала — освобождаем и берём новую. */
+            self.reg_free.push(cur);
+            self.field_reg_used[slot] = false;
+        }
+        field_region_pack(
+            &mut self.reg_free,
+            &mut self.reg_bands,
+            &mut self.reg_z,
+            self.field_tex_dims,
+            need,
+        )
+    }
+
+    /// Залить поле слота в его область и записать строку таблицы.
+    fn field_tex_upload_from(&mut self, slot: usize, dims: [usize; 3], step: f32, src: &[f32]) {
+        if !self.field_tex || slot >= self.sdf_slots || dims.contains(&0) {
+            return;
+        }
+        if src.len() < dims[0] * dims[1] * dims[2] {
+            return;
+        }
+        self.field_tex_create();
+        if !self.field_tex {
+            return;
+        }
+        let mut org = self.field_region_get(slot, dims);
+        let mut tries = 0;
+        while org.is_none() && !self.field_tex_rebuilding && tries < 3 && self.field_tex_scale < 4.0 {
+            /* Места не хватило: запас объёма растёт на 60 % и раскладка
+             * строится заново. Ограничение 4× — чтобы «не влезло» никогда не
+             * превращалось в бесконечный рост памяти; после него слот честно
+             * остаётся на SSBO, с сообщением. */
+            let scale = (self.field_tex_scale * 1.6).min(4.0);
+            eprintln!(
+                "[field] под область слота {slot} {dims:?} не хватило {:?} — пересоздаю с запасом ×{scale:.2}",
+                self.field_tex_dims
+            );
+            self.field_tex_rebuild(self.sdf_slots, scale);
+            if !self.field_tex {
+                break;
+            }
+            org = self.field_region_get(slot, dims);
+            tries += 1;
+        }
+        let Some(org) = org else {
+            eprintln!(
+                "[field] область слота {slot} {dims:?} не влезла в текстуру {:?} — слот на SSBO (reg_z {})",
+                self.field_tex_dims, self.reg_z
+            );
+            self.field_reg_used[slot] = false;
+            self.field_tab[1 + slot * 2][3] = 0.0;
+            self.field_tab_dirty = true;
+            return;
+        };
+        let n = dims[0] * dims[1] * dims[2];
+        let rect = VfImgRect {
+            x: org[0],
+            y: org[1],
+            z: org[2],
+            w: dims[0] as u32,
+            h: dims[1] as u32,
+            d: dims[2] as u32,
+            src_off: 0,
+        };
+        let st = unsafe {
+            if self.field_fmt == 0 {
+                vf_image_upload_rects(
+                    self.ctx,
+                    self.field_img,
+                    &rect,
+                    1,
+                    src.as_ptr() as *const c_void,
+                )
+            } else {
+                let hv: Vec<u16> = src[..n].iter().map(|v| f32_to_f16(*v)).collect();
+                vf_image_upload_rects(
+                    self.ctx,
+                    self.field_img,
+                    &rect,
+                    1,
+                    hv.as_ptr() as *const c_void,
+                )
+            }
+        };
+        check_status(st, "field_tex_upload");
+        self.field_tab[1 + slot * 2] = [org[0] as f32, org[1] as f32, org[2] as f32, 1.0];
+        self.field_tab[2 + slot * 2] = [dims[0] as f32, dims[1] as f32, dims[2] as f32, step];
+        self.field_tab_dirty = true;
+    }
+
+    /// Залить образ слота из SSBO: значения уже на устройстве (их запёк
+    /// шейдер — `shard_field.comp`). CPU получает их читанием слота: он
+    /// host-visible, а событие редкое (раскол), и область текстуры всё равно
+    /// заливается с хоста.
+    fn field_tex_from_ssbo(&mut self, slot: usize, dims: [usize; 3], step: f32) {
+        if !self.field_tex || slot >= self.sdf_slots || dims.contains(&0) {
+            return;
+        }
+        let n = dims[0] * dims[1] * dims[2];
+        if n > SDF_STRIDE {
+            return;
+        }
+        let mut v = vec![0.0f32; n];
+        unsafe {
+            let st = vf_buffer_read(
+                self.ctx,
+                self.sdf_vals,
+                slot * SDF_STRIDE * 4,
+                v.as_mut_ptr() as *mut c_void,
+                n * 4,
+            );
+            if st.code != 0 {
+                check_status(st, "field_tex_from_ssbo read");
+                return;
+            }
+        }
+        self.bytes_down += (n * 4) as u64;
+        self.field_tex_upload_from(slot, dims, step, &v);
+    }
+
+    /// РОСТ ЁМКОСТИ: текстура поля выделена по числу слотов, поэтому при росте
+    /// она пересоздаётся под новую ёмкость.
+    fn field_tex_grow(&mut self) {
+        if !self.field_tex || self.field_img_slots as usize >= self.sdf_slots {
+            return;
+        }
+        let scale = self.field_tex_scale;
+        self.field_tex_rebuild(self.sdf_slots, scale);
+    }
+
+    /// ПЕРЕСОЗДАТЬ ТЕКСТУРУ поля (новое число слотов и/или запас объёма) и
+    /// разложить области заново; поля переливаются из SSBO значений.
+    ///
+    /// Зачем пересоздавать: полки раскладывают области по ОСЯМ, и остаток
+    /// строки/слоя — чистая потеря. Когда её не хватило, дешевле один раз
+    /// выделить текстуру на 60 % больше и перелить поля (событие смены
+    /// геометрии), чем держать запас на худший случай всё время: 513 слотов
+    /// «на всякий» — это 512×512×128 R32 = 128 МиБ на сцену из пяти тел.
+    /// Старый образ уходит в `field_img_retired`: кадр мог записать марчер с
+    /// его дескриптором в ещё не исполненный command buffer.
+    fn field_tex_rebuild(&mut self, nslots: usize, scale: f64) {
+        if !self.field_tex {
+            return;
+        }
+        let mut raw = vec![0u8; nslots * 64];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_desc,
+                    0,
+                    raw.as_mut_ptr() as *mut c_void,
+                    raw.len(),
+                ),
+                "field rebuild/desc",
+            );
+        }
+        if !self.field_img.is_null() {
+            self.field_img_retired.push(self.field_img);
+            self.field_img = std::ptr::null_mut();
+        }
+        self.field_img_slots = nslots as u32;
+        self.field_tex_scale = scale;
+        self.field_tab = vec![[0.0f32; 4]; 1 + nslots * 2];
+        self.field_regions.clear();
+        self.field_reg_used.clear();
+        self.reg_bands.clear();
+        self.reg_free.clear();
+        self.reg_z = 0;
+        self.field_tab_dirty = true;
+        self.field_tex_create();
+        if !self.field_tex {
+            return;
+        }
+        /* Строки с нулевыми dims — слоты без поля: их пропускаем, таблица
+         * остаётся «области нет» (шейдер читает такое поле из SSBO). */
+        self.field_tex_rebuilding = true;
+        for slot in 0..nslots {
+            let d = unsafe { &*(raw[slot * 64..].as_ptr() as *const SdfDescGpu) };
+            let dims = [
+                d.lo_dims[3] as usize,
+                d.dims2[0] as usize,
+                d.dims2[1] as usize,
+            ];
+            if dims.contains(&0) {
+                continue;
+            }
+            let n = dims[0] * dims[1] * dims[2];
+            if n > SDF_STRIDE {
+                continue;
+            }
+            let mut v = vec![0.0f32; n];
+            unsafe {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.sdf_vals,
+                        slot * SDF_STRIDE * 4,
+                        v.as_mut_ptr() as *mut c_void,
+                        n * 4,
+                    ),
+                    "field rebuild/vals",
+                );
+            }
+            self.bytes_down += (n * 4) as u64;
+            self.field_tex_upload_from(slot, dims, d.step_pad[0], &v);
+        }
+        self.field_tex_rebuilding = false;
+        /* ДИАГНОСТИКА (VF_FIELD_TEX_DEBUG=1): раскладка после пересборки и
+         * пересечения активных областей — «два поля в одних текселях» видно
+         * без разбора полок. */
+        if std::env::var("VF_FIELD_TEX_DEBUG").is_ok() {
+            let mut act: Vec<(usize, [u32; 6])> = Vec::new();
+            for s in 0..nslots {
+                if self.field_reg_used.get(s).copied().unwrap_or(false) {
+                    act.push((s, self.field_regions[s]));
+                }
+            }
+            for (s, r) in &act {
+                println!(
+                    "[field-dbg] слот {s} · origin [{},{},{}] · dims [{},{},{}]",
+                    r[0], r[1], r[2], r[3], r[4], r[5]
+                );
+            }
+            for i in 0..act.len() {
+                for j in i + 1..act.len() {
+                    let (a, b) = (act[i].1, act[j].1);
+                    let hit = a[0] < b[0] + b[3] && b[0] < a[0] + a[3]
+                        && a[1] < b[1] + b[4] && b[1] < a[1] + a[4]
+                        && a[2] < b[2] + b[5] && b[2] < a[2] + a[5];
+                    if hit {
+                        println!(
+                            "[field-dbg] ПЕРЕСЕЧЕНИЕ слотов {} и {}",
+                            act[i].0, act[j].0
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Погасить область слота (слот освобождён/поле снято).
+    pub fn field_tex_clear(&mut self, slot: usize) {
+        if slot >= self.sdf_slots || !self.field_tex {
+            return;
+        }
+        if self.field_reg_used.get(slot).copied().unwrap_or(false) {
+            self.reg_free.push(self.field_regions[slot]);
+            self.field_reg_used[slot] = false;
+        }
+        self.field_tab[1 + slot * 2][3] = 0.0;
+        self.field_tab_dirty = true;
+    }
+
+    /// Переписать таблицу областей (SSBO `sdf_regs`), если она менялась.
+    /// Сама текстура и её дескриптор НЕ пересоздаются: меняются только данные
+    /// таблицы — поэтому обновление дешёвое и не требует тишины устройства.
+    pub fn field_tex_bind(&mut self) {
+        if !self.field_tex || !self.field_tab_dirty {
+            return;
+        }
+        let bytes = std::mem::size_of_val(&self.field_tab[..]);
+        unsafe {
+            let st = vf_buffer_write(
+                self.ctx,
+                self.sdf_regs,
+                0,
+                self.field_tab.as_ptr() as *const c_void,
+                bytes,
+            );
+            check_status(st, "sdf_regs write");
+        }
+        self.field_tab_dirty = false;
+    }
+
+    /// СВЕРКА ВЫБОРКИ ПОЛЯ: аппаратная (sampler3D + VK_FILTER_LINEAR) против
+    /// ручной трилинейной из SSBO — на одних данных, в одном диспатче.
+    ///
+    /// Возвращает (точек, max|Δ|, Σ|Δ|/точек, max|значение|) в единицах поля
+    /// (узлы; умножение на шаг даёт метры). `None` — путь через sampler3D
+    /// выключен (нет образа или драйвер не фильтрует линейно).
+    pub fn sdf_tex_parity(&mut self, slot: usize, npts: u32, seed: u32) -> Option<(u32, f32, f32, f32)> {
+        self.sdf_tex_parity_mode(slot, npts, seed, false)
+    }
+
+    /// То же, но `boundary` — точки ровно на гранях области (проверка шва).
+    pub fn sdf_tex_parity_mode(
+        &mut self,
+        slot: usize,
+        npts: u32,
+        seed: u32,
+        boundary: bool,
+    ) -> Option<(u32, f32, f32, f32)> {
+        self.sdf_tex_parity_run(slot, npts, seed, boundary, false, 0.0)
+            .map(|(n, m, mean, mv, _)| (n, m, mean, mv))
+    }
+
+    /// СВЕРКА УЗЛА: `texelFetch` против чтения ТОГО ЖЕ узла из SSBO —
+    /// БИТ В БИТ (тексель один и тот же, интерполяции нет).
+    ///
+    /// Возвращает (точек, max|Δ|, ДОЛЯ несовпадений, max|значение|). Годный
+    /// ответ один: `max|Δ| = 0` и доля `= 0`. Считается в том же шейдере
+    /// (`sdf_tex_probe.comp`, вид пробы 1), поэтому проверяются адрес области и
+    /// зажим края ровно те, что в бою.
+    pub fn sdf_tex_node_parity(
+        &mut self,
+        slot: usize,
+        npts: u32,
+        seed: u32,
+        boundary: bool,
+    ) -> Option<(u32, f32, f32, f32)> {
+        self.sdf_tex_parity_run(slot, npts, seed, boundary, false, 1.0)
+            .map(|(n, m, mean, mv, _)| (n, m, mean, mv))
+    }
+
+    /// То же, плюс ТОЧКА, где ошибка максимальна (локальные узлы) — её печатают
+    /// тесты шва: без точки «max|Δ| 6e-5» не отличить шум фильтра от утечки.
+    pub fn sdf_tex_parity_point(
+        &mut self,
+        slot: usize,
+        npts: u32,
+        seed: u32,
+        boundary: bool,
+    ) -> Option<(u32, f32, f32, f32, [f32; 3])> {
+        let (n, m, mean, mv, p) =
+            self.sdf_tex_parity_run(slot, npts, seed, boundary, true, 0.0)?;
+        Some((n, m, mean, mv, p.unwrap_or([f32::NAN; 3])))
+    }
+
+    fn sdf_tex_parity_run(
+        &mut self,
+        slot: usize,
+        npts: u32,
+        seed: u32,
+        boundary: bool,
+        detail: bool,
+        kind: f32,
+    ) -> Option<(u32, f32, f32, f32, Option<[f32; 3]>)> {
+        if !self.field_tex || slot >= self.sdf_slots {
+            return None;
+        }
+        /* Набор образов обязан быть связан ДО диспатча: проба читает поле через
+         * тот же `set = 1`, что и контакты. */
+        self.field_tex_bind();
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let mut det: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            check_status(vf_buffer_new(self.ctx, 16, 1, &mut out), "parity out");
+            let zeros = [0u32; 4];
+            check_status(
+                vf_buffer_write(self.ctx, out, 0, zeros.as_ptr() as *const c_void, 16),
+                "parity zero",
+            );
+            check_status(
+                vf_buffer_new(self.ctx, npts as usize * 16, 1, &mut det),
+                "parity detail",
+            );
+        }
+        let groups = npts.div_ceil(64).max(1);
+        let mut bufs = [self.sdf_desc, self.sdf_vals, out, self.sdf_regs, det];
+        let mut push = self.push(0.0, 0);
+        push.prm0[0] = slot as f32;
+        push.prm0[1] = npts as f32;
+        push.prm0[2] = seed as f32;
+        push.prm0[3] = if boundary { 1.0 } else { 0.0 };
+        push.prm1[0] = if detail { 1.0 } else { 0.0 };
+        /* вид пробы: 0 — дробная точка (texture против ручной), 1 — узел
+         * (texelFetch против SSBO) */
+        push.prm1[1] = kind;
+        let mut d = VfDispatch {
+            pipeline: self.pipes[P_TEXPROBE],
+            buffers: bufs.as_mut_ptr(),
+            n_buffers: 5,
+            push: &push as *const Push as *const c_void,
+            push_bytes: std::mem::size_of::<Push>() as u32,
+            groups: [groups, 1, 1],
+            stage: P_TEXPROBE as u32,
+            buf_off: std::ptr::null(),
+            buf_range: std::ptr::null(),
+            indirect: std::ptr::null_mut(),
+            indirect_off: 0,
+        };
+        unsafe {
+            check_status(vf_run(self.ctx, &mut d, 1), "sdf_tex_probe");
+        }
+        let mut r = [0u32; 4];
+        let mut worst = [0.0f32; 4];
+        unsafe {
+            check_status(
+                vf_buffer_read(self.ctx, out, 0, r.as_mut_ptr() as *mut c_void, 16),
+                "parity read",
+            );
+            if detail {
+                let mut rec = vec![0.0f32; npts as usize * 4];
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        det,
+                        0,
+                        rec.as_mut_ptr() as *mut c_void,
+                        rec.len() * 4,
+                    ),
+                    "parity detail read",
+                );
+                for i in 0..npts as usize {
+                    if rec[i * 4] > worst[0] || i == 0 {
+                        worst.copy_from_slice(&rec[i * 4..i * 4 + 4]);
+                    }
+                }
+            }
+            vf_buffer_free(self.ctx, det);
+            vf_buffer_free(self.ctx, out);
+        }
+        let max_err = f32::from_bits(r[1]);
+        let mean = if r[0] > 0 { (r[2] as f32 * 1e-6) / r[0] as f32 } else { 0.0 };
+        let pt = if detail { Some([worst[1], worst[2], worst[3]]) } else { None };
+        Some((r[0], max_err, mean, f32::from_bits(r[3]), pt))
+    }
+
     pub fn upload_sdf(&mut self, fields: &[Option<(&crate::field::NodeField, [f32; 3])>]) {
         let mut descs = vec![SdfDescGpu::default(); self.sdf_slots];
         /* Потолок ячеек марчинга — здесь же, из тех же полей: раньше
@@ -3758,7 +5168,12 @@ impl GpuSim {
             thin_any |= thin;
             descs[i] = SdfDescGpu {
                 lo_dims: [f.lo[0], f.lo[1], f.lo[2], f.dims[0] as i32],
-                dims2: [f.dims[1] as i32, f.dims[2] as i32, thin as i32, 0],
+                dims2: [
+                    f.dims[1] as i32,
+                    f.dims[2] as i32,
+                    thin as i32,
+                    Self::block_map_fits(f.dims) as i32,
+                ],
                 step_pad: [f.step, 0.0, 0.0, 0.0],
                 shift: [shift[0], shift[1], shift[2], 0.0],
             };
@@ -3798,16 +5213,102 @@ impl GpuSim {
         self.bytes_up += (descs.len() * 64) as u64;
         self.mesh_cells_max = cells_max;
         self.mesh_thin_any = thin_any;
+        /* Текстура — ПОСЛЕ дескрипторов: если под области не хватило места,
+         * хост пересоздаёт раскладку и читает ВСЕ дескрипторы с устройства.
+         * SSBO остаётся источником истины и путём отката. */
+        for (i, item) in fields.iter().take(self.sdf_slots).enumerate() {
+            let Some((f, _)) = item else { continue };
+            if f.dims.contains(&0) || f.val.len() > SDF_STRIDE {
+                continue;
+            }
+            self.field_tex_upload_from(i, [f.dims[0], f.dims[1], f.dims[2]], f.step, &f.val);
+        }
+        /* Карты минимумов — ПОСЛЕ заливки значений и дескрипторов: шейдер
+         * читает и то, и другое. Это смена геометрии (спавн/раскол/сброс), а не
+         * такт: диспатч по всем слотам, пустые выходят первой проверкой. */
+        self.build_block_maps();
+    }
+
+    /// Пересчитать карты минимумов по блокам 4³ для ВСЕХ слотов таблицы SDF.
+    ///
+    /// Один диспатч: `gl_WorkGroupID.y` — слот, `x·64 + lane` — блок слота.
+    /// Пустые слоты и слоты без карты (`dims2.w = 0`) выходят первой проверкой,
+    /// поэтому список работ не нужен: диспатч по всем слотам дешевле.
+    ///
+    /// Зовётся ТОЛЬКО на смену геометрии — заливка поля (`upload_sdf`) и
+    /// запекание осколков (`bake_shard_fields`). На такт — никогда: карта
+    /// зависит от значений узлов и размеров сетки, а не от позы.
+    pub fn build_block_maps(&mut self) {
+        /* `VF_BLOCKMAP=0` не строит карту вовсе: A/B меряет и её цену на
+         * запекании, а не только чтение в контакте. */
+        if !self.block_skip {
+            return;
+        }
+        self.blockmin_dispatch(0, self.sdf_slots as u32);
+    }
+
+    /// Пересчитать карту минимумов ОДНОГО слота (заливка одного поля).
+    pub fn build_block_map(&mut self, slot: usize) {
+        if self.block_skip && slot < self.sdf_slots {
+            self.blockmin_dispatch(slot, 1);
+        }
+    }
+
+    /// Общий путь: `sdf_blockmin.comp` по слотам `base .. base + slots`.
+    fn blockmin_dispatch(&mut self, base: usize, slots: u32) {
+        if slots == 0 || self.sdf_slots == 0 {
+            return;
+        }
+        let mut bufs = [self.sdf_desc, self.sdf_vals, self.sdf_blocks];
+        let mut push = self.push(0.0, 0);
+        /* y — БАЗА СЛОТА (см. sdf_blockmin.comp): одна группа = один слот. */
+        push.prm2[1] = base as f32;
+        let mut d = VfDispatch {
+            pipeline: self.pipes[P_SDFBLOCK],
+            buffers: bufs.as_mut_ptr(),
+            n_buffers: 3,
+            push: &push as *const Push as *const c_void,
+            push_bytes: std::mem::size_of::<Push>() as u32,
+            groups: [(SDF_BLOCK_STRIDE as u32).div_ceil(64), slots, 1],
+            stage: P_SDFBLOCK as u32,
+            buf_off: std::ptr::null(),
+            buf_range: std::ptr::null(),
+            indirect: std::ptr::null_mut(),
+            indirect_off: 0,
+        };
+        unsafe {
+            check_status(vf_run(self.ctx, &mut d, 1), "sdf_blockmin");
+        }
+    }
+
+    /// Карта минимумов по блокам 4³ влезает в `SDF_BLOCK_STRIDE` слов слота?
+    ///
+    /// Блоков у поля `ceil(nx/4)·ceil(ny/4)·ceil(nz/4)`; при `SDF_STRIDE` узлах
+    /// это ≤ 4096 для всех полей, у которых наименьшая сторона ≥ 2 (куб 40³ —
+    /// 1000 блоков, осколок 22³ — 216). Не влезло (вырожденное поле-«спица»
+    /// 1×1×65024) — флаг не ставится, и контакт считает слот старым перебором:
+    /// карта не читается ВООБЩЕ, поэтому «мусор в карте» физику не тронет.
+    fn block_map_fits(dims: [usize; 3]) -> bool {
+        let b = SDF_BLOCK;
+        let n = dims[0].div_ceil(b) * dims[1].div_ceil(b) * dims[2].div_ceil(b);
+        n <= SDF_BLOCK_STRIDE
     }
 
     /// Дескриптор поля в 64 байта — ровно то, что лежит в таблице SDF.
     /// `dims2.z` — признак «тонкое поле» (см. `thin_field`): марчер обходит
-    /// для него ПЛОТНУЮ сетку (шаг 1, все узлы поля).
+    /// для него ПЛОТНУЮ сетку (шаг 1, все узлы поля). `dims2.w` — «у слота есть
+    /// карта минимумов по блокам 4³»: только этот флаг разрешает контакту
+    /// пропускать блоки перебора.
     fn desc_of(f: &crate::field::NodeField, shift: [f32; 3]) -> SdfDescGpu {
         let (thin, _) = march_plan(f);
         SdfDescGpu {
             lo_dims: [f.lo[0], f.lo[1], f.lo[2], f.dims[0] as i32],
-            dims2: [f.dims[1] as i32, f.dims[2] as i32, thin as i32, 0],
+            dims2: [
+                f.dims[1] as i32,
+                f.dims[2] as i32,
+                thin as i32,
+                Self::block_map_fits(f.dims) as i32,
+            ],
             step_pad: [f.step, 0.0, 0.0, 0.0],
             shift: [shift[0], shift[1], shift[2], 0.0],
         }
@@ -3862,7 +5363,11 @@ impl GpuSim {
             );
         }
         self.bytes_up += (n * 4 + 64) as u64;
+        self.field_tex_upload_from(slot, [f.dims[0], f.dims[1], f.dims[2]], f.step, &f.val);
         self.forget_parts(slot);
+        /* Значения слота новые — карта минимумов пересчитывается ТОЛЬКО для
+         * него: у прочих слотов поля не менялись. */
+        self.build_block_map(slot);
         true
     }
 
@@ -3896,6 +5401,9 @@ impl GpuSim {
             );
         }
         self.bytes_up += 64;
+        /* Значения уже на устройстве (их запёк шейдер) — образ заливается
+         * копией из SSBO, без пересылки узлов через хост. */
+        self.field_tex_from_ssbo(slot, [f.dims[0], f.dims[1], f.dims[2]], f.step);
         self.forget_parts(slot);
     }
 
@@ -3921,6 +5429,7 @@ impl GpuSim {
                 "clear_sdf_slot",
             );
         }
+        self.field_tex_clear(slot);
         self.forget_parts(slot);
     }
 
@@ -4151,7 +5660,7 @@ impl GpuSim {
             bake_groups = bake_groups.max(nodes.div_ceil(64));
             descs.push(SdfDescGpu {
                 lo_dims: [flo[0], flo[1], flo[2], fdims[0] as i32],
-                dims2: [fdims[1] as i32, fdims[2] as i32, 0, 0],
+                dims2: [fdims[1] as i32, fdims[2] as i32, 0, Self::block_map_fits(fdims) as i32],
                 step_pad: [fstep, 0.0, 0.0, 0.0],
                 shift: [0.0; 4],
             });
@@ -4301,6 +5810,18 @@ impl GpuSim {
             self.bytes_up += (n * 4 + 64) as u64;
         }
 
+        /* ОБРАЗЫ запёкшихся слотов: значения уже на устройстве (их записал
+         * `shard_field.comp`), поэтому заливка — копия SSBO→образ, а не
+         * пересылка узлов через хост. Без этого шага путь через sampler3D
+         * читал бы СТАРОЕ поле слота, пока SSBO уже новое. */
+        for (k, w) in keep.iter().enumerate() {
+            let slot = jobs[*w].1;
+            let (_, dims, fstep) = meta[k];
+            if slot < self.cap {
+                self.field_tex_from_ssbo(slot, dims, fstep);
+            }
+        }
+
         if read_back {
             for (k, w) in keep.iter().enumerate() {
                 let slot = jobs[*w].1;
@@ -4332,6 +5853,11 @@ impl GpuSim {
             vf_buffer_free(self.ctx, pb);
             vf_buffer_free(self.ctx, bb);
         }
+        /* Карты минимумов по блокам 4³ для запёкшихся полей. ЗДЕСЬ, а не в
+         * цикле запекания: к этому моменту значения осколков уже лежат в своих
+         * слотах (включая перенос из служебного слота), а дескрипторы — с
+         * флагом карты. Один диспатч на всю пачку осколков. */
+        self.build_block_maps();
         out
     }
 
@@ -4352,6 +5878,9 @@ impl GpuSim {
         if self.n == 0 {
             return Vec::new();
         }
+        /* Марчер читает поле через sampler3D — набор образов обязан быть
+         * актуален до записи прохода (кадровая очередь). */
+        self.field_tex_bind();
         let spb = self.mesh_slots_per_buf.max(1);
         /* Потолок ячеек — из CPU-таблицы, заполненной при заливке полей
          * (`upload_sdf`). Таблицу дескрипторов с устройства НЕ читаем: она
@@ -4423,8 +5952,8 @@ impl GpuSim {
             let mut pk = push;
             pk.grid[0] = first as i32;
             pk.grid[2] = 0;
-            let ofs = [0u64; 5];
-            let mut len = [0u64; 5];
+            let ofs = [0u64; 6];
+            let mut len = [0u64; 6];
             /* 0,1 — SDF (пул маленький), 2 — вершины, 3 — индексы, 4 — команды.
              * Все окна начинаются с НАЧАЛА своего буфера, поэтому
              * `offset + range` не зависит от номера тела и окно никогда не
@@ -4448,11 +5977,12 @@ impl GpuSim {
                 self.mesh_verts[m],
                 self.mesh_idx[m],
                 self.mesh_cmd[m],
+                self.sdf_regs,
             ];
             for (i, b) in bufs.iter().enumerate() {
                 march.buffers[i] = *b as usize;
             }
-            march.n_buffers = 5;
+            march.n_buffers = 6;
             march.push = push_words(pk);
             march.groups = [groups_x, cnt, 1];
             march.buf_off = ofs;
@@ -4474,10 +6004,10 @@ impl GpuSim {
         if steps.is_empty() {
             return;
         }
-        let mut bufs: Vec<[*mut c_void; 5]> = steps
+        let mut bufs: Vec<[*mut c_void; 6]> = steps
             .iter()
             .map(|s| {
-                let mut a = [std::ptr::null_mut(); 5];
+                let mut a = [std::ptr::null_mut(); 6];
                 for (i, b) in s.buffers.iter().enumerate() {
                     a[i] = *b as *mut c_void;
                 }
@@ -4615,9 +6145,9 @@ impl GpuSim {
         if steps.is_empty() {
             return;
         }
-        let mut offs: Vec<[u64; 5]> = Vec::with_capacity(steps.len());
-        let mut lens: Vec<[u64; 5]> = Vec::with_capacity(steps.len());
-        let mut bufs: Vec<[*mut c_void; 5]> = Vec::with_capacity(steps.len());
+        let mut offs: Vec<[u64; 6]> = Vec::with_capacity(steps.len());
+        let mut lens: Vec<[u64; 6]> = Vec::with_capacity(steps.len());
+        let mut bufs: Vec<[*mut c_void; 6]> = Vec::with_capacity(steps.len());
         let mut pushes: Vec<[u32; 24]> = Vec::with_capacity(steps.len());
         for st in &steps {
             offs.push(st.buf_off);
@@ -4906,6 +6436,10 @@ impl GpuSim {
             visited: w[SDF_HIST_VISITED - SDF_HIST_BASE],
             cut_empty: w[SDF_PAIR_EMPTY - SDF_HIST_BASE],
             cut_corner: w[SDF_PAIR_CORNER - SDF_HIST_BASE],
+            blocks: w[SDF_HIST_BLOCKS - SDF_HIST_BASE] as u64,
+            blocks_skip: w[SDF_HIST_SKIP - SDF_HIST_BASE] as u64,
+            false_skip: w[SDF_HIST_FALSESKIP - SDF_HIST_BASE],
+            false_def_um: w[SDF_HIST_FALSEDEF - SDF_HIST_BASE],
             ..Default::default()
         };
         for b in 0..SDF_HIST_BUCKETS {
@@ -4993,12 +6527,13 @@ impl GpuSim {
             return format!("[pairs] {pairs} · 90% -- · nodes --/-- · contact {contact:.1} ms{cut}");
         }
         format!(
-            "[pairs] {pairs} · 90% in {} ({:.1}%) · nodes {}/med {} · vis {} · contact {:.1} ms{cut}",
+            "[pairs] {pairs} · 90% in {} ({:.1}%) · nodes {}/med {} · vis {} · blk {:.0}% · contact {:.1} ms{cut}",
             h.pairs_top90,
             h.share_top90,
             fmt_nodes(h.max_nodes),
             fmt_nodes(h.median_nodes),
             fmt_nodes(h.visited),
+            100.0 * h.blocks_skip as f64 / h.blocks.max(1) as f64,
             contact,
         )
     }
@@ -5022,6 +6557,18 @@ impl GpuSim {
             100.0 * h.visited as f64 / h.total_work.max(1.0)
         ));
         out.push(format!(
+            "блоки 4³: выставлено {} · пропущено {} ({:.1}%)",
+            h.blocks,
+            h.blocks_skip,
+            100.0 * h.blocks_skip as f64 / h.blocks.max(1) as f64
+        ));
+        if h.false_skip > 0 || self.block_map_check {
+            out.push(format!(
+                "отсев блоков (проверка): ложных пропусков {} · худший недобор {} мкм",
+                h.false_skip, h.false_def_um
+            ));
+        }
+        out.push(format!(
             "трейсинг: шагов сумма {} · макс на пару {}",
             h.steps_sum, h.steps_max
         ));
@@ -5036,6 +6583,106 @@ impl GpuSim {
             }
         }
         out
+    }
+
+    /// СВЕРКА КАРТЫ МИНИМУМОВ (проба/тест): пройти по слотам и проверить, что
+    /// слово блока равно минимуму значений его узлов в поле того же слота.
+    ///
+    /// Проверка независимая от шейдера: индексы и минимумы считаются здесь,
+    /// на хосте, по прочитанным значениям. Возвращает
+    /// `(слотов, блоков, расхождений, худшая разница в узловых единицах)`.
+    /// Расхождение здесь — это не «чуть неточный минимум», а потерянный
+    /// контакт: перебор пропустит блок, в котором значение НИЖЕ записанного.
+    pub fn check_block_maps(&mut self, slots: usize) -> (usize, usize, usize, f32) {
+        let n = slots.min(self.sdf_slots);
+        let (mut nslot, mut nblk, mut bad, mut worst) = (0usize, 0usize, 0usize, 0f32);
+        if n == 0 {
+            return (0, 0, 0, 0.0);
+        }
+        let mut raw = vec![0u8; n * 64];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_desc,
+                    0,
+                    raw.as_mut_ptr() as *mut c_void,
+                    raw.len(),
+                ),
+                "check_block_maps: descs",
+            );
+        }
+        let i32at = |o: usize| -> i32 {
+            i32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]])
+        };
+        for slot in 0..n {
+            let o = slot * 64;
+            let dims = [
+                i32at(o + 12) as usize,
+                i32at(o + 16) as usize,
+                i32at(o + 20) as usize,
+            ];
+            let has_map = i32at(o + 28) != 0;
+            if dims.contains(&0) || !has_map {
+                continue;
+            }
+            nslot += 1;
+            let nodes = dims[0] * dims[1] * dims[2];
+            let nb = dims[0].div_ceil(SDF_BLOCK)
+                * dims[1].div_ceil(SDF_BLOCK)
+                * dims[2].div_ceil(SDF_BLOCK);
+            let mut vals = vec![0f32; nodes];
+            let mut bmap = vec![0f32; nb];
+            unsafe {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.sdf_vals,
+                        slot * SDF_STRIDE * 4,
+                        vals.as_mut_ptr() as *mut c_void,
+                        nodes * 4,
+                    ),
+                    "check_block_maps: vals",
+                );
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.sdf_blocks,
+                        slot * SDF_BLOCK_STRIDE * 4,
+                        bmap.as_mut_ptr() as *mut c_void,
+                        nb * 4,
+                    ),
+                    "check_block_maps: blocks",
+                );
+            }
+            let bd = [
+                dims[0].div_ceil(SDF_BLOCK),
+                dims[1].div_ceil(SDF_BLOCK),
+                dims[2].div_ceil(SDF_BLOCK),
+            ];
+            for bz in 0..bd[2] {
+                for by in 0..bd[1] {
+                    for bx in 0..bd[0] {
+                        let mut mn = f32::INFINITY;
+                        for z in bz * SDF_BLOCK..((bz + 1) * SDF_BLOCK).min(dims[2]) {
+                            for y in by * SDF_BLOCK..((by + 1) * SDF_BLOCK).min(dims[1]) {
+                                for x in bx * SDF_BLOCK..((bx + 1) * SDF_BLOCK).min(dims[0]) {
+                                    mn = mn.min(vals[(z * dims[1] + y) * dims[0] + x]);
+                                }
+                            }
+                        }
+                        let i = (bz * bd[1] + by) * bd[0] + bx;
+                        nblk += 1;
+                        let d = bmap[i] - mn;
+                        if d.abs() > 1e-4 {
+                            bad += 1;
+                            worst = worst.max(d.abs());
+                        }
+                    }
+                }
+            }
+        }
+        (nslot, nblk, bad, worst)
     }
 
     /// Сырые дескрипторы полей по слотам — для проб и сверки: «есть ли у слота
@@ -5517,13 +7164,15 @@ impl GpuSim {
         let g_body = ((self.n as u32) + WG - 1) / WG;
         let push = self.push(dt, g_body);
         let g_cells = ((self.ncells as u32) + WG - 1) / WG;
+        /* Одна группа на тело — см. `BODY_AABB_WG`. */
+        let g_aabb = self.n as u32;
         let mut steps = vec![
             Step {
                 indirect: None,
                 pipe: P_BODYAABB,
                 bufs: vec![self.bodies[0], self.tets, self.span, self.baabb, self.sdf_desc],
                 push,
-                groups: [g_body, 1, 1],
+                groups: [g_aabb, 1, 1],
             },
             Step {
                 indirect: None,
@@ -5710,13 +7359,15 @@ impl GpuSim {
         }
         let g_body = ((self.n as u32) + WG - 1) / WG;
         let g_cells = ((self.ncells as u32) + WG - 1) / WG;
+        /* Одна группа на тело — см. `BODY_AABB_WG`. */
+        let g_aabb = self.n as u32;
         let mut steps = vec![
             Step {
                 indirect: None,
                 pipe: P_BODYAABB,
                 bufs: vec![self.bodies[0], self.tets, self.span, self.baabb, self.sdf_desc],
                 push,
-                groups: [g_body, 1, 1],
+                groups: [g_aabb, 1, 1],
             },
             Step {
                 indirect: None,
@@ -5855,6 +7506,77 @@ impl GpuSim {
         out
     }
 
+    /// Прогнать ОДИН проход `body_aabb` синхронно — только тесты и пробы.
+    ///
+    /// В такте этот проход живёт в списке шагов (одна группа на тело); здесь он
+    /// отправляется отдельным submit'ом с ожиданием fence, поэтому возвращённое
+    /// время — честная цена стадии на этой сцене (`vf_run` ждёт закрытия).
+    /// Возвращает время стены в мс.
+    #[doc(hidden)]
+    pub fn run_body_aabb(&mut self, dt: f32) -> f32 {
+        let g_body = ((self.n as u32) + WG - 1) / WG;
+        let push = self.push(dt, g_body);
+        let mut bufs = vec![
+            self.bodies[0],
+            self.tets,
+            self.span,
+            self.baabb,
+            self.sdf_desc,
+        ];
+        let mut d = VfDispatch {
+            pipeline: self.pipes[P_BODYAABB],
+            buffers: bufs.as_mut_ptr(),
+            n_buffers: bufs.len() as u32,
+            push: &push as *const Push as *const c_void,
+            push_bytes: std::mem::size_of::<Push>() as u32,
+            /* Одна группа на ТЕЛО — ровно как в такте (`g_aabb`). */
+            groups: [self.n as u32, 1, 1],
+            stage: P_BODYAABB as u32,
+            buf_off: std::ptr::null(),
+            buf_range: std::ptr::null(),
+            indirect: std::ptr::null_mut(),
+            indirect_off: 0,
+        };
+        let t0 = std::time::Instant::now();
+        unsafe {
+            check_status(vf_run(self.ctx, &mut d, 1), "run_body_aabb");
+        }
+        self.aabb_force = false;
+        t0.elapsed().as_secs_f32() * 1000.0
+    }
+
+    /// Прочитать AABB тел (2 vec4 на тело: lo, hi) — ТОЛЬКО для тестов и проб.
+    ///
+    /// Буфер `baabb` по умолчанию device-local (хост его не читает) — чтобы
+    /// этот метод работал, окружение должно содержать `VF_AABB_DEBUG=1`:
+    /// тогда буфер создаётся host-visible. Без флага `vf_buffer_read` вернёт
+    /// ошибку «буфер не host-visible».
+    #[doc(hidden)]
+    pub fn read_body_aabb(&mut self) -> Vec<([f32; 4], [f32; 4])> {
+        let n = self.n.max(1);
+        let mut out = vec![[0f32; 8]; n];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.baabb,
+                    0,
+                    out.as_mut_ptr() as *mut c_void,
+                    n * 32,
+                ),
+                "read_body_aabb",
+            );
+        }
+        out.iter()
+            .map(|v| {
+                (
+                    [v[0], v[1], v[2], v[3]],
+                    [v[4], v[5], v[6], v[7]],
+                )
+            })
+            .collect()
+    }
+
     /// Сколько пар тетов насчитал проход пар за последний такт (4 Б).
     /// Нужен замерам: `n_pairs` на CPU — это потолок буфера, а не число пар.
     pub fn read_pair_debug(&self) -> [u32; 8] {
@@ -5956,6 +7678,128 @@ impl GpuSim {
         }
         self.bytes_down += (n * 48) as u64;
         raw.chunks(12).take(n).map(|c| std::array::from_fn(|k| c[k])).collect()
+    }
+
+    /// ОТЧЁТ ДЕТЕКТОРА НЕЧИСЕЛ (`VF_NAN_TRACE=1`): `None`, если детектор
+    /// выключен или за прогон не поймано ни одного NaN/inf (это и есть приёмка
+    /// на сценах — «count 0»). Иначе — ПЕРВЫЙ случай: стадия, тело, поля.
+    pub fn read_nan_report(&mut self) -> Option<NanReport> {
+        if !self.nan_trace {
+            return None;
+        }
+        let mut raw = [0u32; NAN_REP_WORDS];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.nan_rep,
+                    0,
+                    raw.as_mut_ptr() as *mut c_void,
+                    NAN_REP_WORDS * 4,
+                ),
+                "read_nan_report",
+            );
+        }
+        if raw[NAN_REP_COUNT] == 0 && raw[48] == 0 {
+            return None;
+        }
+        let f = |o: usize| f32::from_bits(raw[o]);
+        Some(NanReport {
+            count: raw[NAN_REP_COUNT],
+            stage: raw[1],
+            body: raw[2],
+            mask: raw[3],
+            pos: [f(4), f(5), f(6), f(7)],
+            quat: [f(8), f(9), f(10), f(11)],
+            vel: [f(12), f(13), f(14), f(15)],
+            ang: [f(16), f(17), f(18), f(19)],
+            inv_i: [f(20), f(21), f(22), f(23)],
+            half: [f(24), f(25), f(26), f(27)],
+            tick: raw[28],
+            contact: raw[30],
+            partner: raw[39],
+            n_pen: [f(31), f(32), f(33), f(34)],
+            point: [f(35), f(36), f(37), f(38)],
+            partner_pos: [f(40), f(41), f(42)],
+            partner_quat: [f(43), f(44), f(45), f(46)],
+            partner_mask: raw[47],
+            restored: raw[48],
+            restored_body: raw[49],
+        })
+    }
+
+    /// СТОРОЖ ХОСТА: испорченное тело ПРОШЛОГО такта — `(слот, маска полей,
+    /// сколько тел нашлось)`. `None` — нечисла нет (или сторож выключен).
+    /// Слово 50 упаковано как `слот << 16 | маска` (см. `nan_scan.comp`).
+    pub fn invalid_of_tick(&mut self) -> Option<(usize, u32, u32)> {
+        if !self.nan_watch {
+            return None;
+        }
+        let mut w = [0u32; 2];
+        unsafe {
+            check_status(
+                vf_buffer_read(self.ctx, self.nan_rep, 50 * 4, w.as_mut_ptr() as *mut c_void, 8),
+                "read_invalid_tick",
+            );
+        }
+        if std::env::var("VF_NAN_DEBUG").is_ok() {
+            eprintln!("[nan-dbg] raw50={:#x} raw51={}", w[0], w[1]);
+        }
+        if w[0] == 0xFFFF_FFFF || w[1] == 0 {
+            return None;
+        }
+        Some(((w[0] >> 16) as usize, w[0] & 0xFFFF, w[1]))
+    }
+
+    /// Счётчик срабатываний детектора нечисел (0 — нечисел не было). Дешевле
+    /// `read_nan_report`: одно слово, если нужен только итог.
+    pub fn nan_count(&mut self) -> u32 {
+        if !self.nan_trace {
+            return 0;
+        }
+        let mut cnt = [0u32; 1];
+        unsafe {
+            check_status(
+                vf_buffer_read(self.ctx, self.nan_rep, 0, cnt.as_mut_ptr() as *mut c_void, 4),
+                "read_nan_count",
+            );
+        }
+        cnt[0]
+    }
+
+    /// Трассировка CCD прошлого такта (`VF_CCD_TRACE=1`): записи по 16 чисел.
+    /// Пусто, если трассировка выключена или проход ничего не записал.
+    pub fn read_ccd_trace(&mut self) -> Vec<[f32; CCD_TRACE_W]> {
+        if !self.ccd_trace {
+            return Vec::new();
+        }
+        let mut cnt = [0u32; 1];
+        unsafe {
+            check_status(
+                vf_buffer_read(self.ctx, self.ccd_dbg, 0, cnt.as_mut_ptr() as *mut c_void, 4),
+                "read_ccd_trace_count",
+            );
+        }
+        let n = (cnt[0] as usize).min(CCD_TRACE_RECS);
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut raw = vec![0u32; n * CCD_TRACE_W];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.ccd_dbg,
+                    4,
+                    raw.as_mut_ptr() as *mut c_void,
+                    raw.len() * 4,
+                ),
+                "read_ccd_trace",
+            );
+        }
+        raw.chunks(CCD_TRACE_W)
+            .map(|c| std::array::from_fn(|k| f32::from_bits(c[k])))
+            .collect()
     }
 
     /// События удара: на тело — (энергия, партнёр, нормаль, точка).
@@ -6091,7 +7935,13 @@ impl GpuSim {
                     f32::from_le_bytes(raw[off + 36..off + 40].try_into().unwrap()),
                     f32::from_le_bytes(raw[off + 40..off + 44].try_into().unwrap()),
                 ];
-                out[b].push(crate::collide::Contact { other, n, pen, p });
+                out[b].push(crate::collide::Contact {
+                    other,
+                    n,
+                    pen,
+                    p,
+                    pen_pt: f32::from_le_bytes(raw[off + 44..off + 48].try_into().unwrap()),
+                });
             }
         }
         out
@@ -6504,6 +8354,55 @@ impl GpuSim {
     }
 }
 
+/// f32 → f16 (round-to-nearest-even) для формата образа R16_SFLOAT.
+///
+/// Своего `half` в проекте нет (ни одной внешней зависимости), а срез до
+/// 11 бит мантиссы обязан округляться так же, как это делает GPU при записи в
+/// R16: иначе заливка с хоста и копия с устройства давали бы разные биты.
+pub(crate) fn f32_to_f16(f: f32) -> u16 {
+    let x = f.to_bits();
+    let sign = ((x >> 31) & 1) as u16;
+    let exp = ((x >> 23) & 0xff) as i32;
+    let man = x & 0x007f_ffff;
+    if exp == 0xff {
+        /* inf/NaN: NaN сохраняет признак «не число» */
+        return (sign << 15) | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return (sign << 15) | 0x7c00; /* переполнение → inf */
+    }
+    if e <= 0 {
+        /* Субнормальное (или нуль). */
+        if e < -10 {
+            return sign << 15;
+        }
+        let man = man | 0x0080_0000;
+        let sh = (14 - e) as u32;
+        let mut m = man >> sh;
+        let rem = man & ((1u32 << sh) - 1);
+        let halfway = 1u32 << (sh - 1);
+        if rem > halfway || (rem == halfway && (m & 1) == 1) {
+            m += 1;
+        }
+        return (sign << 15) | m as u16;
+    }
+    let mut m = man >> 13;
+    let rem = man & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (m & 1) == 1) {
+        m += 1;
+    }
+    let mut e = e as u32;
+    if m == 0x400 {
+        m = 0;
+        e += 1;
+        if e >= 0x1f {
+            return (sign << 15) | 0x7c00;
+        }
+    }
+    (sign << 15) | ((e as u16) << 10) | (m as u16)
+}
+
 impl Drop for GpuSim {
     fn drop(&mut self) {
         unsafe {
@@ -6516,6 +8415,15 @@ impl Drop for GpuSim {
              * (VUID-vkDestroyBuffer-buffer-00922). В Drop это последняя
              * точка, где буферы можно освободить безопасно. */
             check_status(vf_reset_cmds(self.ctx), "vf_reset_cmds");
+            /* Образы полей — до пайплайнов и буферов: ядро при освобождении
+             * образа само ждёт тишину устройства (см. vf_image_free). */
+            if !self.field_img.is_null() {
+                vf_image_free(self.ctx, self.field_img);
+                self.field_img = std::ptr::null_mut();
+            }
+            for im in self.field_img_retired.drain(..) {
+                vf_image_free(self.ctx, im);
+            }
             for p in &self.pipes {
                 vf_pipeline_free(self.ctx, *p);
             }
@@ -6537,6 +8445,7 @@ impl Drop for GpuSim {
                 self.tetcursor,
                 self.cell_tets,
                 self.pair_count,
+                self.warm,
                 self.impact,
                 self.impact_ring,
                 self.impact_cnt,
@@ -6544,6 +8453,8 @@ impl Drop for GpuSim {
                 self.baabb,
                 self.sdf_desc,
                 self.sdf_vals,
+                self.sdf_blocks,
+                self.sdf_regs,
                 self.sdf_pairs,
                 self.sdf_paircnt,
                 /* Раньше этот список был НЕПОЛНЫМ: cellid, tetsums, bslots,
@@ -6561,6 +8472,8 @@ impl Drop for GpuSim {
                 self.static_score,
                 self.static_win,
                 self.ccd_claim,
+                self.ccd_dbg,
+                self.nan_rep,
                 self.draw,
                 self.bank[0],
                 self.bank[1],
@@ -7451,6 +9364,39 @@ mod shader_caps {
         None
     }
 
+    /// КАРТА МИНИМУМОВ: блоки поля обязаны влезать в `SDF_BLOCK_STRIDE` слов
+    /// слота. Не влезло — слот молча теряет отсев (`dims2.w = 0`), поэтому
+    /// граница должна быть названа числом, а не выясняться на сцене.
+    #[test]
+    fn block_map_fits_real_fields() {
+        use super::{GpuSim, SDF_BLOCK, SDF_BLOCK_STRIDE, SDF_STRIDE};
+        /* Типичные поля: куб под потолок узлов и осколок. */
+        assert!(GpuSim::block_map_fits([40, 40, 40]), "куб 40³ обязан влезать");
+        assert!(GpuSim::block_map_fits([22, 22, 22]), "осколок обязан влезать");
+        assert!(GpuSim::block_map_fits([65, 40, 25]), "поле 65k узлов обязано влезать");
+        /* Вырожденная «спица» 1×1×65024: блоков 16 256 > 4096 — карты нет, и
+         * это ОБЪЯВЛЕНО флагом, а не потерей контактов. */
+        assert!(!GpuSim::block_map_fits([1, 1, SDF_STRIDE]));
+        /* Свойство, на которое опирается флаг: пока наименьшая сторона ≥ 2,
+         * блоков при любых размерах ≤ SDF_BLOCK_STRIDE. */
+        let b = SDF_BLOCK;
+        let mut worst = 0usize;
+        for a in 2..=64usize {
+            for c in 2..=64usize {
+                let rest = SDF_STRIDE / (a * c);
+                if rest < 2 {
+                    continue;
+                }
+                let nb = a.div_ceil(b) * c.div_ceil(b) * rest.div_ceil(b);
+                worst = worst.max(nb);
+            }
+        }
+        assert!(
+            worst <= SDF_BLOCK_STRIDE,
+            "худший случай блоков {worst} не влезает в слот {SDF_BLOCK_STRIDE}"
+        );
+    }
+
     /// Ёмкость буферов считается от ЖИВОГО числа тел: сцена из пяти тел не
     /// должна резервировать 512 слотов (1.4 ГиБ мешей + 127 МиБ SDF). Потолок
     /// при этом не теряется — `VF_BODY_CAP` и рост до `MAX_BODIES_CAP` на месте.
@@ -7649,6 +9595,7 @@ mod shader_caps {
             ("tet_fill.comp", "MAX_ENTRIES", MAX_CELL_TETS),
             ("tet_pairs_flat.comp", "MAX_CELL_TETS", MAX_CELL_TETS),
             ("sdf_contact.comp", "SDF_STRIDE", SDF_STRIDE),
+            ("sdf_blockmin.comp", "SDF_STRIDE", SDF_STRIDE),
             ("ccd.comp", "SDF_STRIDE", SDF_STRIDE),
             ("shard_field.comp", "SDF_STRIDE", SDF_STRIDE),
             ("marching_tets.comp", "SDF_STRIDE", SDF_STRIDE),
@@ -7680,6 +9627,15 @@ mod shader_caps {
             ("common.glsl", "SDF_PAIR_EMPTY", SDF_PAIR_EMPTY),
             ("common.glsl", "SDF_PAIR_CORNER", SDF_PAIR_CORNER),
             ("common.glsl", "SDF_HIST_VISITED", SDF_HIST_VISITED),
+            /* Карта минимумов: слово на блок + счётчики блоков. Потолок слов
+             * слота и размер блока обязаны совпадать с писателем
+             * (`sdf_blockmin.comp`) и читателем (`sdf_contact.comp`). */
+            ("common.glsl", "SDF_BLOCK", SDF_BLOCK),
+            ("common.glsl", "SDF_BLOCK_STRIDE", SDF_BLOCK_STRIDE),
+            ("common.glsl", "SDF_HIST_BLOCKS", SDF_HIST_BLOCKS),
+            ("common.glsl", "SDF_HIST_SKIP", SDF_HIST_SKIP),
+            ("common.glsl", "SDF_HIST_FALSESKIP", SDF_HIST_FALSESKIP),
+            ("common.glsl", "SDF_HIST_FALSEDEF", SDF_HIST_FALSEDEF),
             ("common.glsl", "SDF_CNT_WORDS", SDF_CNT_WORDS),
         ];
         let mut bad = Vec::new();
@@ -7821,6 +9777,55 @@ mod shader_caps {
         assert!(
             cand.contains("pcnt[SDF_PAIRS]"),
             "sdf_ccd_pairs.comp: пары пишутся не в общий счётчик"
+        );
+    }
+
+    /// `body_aabb.comp` ОБЯЗАН быть параллельным ВНУТРИ тела: одна рабочая
+    /// группа на тело, потоки идут по тетам с шагом группы, габарит сводится
+    /// веерной редукцией в разделяемой памяти.
+    ///
+    /// Правило стоит теста потому, что откат к «один поток на тело» не меняет
+    /// НИ ОДНОГО числа — только цену. На RX 6600 это было 17.5 мс из 29.7 такта
+    /// (59 %), причём работали 6 потоков из 64. Числовая сверка формы такой
+    /// откат пропустит: AABB останется верным, движок — медленным.
+    #[test]
+    fn body_aabb_is_one_group_per_body() {
+        let aabb = std::fs::read_to_string(shader_dir().join("body_aabb.comp")).unwrap();
+        assert!(
+            aabb.contains(&format!("layout(local_size_x = {BODY_AABB_WG})")),
+            "body_aabb.comp: local_size_x больше не {BODY_AABB_WG} — сверьте с BODY_AABB_WG"
+        );
+        assert!(
+            aabb.contains("gl_WorkGroupID.x"),
+            "body_aabb.comp: тело больше не берётся по номеру ГРУППЫ"
+        );
+        assert!(
+            !aabb.contains("gl_GlobalInvocationID"),
+            "body_aabb.comp: вернулся диспатч по ПОТОКАМ — это и есть «один поток на тело», \
+             на котором GPU простаивал (6 потоков из 64 на сцене из 6 тел)"
+        );
+        assert!(
+            aabb.contains("shared vec4") && aabb.contains("barrier()"),
+            "body_aabb.comp: пропала веерная редукция через разделяемую память"
+        );
+        /* Шаг цикла по тетам — РАЗМЕР ГРУППЫ: иначе потоки читают одни и те же
+         * теты (или часть тетов не читается вовсе). */
+        assert!(
+            aabb.contains("t += gl_WorkGroupSize.x"),
+            "body_aabb.comp: теты перебираются не шагом группы"
+        );
+        /* Диспатч: групп ровно столько, сколько тел (а не ceil(n/64)). */
+        let src = include_str!("sim.rs");
+        assert_eq!(
+            src.matches("let g_aabb = self.n as u32;\n").count(),
+            3,
+            "sim.rs: проход body_aabb где-то снова диспатчится группами по 64 потока \
+             (ждали три места: такт, `run_tet_grid`, `run_tet_pairs`)"
+        );
+        assert_eq!(
+            src.matches("groups: [g_aabb, 1, 1],\n").count(),
+            3,
+            "sim.rs: проход body_aabb потерял диспатч «группа на тело»"
         );
     }
 
@@ -8161,6 +10166,50 @@ mod shader_caps {
         );
     }
 
+    /// РАСКЛАДКА ОБЛАСТЕЙ ПОЛЯ: ни одна пара прямоугольников не пересекается,
+    /// в том числе когда полоса принимает область ГЛУБЖЕ своей (её z-хвост
+    /// уходит за курсор новой полосы). Регресс: следующая полоса начиналась с
+    /// `reg_z`, который не двигался за такую область, и два поля писались в
+    /// одни тексели — образ расходился с SSBO на 4 слотах из 47.
+    #[test]
+    fn field_regions_never_overlap() {
+        use super::field_region_pack;
+        let tex = [256u32, 256, 104];
+        let mut seed = 0x5EED_1234u32;
+        let mut rnd = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            1 + seed % n
+        };
+        let mut free: Vec<[u32; 6]> = Vec::new();
+        let mut bands: Vec<[u32; 5]> = Vec::new();
+        let mut reg_z = 0u32;
+        let mut rects: Vec<[u32; 6]> = Vec::new();
+        for _ in 0..600 {
+            let need = [4 * rnd(12), 4 * rnd(12), 4 * rnd(16)];
+            let Some(o) = field_region_pack(&mut free, &mut bands, &mut reg_z, tex, need) else {
+                continue;
+            };
+            assert!(
+                o[0] + need[0] <= tex[0] && o[1] + need[1] <= tex[1] && o[2] + need[2] <= tex[2],
+                "область {o:?}+{need:?} за текстурой {tex:?}"
+            );
+            let r = [o[0], o[1], o[2], need[0], need[1], need[2]];
+            for q in &rects {
+                let hit = r[0] < q[0] + q[3]
+                    && q[0] < r[0] + r[3]
+                    && r[1] < q[1] + q[4]
+                    && q[1] < r[1] + r[4]
+                    && r[2] < q[2] + q[5]
+                    && q[2] < r[2] + r[5];
+                assert!(!hit, "пересечение {r:?} и {q:?} (полосы {bands:?}, reg_z {reg_z})");
+            }
+            rects.push(r);
+        }
+        assert!(rects.len() > 100, "уложилось всего {} областей", rects.len());
+    }
+
     /// Смещение слота в буфере обязано быть кратно выравниванию дескриптора:
     /// окно с невыровненным offset отвергает C-проверка (`-10`), и это был бы
     /// отказ на пустом месте. Слот меша — 2.25 МиБ, кратные любому
@@ -8185,18 +10234,19 @@ mod layout_tests {
     #[test]
     fn vf_step_layout_matches_c() {
         use std::mem::{align_of, offset_of, size_of};
-        assert_eq!(size_of::<VfStep>(), 240);
+        assert_eq!(size_of::<VfStep>(), 264);
         assert_eq!(align_of::<VfStep>(), 8);
         assert_eq!(offset_of!(VfStep, pipeline), 0);
         assert_eq!(offset_of!(VfStep, buffers), 8);
-        assert_eq!(offset_of!(VfStep, n_buffers), 48);
-        assert_eq!(offset_of!(VfStep, push), 52);
-        assert_eq!(offset_of!(VfStep, groups), 148);
-        assert_eq!(offset_of!(VfStep, buf_off), 160);
-        assert_eq!(offset_of!(VfStep, buf_range), 200);
-        /* 5 буферов — столько у марчера (sdf_desc, sdf_vals, вершины,
-         * индексы, команды), и ровно столько ядро принимает в vf_step. */
-        assert_eq!(std::mem::size_of::<[usize; 5]>(), 40);
+        assert_eq!(offset_of!(VfStep, n_buffers), 56);
+        assert_eq!(offset_of!(VfStep, push), 60);
+        assert_eq!(offset_of!(VfStep, groups), 156);
+        assert_eq!(offset_of!(VfStep, buf_off), 168);
+        assert_eq!(offset_of!(VfStep, buf_range), 216);
+        /* 6 буферов — столько у марчера (sdf_desc, sdf_vals, вершины,
+         * индексы, команды, таблица областей), и ровно столько ядро
+         * принимает в vf_step. */
+        assert_eq!(std::mem::size_of::<[usize; 6]>(), 48);
         /* Push-константы — 6 × vec4 (в `prm2.x` едет маржа контакта): массив
          * обязан совпадать и с `vf_step.push[24]` в C, и с `size_of::<Push>()`. */
         assert_eq!(std::mem::size_of::<[u32; 24]>(), 96);
@@ -8235,5 +10285,26 @@ mod layout_tests {
          * доехать до шейдера теми же байтами, иначе режим «2 шага» станет
          * нулём и перебор отключится. */
         assert_eq!(w[20], 2.0f32.to_bits());
+    }
+}
+
+#[cfg(test)]
+mod body_layout_tests {
+    //! Раскладка `GpuBody` обязана совпадать с `Body` в `shaders/common.glsl`.
+    //!
+    //! Проверка появилась после реальной поломки: в константе `BODY_BYTES`
+    //! стояло 144, а поле тензора инерции добавило 16 байт. Хост копировал
+    //! только 144, устройство читало нулевую обратную инерцию — тела
+    //! переставали вращаться, и это не ловилось ни сборкой, ни шейдером.
+    use super::*;
+
+    #[test]
+    fn body_bytes_matches_glsl_vec4_layout() {
+        /* Десять vec4: pos_r, vel_m, ang_i, quat, misc, anchor, half_shape,
+         * prev_pos_r, prev_quat, inv_i_body. */
+        assert_eq!(std::mem::size_of::<GpuBody>(), 160);
+        assert_eq!(BODY_BYTES, 160);
+        assert_eq!(std::mem::offset_of!(GpuBody, inv_i_body), 144);
+        assert_eq!(std::mem::offset_of!(GpuBody, ang_i), 32);
     }
 }

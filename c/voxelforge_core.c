@@ -64,6 +64,25 @@ struct vf_pipeline {
     VkDescriptorSetLayout dsl;
     uint32_t n_buffers;
     uint32_t push_bytes;
+    /* Число сэмплеров в массиве `set = 1, binding = 0`. 0 — пайплайн его не
+     * использует и второго набора в layout нет. */
+    uint32_t n_images;
+};
+
+/* Трёхмерный образ поля: сэмплируется аппаратно (VK_FILTER_LINEAR) и
+ * заливается либо с хоста, либо копией из SSBO (когда поле запёк шейдер). */
+struct vf_image {
+    VkImage img;
+    VkImageView view;
+    VkDeviceMemory mem;
+    uint32_t w, h, d;
+    int fmt;  /* 0 — R32_SFLOAT, 1 — R16_SFLOAT */
+    /* 0 — образ ещё в UNDEFINED (первая заливка). Дальше layout постоянный
+     * SHADER_READ_ONLY, и переход в него НЕЛЬЗЯ описывать как UNDEFINED:
+     * по спеке содержимое после такого перехода не определено, то есть каждая
+     * следующая заливка области объявляла бы неопределёнными ВСЕ прочие
+     * области общей текстуры (на RADV это реально теряло данные). */
+    int inited;
 };
 
 struct vf_pass {
@@ -155,6 +174,35 @@ struct vf_ctx {
      * max_storage_range, а смещение — не меньше align. */
     uint64_t max_storage_range;
     uint64_t storage_align;
+    /* VkPhysicalDeviceLimits::maxImageDimension3D — предел стороны 3D-образа:
+     * по нему хост раскладывает области поля в одной текстуре. */
+    uint32_t max_3d;
+
+    /* ---------- ПОЛЕ КАК КАРТИНКА (sampler3D, VK_FILTER_LINEAR) ----------
+     * Формат поля выбирается ОДИН раз на контекст по
+     * VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT: R32_SFLOAT (полная
+     * точность), иначе R16_SFLOAT (вдвое меньше памяти). field_fmt = -1 —
+     * линейная фильтрация не поддержана ни для одного из них, и путь через
+     * sampler3D выключен (хост остаётся на ручной выборке из SSBO). */
+    int field_fmt;
+    char field_note[256];
+    /* Сэмплер один на контекст: LINEAR/CLAMP_TO_EDGE, mipmap LINEAR, без
+     * анизотропии (см. vf_field_sampler_create). */
+    VkSampler field_sampler;
+    /* Потолок массива сэмплеров в одном дескрипторе — min по трём лимитам. */
+    uint32_t field_slots_max;
+    /* Место в layout под массив образов: `set = 1, binding = 0`. Набор
+     * ПЕРСИСТЕНТНЫЙ (не из кольцевого пула): его обновляют при смене образа
+     * слота, а не на каждый dispatch, поэтому 513 образов не переписываются
+     * на каждый диспатч контакта. */
+    VkDescriptorSetLayout img_dsl;
+    VkDescriptorPool img_pool;
+    VkDescriptorSet img_set;
+    uint32_t img_count;
+    /* Образ-заглушка 1×1×1 (значение 0) для слотов без поля: массив
+     * дескрипторов обязан быть заполнен целиком, иначе валидатор ругается на
+     * незаписанный дескриптор. */
+    vf_image *img_dummy;
 };
 
 /* ---------------------------------------------------------------------------
@@ -555,6 +603,7 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
     snprintf(c->name, sizeof(c->name), "%s", props.deviceName);
     c->api = props.apiVersion;
     c->max_storage_range = props.limits.maxStorageBufferRange;
+    c->max_3d = props.limits.maxImageDimension3D;
     c->storage_align = props.limits.minStorageBufferOffsetAlignment
                            ? props.limits.minStorageBufferOffsetAlignment
                            : 1;
@@ -621,6 +670,15 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = nqci;
     dci.pQueueCreateInfos = qci;
+    /* Динамическая индексация массива сэмплеров (`sampler3D field[slot]` с
+     * индексом из данных). Индекс в шейдере ДИНАМИЧЕСКИ ОДНОРОДНЫЙ (слот пары
+     * одинаков для всей рабочей группы), но выражение всё равно не константа
+     * компиляции — без этой фичи драйвер не обязан такой доступ принимать.
+     * core-фича ядра 1.0; просим, только если драйвер её отдал. */
+    VkPhysicalDeviceFeatures want1 = {0};
+    want1.shaderSampledImageArrayDynamicIndexing =
+        havef2.features.shaderSampledImageArrayDynamicIndexing;
+    dci.pEnabledFeatures = &want1;
     /* timelineSemaphore просим ВСЕГДА, а не только при двух очередях:
      * таймлайн-семафоры потоков создаются в обеих конфигурациях (в одной они
      * просто не участвуют в submit). Создать такой семафор, не включив фичу, —
@@ -659,6 +717,83 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
             "[queues] %s · кадр: семейство %u приоритет %.1f · такт: семейство %u приоритет %.1f · %s\n",
             c->name, c->family, (double)c->prio_gfx, c->tick_family, (double)c->prio_tick,
             c->split ? "ДВЕ ОЧЕРЕДИ" : "одна очередь");
+
+    /* ---------- формат поля, сэмплер, образ-заглушка ----------
+     * Формат выбирается ОДИН раз на контекст и по ФИЧЕ, а не по догадке:
+     * R32_SFLOAT даёт полную точность (памяти столько же, сколько у SSBO),
+     * R16_SFLOAT — вдвое меньше и вдвое плотнее в кэше, но квантует значение
+     * (~1e-3 относительно). Путь через sampler3D включается только там, где
+     * драйвер умеет ЛИНЕЙНУЮ фильтрацию выбранного формата — иначе остаётся
+     * ручная выборка из SSBO (VF_FIELD_TEX=0). */
+    {
+        VkFormatProperties p32, p16;
+        vkGetPhysicalDeviceFormatProperties(c->phys, VK_FORMAT_R32_SFLOAT, &p32);
+        vkGetPhysicalDeviceFormatProperties(c->phys, VK_FORMAT_R16_SFLOAT, &p16);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                          VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        int ok32 = (p32.optimalTilingFeatures & need) == need;
+        int ok16 = (p16.optimalTilingFeatures & need) == need;
+        c->field_fmt = ok32 ? 0 : (ok16 ? 1 : -1);
+        /* VF_FIELD_FMT=16|32 — принудительный формат для замера и отчёта
+         * («сколько стоит R16 по точности»): иначе R16 на десктопном драйвере
+         * не выбрать, потому что R32 проходит первым. Форсировать можно
+         * только ПОДДЕРЖАННЫЙ формат. */
+        const char *force = getenv("VF_FIELD_FMT");
+        if (force && force[0] == '1' && force[1] == '6' && ok16) {
+            c->field_fmt = 1;
+        } else if (force && force[0] == '3' && force[1] == '2' && ok32) {
+            c->field_fmt = 0;
+        }
+        snprintf(c->field_note, sizeof c->field_note,
+                 "R32 линейно %s · R16 линейно %s → выбран %s%s",
+                 ok32 ? "да" : "нет", ok16 ? "да" : "нет",
+                 c->field_fmt == 0 ? "R32_SFLOAT"
+                                   : (c->field_fmt == 1 ? "R16_SFLOAT" : "НИЧЕГО"),
+                 force ? " (принудительно VF_FIELD_FMT)" : "");
+        uint32_t lim = props.limits.maxPerStageDescriptorSamplers;
+        if (props.limits.maxPerStageDescriptorSampledImages < lim)
+            lim = props.limits.maxPerStageDescriptorSampledImages;
+        c->field_slots_max = lim;
+    }
+    if (c->field_fmt >= 0) {
+        VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        /* LINEAR по всем осям: ровно то, что делала ручная трилинейная
+         * выборка (8 чтений и 7 смешиваний), но делает блок фильтрации.
+         * CLAMP_TO_EDGE: uv в шейдере зажат в [0.5/dims, 1−0.5/dims], и
+         * крайний тексель повторяется — та же семантика, что у зажима индекса
+         * в `at_node`. mipmap LINEAR при одном уровне не значит ничего, но
+         * пусть фильтр будет линейным и на будущее; анизотропии нет. */
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.anisotropyEnable = VK_FALSE;
+        sci.maxAnisotropy = 1.0f;
+        sci.compareEnable = VK_FALSE;
+        sci.minLod = 0.0f;
+        sci.maxLod = 0.25f;
+        sci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        sci.unnormalizedCoordinates = VK_FALSE;
+        if (vkCreateSampler(c->dev, &sci, NULL, &c->field_sampler) != VK_SUCCESS) {
+            c->field_fmt = -1;
+            fprintf(stderr, "[field] сэмплер не создался — поле читается из SSBO\n");
+        }
+    }
+    if (c->field_fmt >= 0) {
+        /* Заглушка для слотов без поля: массив дескрипторов заполняется
+         * целиком, незаписанного дескриптора быть не должно. */
+        if (vf_image_new3d(c, 1, 1, 1, c->field_fmt, &c->img_dummy).code != 0) {
+            c->img_dummy = NULL;
+        } else {
+            float zero = 0.0f;
+            vf_image_upload(c, c->img_dummy, &zero, c->field_fmt == 0 ? 4 : 2);
+        }
+    }
+    fprintf(stderr, "[field] sampler3D: %s · лимит массива %u\n", c->field_note,
+            c->field_slots_max);
 
     for (uint32_t s = 0; s < VF_STREAMS; s++) {
         uint32_t fam = s == VF_TICK ? c->tick_family : c->family;
@@ -732,6 +867,14 @@ void vf_shutdown(vf_ctx *c) {
     for (int i = 0; i < VF_FRAMES; i++) {
         if (c->qpool[i] && c->dev) vkDestroyQueryPool(c->dev, c->qpool[i], NULL);
         if (c->tsbuf[i]) vf_buffer_free(c, c->tsbuf[i]);
+    }
+    /* Массив образов поля: набор живёт в своём пуле (не в кольцевом), поэтому
+     * освобождается здесь, после тишины устройства. */
+    if (c->dev) {
+        if (c->img_pool) vkDestroyDescriptorPool(c->dev, c->img_pool, NULL);
+        if (c->img_dsl) vkDestroyDescriptorSetLayout(c->dev, c->img_dsl, NULL);
+        if (c->img_dummy) vf_image_free(c, c->img_dummy);
+        if (c->field_sampler) vkDestroySampler(c->dev, c->field_sampler, NULL);
     }
     for (uint32_t s = 0; s < VF_STREAMS; s++) {
         if (!c->dev) break;
@@ -827,6 +970,7 @@ vf_status vf_reset_cmds(vf_ctx *c) {
 }
 
 uint64_t vf_max_storage_range(vf_ctx *c) { return c ? c->max_storage_range : 0; }
+uint32_t vf_max_3d_dim(vf_ctx *c) { return c ? c->max_3d : 0; }
 uint64_t vf_storage_offset_align(vf_ctx *c) { return c ? c->storage_align : 1; }
 
 void *vf_ctx_instance(vf_ctx *c) { return c->instance; }
@@ -995,16 +1139,349 @@ vf_status vf_buffer_read(vf_ctx *c, vf_buffer *b, size_t offset, void *dst, size
     return OK;
 }
 
+/* ===========================================================================
+ * ПОЛЕ КАК 3D-ОБРАЗ: ОДНА текстура на контекст, ОБЛАСТИ внутри неё
+ *
+ * Зачем образ, если поле и так лежит в SSBO: выборка узла в шейдере контакта
+ * была РУЧНОЙ трилинейной — 8 чтений SSBO и 7 смешиваний на узел, в самом
+ * дорогом месте движка (миллионы узлов на такт). Сэмплер делает то же самое
+ * одним обращением к блоку фильтрации.
+ *
+ * Раскладка — ОБЛАСТЯМИ в одной текстуре (а не образом на тело): таблица
+ * областей живёт в SSBO (`leaf → texel-origin, dims, step`), и позже под лист
+ * дерева тетов можно дать свою область со своим шагом — это смена ДАННЫХ, а не
+ * кода выборки. Тело целиком — просто одна область.
+ *
+ * Край области обеспечивает КЛАМП В ШЕЙДЕРЕ ( uv зажат в [origin + 0.5,
+ * origin + dims − 0.5] текселей ), а не железо: так трилинейная не выходит за
+ * область и не смешивается с соседней. Начало каждой области выравнивается на
+ * 4 текселя по каждой оси.
+ *
+ * МИПОВ НЕТ: цепочка склеила бы области разных тел.
+ *
+ * Инварианты, которые здесь держатся:
+ *   * формат выбирается по фиче драйвера (см. vf_init_ext) и не меняется на
+ *     контекст;
+ *   * сэмплер один на контекст: LINEAR/CLAMP_TO_EDGE, mipmap LINEAR, без
+ *     анизотропии;
+ *   * ТЕКСТУРА одна на контекст, её размер — от ёмкости слотов (как SSBO
+ *     значений), а не от числа тел сцены: пересоздавать её на каждый раскол
+ *     дороже, чем держать пустые области;
+ *   * дескриптор на неё — ПЕРСИСТЕНТНЫЙ набор (`set = 1, binding = 0`),
+ *     заводится один раз и не переписывается на такт;
+ *   * всё, что меняет образ, сначала ждёт тишину устройства: дескриптор на
+ *     него уже мог уйти в полёт, а правка под работающим command buffer — это
+ *     гонка (и VUID на «in use»).
+ * ========================================================================= */
+
+int vf_field_format(vf_ctx *c) { return c ? c->field_fmt : -1; }
+const char *vf_field_format_note(vf_ctx *c) { return c ? c->field_note : ""; }
+uint32_t vf_field_slots_max(vf_ctx *c) { return c ? c->field_slots_max : 0; }
+
+static VkFormat vf_field_vkfmt(int fmt) {
+    return fmt == 1 ? VK_FORMAT_R16_SFLOAT : VK_FORMAT_R32_SFLOAT;
+}
+
+/* Одноразовый command buffer в кадровом семействе: запись, submit, ожидание.
+ * Перед записью ждём тишину устройства: образ только создан или его
+ * содержимое меняется между тактами, и в полёте на него уже может стоять
+ * дескриптор. */
+static vf_status vf_oneshot(vf_ctx *c, void (*record)(VkCommandBuffer, void *), void *user) {
+    vf_status st = OK;
+    /* Разовая заливка идёт ОЧЕРЕДЬЮ ТАКТА: её зовёт тактовый поток на смену
+     * геометрии (заливка поля). Ждать ЗДЕСЬ ни устройство, ни очередь нельзя:
+     * `vkDeviceWaitIdle`/`vkQueueWaitIdle` из такта гоняются с
+     * `vkDeviceWaitIdle` кадра при пересоздании swapchain — валидатор видит
+     * UNASSIGNED-Threading-MultipleThreads-Write.
+     *
+     * Нужен порядок только С СВОИМ потоком: ждём fence его последнего submit'а
+     * (это существующая точка синхронизации такта, как у роста буферов). Тогда
+     * барьер этой заливки идёт после всех прежних команд потока; кадровую
+     * очередь сортирует не она, а рукопожатие поколения полей в
+     * `Live::step_gpu` (замок mesh_sync + wait_frame_value). */
+    VkQueue q = (c->split && c->tick_queue) ? c->tick_queue : c->queue;
+    uint32_t stream = (c->split && c->tick_queue) ? VF_TICK : VF_FRAME;
+    uint32_t family = (c->split && c->tick_queue) ? c->tick_family : c->family;
+    st = vf_wait_stream(c, stream, 0);
+    if (st.code != 0) return st;
+
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    pci.queueFamilyIndex = family;
+    if (vkCreateCommandPool(c->dev, &pci, NULL, &pool) != VK_SUCCESS)
+        return ERR(-20, "vulkan: пул под разовую заливку не создался");
+
+    VkCommandBufferAllocateInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cbi.commandPool = pool;
+    cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbi.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    vkAllocateCommandBuffers(c->dev, &cbi, &cb);
+
+    VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    vkCreateFence(c->dev, &fci, NULL, &fence);
+
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cb, &bi);
+    record(cb, user);
+    vkEndCommandBuffer(cb);
+
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    /* Замок СВОЕЙ очереди: при двух очередях у каждого потока свой, при одной —
+     * общий замок контекста (см. vf_queue_lock). */
+    vf_queue_lock(c, stream);
+    VkResult r = vkQueueSubmit(q, 1, &si, fence);
+    vf_queue_unlock(c, stream);
+    if (r != VK_SUCCESS) {
+        st = ERR(-21, "vulkan: разовая заливка образа не отправилась");
+    } else if (vkWaitForFences(c->dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        st = ERR(-22, "vulkan: fence разовой заливки не дождались");
+    }
+    vkDestroyFence(c->dev, fence, NULL);
+    vkDestroyCommandPool(c->dev, pool, NULL);
+    return st;
+}
+
+vf_status vf_image_new3d(vf_ctx *c, uint32_t w, uint32_t h, uint32_t d, int fmt,
+                         vf_image **out) {
+    if (!c || !c->dev) return ERR(-1, "нет контекста");
+    if (fmt < 0) return ERR(-2, "линейная фильтрация не поддержана");
+    if (!w || !h || !d) return ERR(-3, "пустой размер образа");
+
+    vf_image *im = calloc(1, sizeof(*im));
+    if (!im) return ERR(-4, "нет памяти под образ");
+    im->w = w;
+    im->h = h;
+    im->d = d;
+    im->fmt = fmt;
+
+    VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_3D;
+    ici.format = vf_field_vkfmt(fmt);
+    ici.extent.width = w;
+    ici.extent.height = h;
+    ici.extent.depth = d;
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    /* Поле читают ОБА потока (контакт — в такте, марчинг — в кадре): образ
+     * разделяемый, как и SSBO значений. */
+    uint32_t fams[2] = {c->family, c->tick_family};
+    if (c->split && c->family != c->tick_family) {
+        ici.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        ici.queueFamilyIndexCount = 2;
+        ici.pQueueFamilyIndices = fams;
+    } else {
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
+    if (vkCreateImage(c->dev, &ici, NULL, &im->img) != VK_SUCCESS) {
+        free(im);
+        return ERR(-5, "vulkan: образ поля не создался");
+    }
+
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(c->dev, im->img, &req);
+    uint32_t idx = pick_memory(c, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    if (idx == UINT32_MAX) idx = pick_memory(c, req.memoryTypeBits, 0, 0);
+    if (idx == UINT32_MAX) {
+        vkDestroyImage(c->dev, im->img, NULL);
+        free(im);
+        return ERR(-6, "vulkan: подходящий тип памяти под образ не найден");
+    }
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = idx;
+    if (vkAllocateMemory(c->dev, &mai, NULL, &im->mem) != VK_SUCCESS) {
+        vkDestroyImage(c->dev, im->img, NULL);
+        free(im);
+        return ERR(-7, "vulkan: память под образ не выделилась");
+    }
+    vkBindImageMemory(c->dev, im->img, im->mem, 0);
+
+    VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = im->img;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_3D;
+    vci.format = vf_field_vkfmt(fmt);
+    vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vci.subresourceRange.levelCount = 1;
+    vci.subresourceRange.layerCount = 1;
+    if (vkCreateImageView(c->dev, &vci, NULL, &im->view) != VK_SUCCESS) {
+        vkDestroyImage(c->dev, im->img, NULL);
+        vkFreeMemory(c->dev, im->mem, NULL);
+        free(im);
+        return ERR(-8, "vulkan: view образа не создался");
+    }
+    *out = im;
+    return OK;
+}
+
+void vf_image_free(vf_ctx *c, vf_image *im) {
+    if (!im) return;
+    if (c && c->dev) {
+        /* Звать только когда устройство затихло: дескриптор на образ уже мог
+         * уйти в полёт (иначе — VUID на «in use» и запись в освобождённую
+         * память). */
+        vkDeviceWaitIdle(c->dev);
+        if (im->view) vkDestroyImageView(c->dev, im->view, NULL);
+        if (im->img) vkDestroyImage(c->dev, im->img, NULL);
+        if (im->mem) vkFreeMemory(c->dev, im->mem, NULL);
+    }
+    free(im);
+}
+
+void *vf_image_handle(vf_image *im) { return im ? (void *)im->img : NULL; }
+uint32_t vf_image_bytes(vf_image *im) {
+    if (!im) return 0;
+    return im->w * im->h * im->d * (im->fmt == 0 ? 4u : 2u);
+}
+
+/* Общий «хвост» заливки: барьер UNDEFINED→TRANSFER_DST, копии, барьер
+ * TRANSFER_DST→SHADER_READ_ONLY на каждый прямоугольник. */
+typedef struct {
+    vf_image *im;
+    const struct vf_img_rect_s *rects;
+    uint32_t n;
+    VkBuffer src;
+    size_t texel;
+} vf_batch_job;
+
+static void vf_record_batch(VkCommandBuffer cb, void *u) {
+    vf_batch_job *j = (vf_batch_job *)u;
+    vf_image *im = j->im;
+    size_t off = 0;
+    for (uint32_t i = 0; i < j->n; i++) {
+        const vf_img_rect *r = &j->rects[i];
+        VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.image = im->img;
+        /* UNDEFINED — только первая заливка: образ только что создан. При
+         * повторных заливках ОБЛАСТЕЙ общий образ уже в SHADER_READ_ONLY —
+         * переход «из UNDEFINED» объявил бы содержимое остальных областей
+         * неопределённым. */
+        int first = !im->inited && i == 0;
+        b.oldLayout = first ? VK_IMAGE_LAYOUT_UNDEFINED
+                            : (i > 0 ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b.subresourceRange.levelCount = 1;
+        b.subresourceRange.layerCount = 1;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.srcAccessMask = first ? 0 : VK_ACCESS_SHADER_READ_BIT;
+        VkPipelineStageFlags src_stage =
+            first ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                  : (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        vkCmdPipelineBarrier(cb, src_stage,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+
+        VkBufferImageCopy copy = {0};
+        copy.bufferOffset = off;
+        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        copy.imageSubresource.mipLevel = 0;
+        copy.imageSubresource.baseArrayLayer = 0;
+        copy.imageSubresource.layerCount = 1;
+        copy.imageOffset.x = (int32_t)r->x;
+        copy.imageOffset.y = (int32_t)r->y;
+        copy.imageOffset.z = (int32_t)r->z;
+        copy.imageExtent.width = r->w;
+        copy.imageExtent.height = r->h;
+        copy.imageExtent.depth = r->d;
+        vkCmdCopyBufferToImage(cb, j->src, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               &copy);
+        off += (size_t)r->w * r->h * r->d * j->texel;
+    }
+
+    VkImageMemoryBarrier b2 = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b2.image = im->img;
+    b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b2.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b2.subresourceRange.levelCount = 1;
+    b2.subresourceRange.layerCount = 1;
+    b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b2);
+}
+
+/* Залить ПАЧКУ ПРЯМОУГОЛЬНИКОВ в один образ ОДНИМ submit'ом: поле тела — это
+ * область в общей текстуре, и отдельный submit с ожиданием тишины на каждую
+ * область стоил бы дороже самой заливки. `src` — значения подряд, по
+ * w·h·d·(4|2) байт на прямоугольник. */
+vf_status vf_image_upload_rects(vf_ctx *c, vf_image *im, const vf_img_rect *r, uint32_t n,
+                                const void *src) {
+    if (!c || !im || !n || !r) return ERR(-1, "нет контекста/образа/прямоугольников");
+    size_t texel = im->fmt == 0 ? 4 : 2;
+    size_t total = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!r[i].w || !r[i].h || !r[i].d) return ERR(-2, "пустой прямоугольник");
+        if (r[i].x + r[i].w > im->w || r[i].y + r[i].h > im->h || r[i].z + r[i].d > im->d)
+            return ERR(-3, "прямоугольник за образом");
+        total += (size_t)r[i].w * r[i].h * r[i].d * texel;
+    }
+
+    vf_buffer *stage = NULL;
+    vf_status st = vf_buffer_new_excl(c, total, 1, &stage);
+    if (st.code != 0) return st;
+    st = vf_buffer_write(c, stage, 0, src, total);
+    if (st.code == 0) {
+        vf_batch_job j = {im, r, n, stage->buf, texel};
+        st = vf_oneshot(c, vf_record_batch, &j);
+        if (st.code == 0) im->inited = 1;
+    }
+    vf_buffer_free(c, stage);
+    return st;
+}
+
+/* Залить образ целиком (образ-заглушка 1×1×1 и разовые нужды). */
+vf_status vf_image_upload(vf_ctx *c, vf_image *im, const void *src, size_t bytes) {
+    if (!im) return ERR(-1, "нет образа");
+    size_t need = (size_t)im->w * im->h * im->d * (im->fmt == 0 ? 4u : 2u);
+    if (bytes != need) return ERR(-2, "размер заливки не равен размеру образа");
+    vf_img_rect r = {0, 0, 0, im->w, im->h, im->d, 0};
+    return vf_image_upload_rects(c, im, &r, 1, src);
+}
+
 vf_status vf_pipeline_new(vf_ctx *c, const uint32_t *spirv, size_t spirv_bytes,
                           uint32_t n_storage_buffers, uint32_t push_bytes,
                           const char *debug_name, vf_pipeline **out) {
+    return vf_pipeline_new_img(c, spirv, spirv_bytes, n_storage_buffers, 0, push_bytes,
+                               debug_name, out);
+}
+
+/* Пайплайн с массивом образов поля: storage-буферы остаются в наборе 0
+ * (binding 0..n−1), массив сэмплеров — отдельный набор 1 (binding 0). Набор 1
+ * ПЕРСИСТЕНТНЫЙ и общий на все такие пайплайны: его обновляет
+ * vf_images_bind при смене образа слота, а не каждый dispatch. Поэтому
+ * диспатч контакта стоит одно лишнее vkCmdBindDescriptorSets и ни одной
+ * записи дескриптора. */
+vf_status vf_pipeline_new_img(vf_ctx *c, const uint32_t *spirv, size_t spirv_bytes,
+                              uint32_t n_storage_buffers, uint32_t n_images,
+                              uint32_t push_bytes, const char *debug_name,
+                              vf_pipeline **out) {
     if (!c) return ERR(-1, "нет контекста");
     if (n_storage_buffers > VF_MAX_BINDINGS) return ERR(-2, "слишком много буферов");
+    if (n_images && n_images > c->field_slots_max)
+        return ERR(-12, "массив образов больше лимита сэмплеров устройства");
 
     vf_pipeline *p = calloc(1, sizeof(*p));
     if (!p) return ERR(-3, "нет памяти под пайплайн");
     p->n_buffers = n_storage_buffers;
     p->push_bytes = push_bytes;
+    p->n_images = n_images;
 
     VkDescriptorSetLayoutBinding binds[VF_MAX_BINDINGS];
     memset(binds, 0, sizeof(binds));
@@ -1022,10 +1499,51 @@ vf_status vf_pipeline_new(vf_ctx *c, const uint32_t *spirv, size_t spirv_bytes,
         return ERR(-4, "vulkan: descriptor set layout не создался");
     }
 
+    /* Набор образов: layout один на контекст, размер массива фиксирован
+     * (число слотов поля). Второй пайплайн с другим размером — ошибка: наборы
+     * двух пайплайнов обязаны быть совместимы, иначе один и тот же набор
+     * нельзя связать им обоим. */
+    if (n_images) {
+        if (!c->img_dsl) {
+            VkDescriptorSetLayoutBinding ib = {0};
+            ib.binding = 0;
+            ib.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            ib.descriptorCount = n_images;
+            ib.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            VkDescriptorSetLayoutCreateInfo ilci = {
+                VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            ilci.bindingCount = 1;
+            ilci.pBindings = &ib;
+            if (vkCreateDescriptorSetLayout(c->dev, &ilci, NULL, &c->img_dsl) != VK_SUCCESS) {
+                vkDestroyDescriptorSetLayout(c->dev, p->dsl, NULL);
+                free(p);
+                return ERR(-13, "vulkan: layout массива образов не создался");
+            }
+            c->img_count = n_images;
+            VkDescriptorPoolSize psz = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, n_images};
+            VkDescriptorPoolCreateInfo ipci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            ipci.maxSets = 1;
+            ipci.poolSizeCount = 1;
+            ipci.pPoolSizes = &psz;
+            if (vkCreateDescriptorPool(c->dev, &ipci, NULL, &c->img_pool) != VK_SUCCESS) {
+                vkDestroyDescriptorSetLayout(c->dev, c->img_dsl, NULL);
+                c->img_dsl = VK_NULL_HANDLE;
+                vkDestroyDescriptorSetLayout(c->dev, p->dsl, NULL);
+                free(p);
+                return ERR(-14, "vulkan: пул массива образов не создался");
+            }
+        } else if (c->img_count != n_images) {
+            vkDestroyDescriptorSetLayout(c->dev, p->dsl, NULL);
+            free(p);
+            return ERR(-15, "массив образов разошёлся по размеру между пайплайнами");
+        }
+    }
+
     VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes};
+    VkDescriptorSetLayout sets[2] = {p->dsl, c->img_dsl};
     VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    plci.setLayoutCount = 1;
-    plci.pSetLayouts = &p->dsl;
+    plci.setLayoutCount = n_images ? 2 : 1;
+    plci.pSetLayouts = sets;
     plci.pushConstantRangeCount = push_bytes ? 1 : 0;
     plci.pPushConstantRanges = &pcr;
     if (vkCreatePipelineLayout(c->dev, &plci, NULL, &p->layout) != VK_SUCCESS) {
@@ -1073,6 +1591,56 @@ void vf_pipeline_free(vf_ctx *c, vf_pipeline *p) {
         vkDestroyDescriptorSetLayout(c->dev, p->dsl, NULL);
     }
     free(p);
+}
+
+/* Обновить массив образов поля (`set = 1, binding = 0`). Зовётся только при
+ * СМЕНЕ ОБРАЗА слота (первая заливка поля, уничтожение слота) — то есть на
+ * событие состава тел, а не на такт. Ждёт тишину устройства: править
+ * дескриптор под работающим command buffer нельзя, а образ слота к этому
+ * моменту уже мог быть связан. NULL в слоте — образ-заглушка: массив обязан
+ * быть заполнен целиком. */
+vf_status vf_images_bind(vf_ctx *c, vf_image **imgs, uint32_t n) {
+    if (!c || !c->dev) return ERR(-1, "нет контекста");
+    if (!c->img_dsl) return ERR(-2, "ни один пайплайн не просил массив образов");
+    if (n != c->img_count) return ERR(-3, "размер массива образов не тот");
+
+    /* Ждать устройство здесь НЕЛЬЗЯ: набор переписывается с тактового потока,
+     * а `vkDeviceWaitIdle` (и ожидание кадровой очереди) конфликтует с
+     * `vkQueuePresentKHR` в кадровом потоке — валидатор видит
+     * UNASSIGNED-Threading-MultipleThreads-Write. Внешнюю синхронизацию даёт
+     * вызывающий: заливка поля идёт на смену геометрии под замком `mesh_sync`
+     * (см. `Live::step_gpu`), поэтому марчер с этим набором в полёте
+     * отсутствует; сам старый образ живёт до `Drop` (`field_img_retired`). */
+
+    if (!c->img_set) {
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = c->img_pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &c->img_dsl;
+        if (vkAllocateDescriptorSets(c->dev, &ai, &c->img_set) != VK_SUCCESS)
+            return ERR(-4, "дескрипторный набор массива образов не выделился");
+    }
+    if (n == 0) return OK;
+
+    /* Массив может быть длинным: образ на КИРПИЧ (16³ узла + гало), а не на
+     * тело. Стек тут не годится — 513 слотов × 32 кирпича = 16416 записей. */
+    VkDescriptorImageInfo *info = calloc(n, sizeof(*info));
+    if (!info) return ERR(-5, "нет памяти под массив дескрипторов образов");
+    VkImageView dummy = c->img_dummy ? c->img_dummy->view : VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < n; i++) {
+        info[i].sampler = c->field_sampler;
+        info[i].imageView = imgs[i] ? imgs[i]->view : dummy;
+        info[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = c->img_set;
+    w.dstBinding = 0;
+    w.descriptorCount = n;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = info;
+    vkUpdateDescriptorSets(c->dev, 1, &w, 0, NULL);
+    free(info);
+    return OK;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1256,6 +1824,14 @@ static vf_status submit(vf_ctx *c, vf_dispatch *list, uint32_t count, uint32_t s
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dp->pipeline->pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dp->pipeline->layout,
                                 0, 1, &set, 0, NULL);
+        /* Набор 1 — массив образов поля. Он ПЕРСИСТЕНТНЫЙ (обновляется при
+         * смене образа слота, см. vf_images_bind), поэтому здесь только
+         * связывание: ни одной записи дескриптора на dispatch. */
+        if (dp->pipeline->n_images) {
+            if (!c->img_set) return ERR(-17, "массив образов не связан (vf_images_bind?)");
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dp->pipeline->layout,
+                                    1, 1, &c->img_set, 0, NULL);
+        }
         if (dp->push_bytes)
             vkCmdPushConstants(cb, dp->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                0, dp->push_bytes, dp->push);
@@ -1435,6 +2011,11 @@ vf_status vf_cmd_steps(vf_ctx *c, void *cmdbuf, void *descpool, const vf_step *l
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dp->pipeline->pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dp->pipeline->layout,
                                 0, 1, &set, 0, NULL);
+        if (dp->pipeline->n_images) {
+            if (!c->img_set) return ERR(-17, "массив образов не связан (vf_images_bind?)");
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dp->pipeline->layout,
+                                    1, 1, &c->img_set, 0, NULL);
+        }
         if (dp->pipeline->push_bytes)
             vkCmdPushConstants(cb, dp->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                dp->pipeline->push_bytes, dp->push);

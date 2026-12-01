@@ -32,6 +32,27 @@ const CULL_PERIOD: u64 = 4;
 /// его просто скрывал.
 const SDF_BODY_WARN: usize = 96;
 
+/// Печать первого нечисла — ОДИН раз на процесс (`VF_NAN_TRACE=1`): отчёт
+/// детектора копится, и без этого флага каждая проба после первого случая
+/// печатала бы одно и то же.
+static NAN_PRINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// То же для сообщения о срабатывании последнего рубежа (`integrate_pos`).
+static RESTORED_PRINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Красить ли `[invalid]` в жирный красный. Только терминал: в файл, пайп и
+/// CI escape-коды не идут (`NO_COLOR` и `TERM=dumb` уважаются — так просят и
+/// сами терминалы, и глаза тех, кто читает лог).
+fn invalid_color() -> bool {
+    use std::io::IsTerminal;
+    if std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    if matches!(std::env::var("TERM").as_deref(), Ok("dumb")) {
+        return false;
+    }
+    std::io::stderr().is_terminal()
+}
+
 /// Подшагов на такт по умолчанию — ОДНО число для всех бинарей и проб мира.
 /// Живой такт 20 Гц, то есть подшаг 6.25 мс при 8 (и 12.5 мс при 4).
 ///
@@ -48,10 +69,17 @@ const SDF_BODY_WARN: usize = 96;
 ///   прогонов — это уже не «не хуже».
 /// Владелец решил: цену втрое принимаем осознанно, поведение не ухудшаем.
 /// Уменьшать — только вместе с доказательством, что физика не хуже.
-pub const DEFAULT_SUBSTEPS: u32 = 8;
+///
+/// ПЕРЕСМОТРЕНО (решение владельца, проверено руками на RX 6600): важна не
+/// пара по отдельности, а ПРОИЗВЕДЕНИЕ `substeps × iterations` — сколько раз
+/// за такт решается контакт. 2 подшага × 50 итераций = 100 (было 8×12 = 96),
+/// и куча сходится заметно лучше, а широкий проход строится вдвое реже, чем
+/// восемь раз за такт. Поэтому дефолт сдвинут в сторону итераций, а не подшагов.
+/// 120 итераций владелец тоже пробовал: 50 оказалось не хуже и дешевле.
+pub const DEFAULT_SUBSTEPS: u32 = 2;
 /// Итераций солвера на подшаг по умолчанию — та же причина: солвер идёт
 /// `substeps × iterations` раз за такт, и это второе слагаемое цены такта.
-pub const DEFAULT_ITERATIONS: u32 = 12;
+pub const DEFAULT_ITERATIONS: u32 = 50;
 
 /// Фазы CCD-прохода, микросекунды. Сам CCD теперь считает `ccd.comp` (события
 /// приходят из кольца устройства), но оверлей и пробы (`vf_jitter`,
@@ -221,6 +249,10 @@ pub enum Despawn {
     Evicted,
     /// Убрано вручную (`Live::despawn_manual`): пробы и тесты.
     Manual,
+    /// ПОЗА ИЛИ СКОРОСТЬ СТАЛИ NaN/inf: сторож (`invalid_watch`) уничтожает
+    /// тело, чтобы нечисло не разошлось по миру. Политика владельца: лучше
+    /// потерять одно тело, чем весь мир.
+    Invalid,
 }
 
 impl Despawn {
@@ -231,6 +263,7 @@ impl Despawn {
             Despawn::Sleep => "уснуло",
             Despawn::Evicted => "вытеснено пулом снарядов",
             Despawn::Manual => "убрано вручную",
+            Despawn::Invalid => "NaN в позе или скорости",
         }
     }
 }
@@ -822,6 +855,10 @@ pub struct Live {
     pub despawn_evicted: usize,
     /// Убрано вручную (`despawn_manual`).
     pub despawn_manual: usize,
+    /// Уничтожено СТОРОЖЕМ за NaN в позе/скорости (`invalid_watch`). Это
+    /// число показывается в F3 как `INVALID n`: «мир жив, тело исчезло» —
+    /// событие, которое обязано быть видно, а не тонуть в логе.
+    pub despawn_invalid: usize,
     /// Одноразовое предупреждение о потолке SDF-контактов (см. `SDF_BODY_WARN`).
     sdf_warned: bool,
     /// Деление РАСКЛАДОК по компонентам поля родителя: сколько раз сработало
@@ -1048,6 +1085,7 @@ impl Live {
             despawn_sleep: 0,
             despawn_evicted: 0,
             despawn_manual: 0,
+            despawn_invalid: 0,
             sdf_warned: false,
             split_parts_events: 0,
             split_parts_extra: 0,
@@ -1178,10 +1216,140 @@ impl Live {
         }
     }
 
+    /// СТОРОЖ: уничтожить тело с NaN и напечатать ОДНУ строку.
+    ///
+    /// `[invalid] tick N · body ID · kind · NaN: pos quat`
+    ///
+    /// Красным жирным — ТОЛЬКО если это терминал (и `NO_COLOR` не задан, и
+    /// `TERM` не `dumb`): в файл и в пайп escape-коды не попадают, иначе лог
+    /// становится нечитаемым машиной.
+    fn kill_invalid(&mut self, slot: usize, mask: u32, n: u32) {
+        if slot >= self.bodies.len() || !self.bodies[slot].alive {
+            return;
+        }
+        let kind = match self.bodies[slot].kind {
+            Kind::Target => "target",
+            Kind::Shard => "shard",
+            Kind::Bullet => "bullet",
+        };
+        let mut f: Vec<&str> = Vec::new();
+        for (bit, nm) in [(1u32, "pos"), (2, "quat"), (4, "vel"), (8, "ang")] {
+            if mask & bit != 0 {
+                f.push(nm);
+            }
+        }
+        let fields = if f.is_empty() { "-".to_string() } else { f.join(" ") };
+        let line = format!(
+            "[invalid] tick {} · body {} · {} · NaN: {}",
+            self.ticks, self.bodies[slot].id, kind, fields
+        );
+        if invalid_color() {
+            eprintln!("\x1b[1;31m{line}\x1b[0m");
+        } else {
+            eprintln!("{line}");
+        }
+        if n > 1 {
+            /* сколько ещё ждёт следующего такта: рубеж снимает ОДНО тело за
+             * такт, чтобы не рвать сцену пачкой; число — чтобы не гадать. */
+            eprintln!("[invalid] ещё тел с NaN в этом такте: {}", n - 1);
+        }
+        self.despawn(slot, Despawn::Invalid);
+    }
+
+    /// ДЕТЕКТОР НЕЧИСЕЛ: читает отчёт и ПЕЧАТАЕТ первый случай (стадия, тело,
+    /// какие поля испорчены, значения). Ждёт устройство: отчёт пишет GPU.
+    /// `None` — детектор выключен или нечисел не было (это и есть приёмка).
+    fn gpu_read_nan_report(&mut self) -> Option<crate::sim::NanReport> {
+        self.gpu.wait_idle();
+        let r = self.gpu.read_nan_report()?;
+        let nan_done = NAN_PRINTED.load(std::sync::atomic::Ordering::Relaxed);
+        let rest_done = RESTORED_PRINTED.load(std::sync::atomic::Ordering::Relaxed);
+        if r.count > 0 && !nan_done {
+            NAN_PRINTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            println!(
+                "[nan] tick {} · stage {} · body {} · NaN: {} · total {}",
+                r.tick,
+                r.stage_name(),
+                r.body,
+                r.fields(),
+                r.count
+            );
+            println!(
+                "      pos ({:?} {:?} {:?}) · quat ({:?} {:?} {:?} {:?}) · vel ({:?} {:?} {:?}) · ω ({:?} {:?} {:?})",
+                r.pos[0], r.pos[1], r.pos[2],
+                r.quat[0], r.quat[1], r.quat[2], r.quat[3],
+                r.vel[0], r.vel[1], r.vel[2],
+                r.ang[0], r.ang[1], r.ang[2]
+            );
+            println!(
+                "      inv_i ({:?} {:?} {:?}) · half ({:?} {:?} {:?}) · контакт {} (партнёр {}) · n_pen ({:?} {:?} {:?} {:?}) · point ({:?} {:?} {:?} {:?})",
+                r.inv_i[0], r.inv_i[1], r.inv_i[2],
+                r.half[0], r.half[1], r.half[2],
+                r.contact,
+                r.partner as i32,
+                r.n_pen[0], r.n_pen[1], r.n_pen[2], r.n_pen[3],
+                r.point[0], r.point[1], r.point[2], r.point[3]
+            );
+            println!(
+                "      партнёр: pos ({:?} {:?} {:?}) · quat ({:?} {:?} {:?} {:?}) · его маска {}",
+                r.partner_pos[0], r.partner_pos[1], r.partner_pos[2],
+                r.partner_quat[0], r.partner_quat[1], r.partner_quat[2], r.partner_quat[3],
+                r.partner_mask
+            );
+            /* ПОЛЯ обоих тел пары с устройства: у контакта точка считается в
+             * МИРОВЫХ координатах через `step`/`shift` ДЕСКРИПТОРА, поэтому
+             * нулевой или NaN шаг поля превращает точку в NaN, хотя позы целы. */
+            let n = (r.partner.max(r.body) as usize + 1).min(8);
+            for (k, d) in self.gpu.read_sdf_descs(n).iter().enumerate() {
+                if k == r.body as usize || k == r.partner as usize {
+                    println!(
+                        "      поле {k}: lo {:?} · dims {:?} · шаг {:?} · shift {:?}",
+                        [d.0[0], d.0[1], d.0[2]],
+                        [d.0[3], d.1[0], d.1[1]],
+                        d.2[0],
+                        [d.3[0], d.3[1], d.3[2]]
+                    );
+                }
+            }
+        }
+        if r.restored > 0 && !rest_done {
+            RESTORED_PRINTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            println!(
+                "[nan] guard: restored {} pose(s) · first body {} — NaN did not reach the pose",
+                r.restored,
+                r.restored_body.saturating_sub(1)
+            );
+        }
+        Some(r)
+    }
+
+    /// Счётчик нечисел за прогон (`VF_NAN_TRACE=1`): 0 — ни одного. Это число
+    /// и есть приёмка на сценах: печатать его должны пробы в строке ИТОГ.
+    pub fn nan_count(&mut self) -> u32 {
+        self.gpu.nan_count()
+    }
+
     /// Такт полностью на GPU: CPU один раз строит пары и заливает их, дальше
     /// всё считает устройство, а тела читаются один раз в конце.
     fn step_gpu(&mut self, dt: f32, substeps: u32, iterations: u32) {
         use std::time::Instant;
+        /* ДЕТЕКТОР НЕЧИСЕЛ (`VF_NAN_TRACE=1`): прошлый такт закрыт
+         * `wait_idle` ниже, отчёт дописан — печатаем ПЕРВЫЙ случай один раз на
+         * прогон. Печать стоит здесь, а не в пробах, ровно потому, что такт
+         * один на все сцены: любая проба получает диагностику без правок. */
+        if self.gpu.nan_trace
+            && !(NAN_PRINTED.load(std::sync::atomic::Ordering::Relaxed)
+                && RESTORED_PRINTED.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            let _ = self.gpu_read_nan_report();
+        }
+        /* СТОРОЖ: ОДНО тело с NaN/inf в позе или скорости уничтожается
+         * НЕМЕДЛЕННО, мир продолжает считать (политика владельца: «лучше
+         * потерять одно тело, чем весь мир»). Скан сделал GPU в конце
+         * прошлого такта — здесь только решение и лог. */
+        if let Some((slot, mask, n)) = self.gpu.invalid_of_tick() {
+            self.kill_invalid(slot, mask, n);
+        }
         /* Фазы такта по запросу (VF_STEP_PROF=1): вопрос «куда ушли 33 мс в
          * кадре удара» должен решаться числами, а не догадками. По умолчанию
          * таймеров нет — они сами стоят времени. Фазы CPU (ожидание, чтения,
@@ -1631,7 +1799,7 @@ impl Live {
     /// Сколько слотов мир освободил деспавном за прогон.
     pub fn despawned(&self) -> usize {
         self.despawn_bounds + self.despawn_ttl + self.despawn_sleep + self.despawn_evicted
-            + self.despawn_manual
+            + self.despawn_manual + self.despawn_invalid
     }
 
     /// Убрать тело вручную (пробы и тесты): тот же путь, что у отсечения —
@@ -3048,6 +3216,7 @@ impl Live {
             Despawn::Sleep => self.despawn_sleep += 1,
             Despawn::Evicted => self.despawn_evicted += 1,
             Despawn::Manual => self.despawn_manual += 1,
+            Despawn::Invalid => self.despawn_invalid += 1,
         }
         self.bodies[slot].alive = false;
         /* Слот возвращается в free-list: следующий спавн заберёт его, а не
@@ -3390,23 +3559,31 @@ impl Live {
     }
 }
 
-/// Момент инерции по самим тетраэдрам.
+/// Диагональ тензора инерции в СИСТЕМЕ ТЕЛА (Ixx, Iyy, Izz) вокруг ЦМ.
 ///
-/// Раньше тело строилось как сфера: `1/(0.4·m·r²)` с радиусом 0.5, хотя у
-/// плиты полуразмер 0.56 и она куб. Инерция выходила вдвое меньше настоящей —
-/// коробка крутилась слишком легко, качалась на грани и не могла успокоиться.
-/// Осколки от этого почти не страдали: они мелкие и по форме близки к
-/// компактным, а коробка — нет.
+/// Раньше возвращался ОДИН скаляр: `1/(0.4·m·r²)` с радиусом 0.5, потом
+/// «2/3·Σ m·r²» по тетам. Скаляр означает одинаковую угловую податливость по
+/// всем осям, включая нормаль к плоскости пластины. У плоского осколка это
+/// прямо неверно: поворот вокруг нормали должен требовать в десятки раз
+/// меньшего момента, чем опрокидывание через длинную ось. Симптом — осколок
+/// «крутится не вокруг своего центра» и не опрокидывается с ребра: солвер
+/// сообщает ему угловую скорость, не соответствующую геометрии.
 ///
-/// Для точечных масс I_xx = (2/3)·Σ mᵢ·|rᵢ|², что для куба со стороной a
-/// даёт ровно m·a²/6.
-fn solid_inertia(b: &LiveBody) -> f64 {
+/// Считается ПО ТЕТРАЭДРАМ, точно: для тетра с вершинами pᵢ второй момент
+/// относительно начала координат
+///     S = V/20 · (Σ pᵢpᵢᵀ + s·sᵀ),   s = Σ pᵢ
+/// (проверка: эталонный тетра 0,e₁,e₂,e₃ даёт ∫x² = 1/20 = V·0.3 — верно).
+/// Момент инерции — I = tr(S)·E − S, диагональ которого и хранится. Теты
+/// берутся в системе тела (координаты `local` уже там), со сдвигом к ЦМ.
+fn solid_inertia_diag(b: &LiveBody) -> [f64; 3] {
     if b.local.is_empty() {
-        return 0.0;
+        return [0.0; 3];
     }
+    /* ЦМ по массам тетов: он же нужен для сдвига второго момента. */
     let mut total = 0.0f64;
-    let mut moment = 0.0f64;
     let mut w = [0.0f64; 3];
+    /* Объёмы нужны второму проходу; вырожденные теты помечены нулём. */
+    let mut vols: Vec<f64> = Vec::with_capacity(b.local.len());
     for t in &b.local {
         let a = [t[0][0] as f64, t[0][1] as f64, t[0][2] as f64];
         let bb = [t[1][0] as f64, t[1][1] as f64, t[1][2] as f64];
@@ -3418,7 +3595,7 @@ fn solid_inertia(b: &LiveBody) -> f64 {
         let det = u[0] * (v[1] * w2[2] - v[2] * w2[1]) - u[1] * (v[0] * w2[2] - v[2] * w2[0])
             + u[2] * (v[0] * w2[1] - v[1] * w2[0]);
         let vol = (det / 6.0).abs();
-        if vol <= 0.0 {
+        if !(vol > 0.0) {
             continue;
         }
         let m = DENSITY * vol;
@@ -3431,52 +3608,73 @@ fn solid_inertia(b: &LiveBody) -> f64 {
         for k in 0..3 {
             w[k] += m * cen[k];
         }
+        /* Объём нужен второму моменту; масса уже учтена в `m`. */
+        vols.push(vol);
     }
-    if total <= 0.0 {
-        return 0.0;
+    if !(total > 0.0) {
+        return [0.0; 3];
     }
     let com = [w[0] / total, w[1] / total, w[2] / total];
+    /* Второй момент S (симметричная 3×3) о ЦМ, взвешенный плотностью. */
+    let mut s = [[0.0f64; 3]; 3];
+    let mut ti = 0usize;
     for t in &b.local {
-        let a = [t[0][0] as f64, t[0][1] as f64, t[0][2] as f64];
-        let bb = [t[1][0] as f64, t[1][1] as f64, t[1][2] as f64];
-        let c = [t[2][0] as f64, t[2][1] as f64, t[2][2] as f64];
-        let d = [t[3][0] as f64, t[3][1] as f64, t[3][2] as f64];
-        let u = [bb[0] - a[0], bb[1] - a[1], bb[2] - a[2]];
-        let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let w2 = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
-        let det = u[0] * (v[1] * w2[2] - v[2] * w2[1]) - u[1] * (v[0] * w2[2] - v[2] * w2[0])
-            + u[2] * (v[0] * w2[1] - v[1] * w2[0]);
-        let vol = (det / 6.0).abs();
-        if vol <= 0.0 {
+        let vol = vols[ti];
+        ti += 1;
+        if !(vol > 0.0) {
             continue;
         }
-        let m = DENSITY * vol;
-        let cen = [
-            0.25 * (a[0] + bb[0] + c[0] + d[0]) - com[0],
-            0.25 * (a[1] + bb[1] + c[1] + d[1]) - com[1],
-            0.25 * (a[2] + bb[2] + c[2] + d[2]) - com[2],
-        ];
-        /* Собственный момент тетраэдра — разброс ЕГО вершин вокруг своего
-         * центроида. Без этого у осколка из одного-двух тетраэдров все массы
-         * лежат в одной точке, момент выходит почти нулевым, обратная
-         * инерция — огромной, и любой импульс раскручивал кусок до
-         * бесконечности («мелкие осколки неумолимо вращаются»). */
-        let c0 = [
-            0.25 * (a[0] + bb[0] + c[0] + d[0]),
-            0.25 * (a[1] + bb[1] + c[1] + d[1]),
-            0.25 * (a[2] + bb[2] + c[2] + d[2]),
-        ];
-        let mut s2 = 0.0f64;
-        for v in [a, bb, c, d] {
-            let dx = v[0] - c0[0];
-            let dy = v[1] - c0[1];
-            let dz = v[2] - c0[2];
-            s2 += dx * dx + dy * dy + dz * dz;
+        let mut p = [[0.0f64; 3]; 4];
+        for (k, v) in t.iter().enumerate() {
+            p[k] = [
+                v[0] as f64 - com[0],
+                v[1] as f64 - com[1],
+                v[2] as f64 - com[2],
+            ];
         }
-        s2 *= 0.25;
-        moment += m * (cen[0] * cen[0] + cen[1] * cen[1] + cen[2] * cen[2] + 0.4 * s2);
+        let ss = [
+            p[0][0] + p[1][0] + p[2][0] + p[3][0],
+            p[0][1] + p[1][1] + p[2][1] + p[3][1],
+            p[0][2] + p[1][2] + p[2][2] + p[3][2],
+        ];
+        let k = DENSITY * vol / 20.0;
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut acc = ss[i] * ss[j];
+                for v in p {
+                    acc += v[i] * v[j];
+                }
+                s[i][j] += k * acc;
+            }
+        }
     }
-    (2.0 / 3.0) * moment
+    let tr = s[0][0] + s[1][1] + s[2][2];
+    let mut i = [tr - s[0][0], tr - s[1][1], tr - s[2][2]];
+    /* ПОЛ ПО ГЛАВНОЙ ОСИ. Тонкая игла даёт законно малый момент вокруг длинной
+     * оси (m·(b²+c²)/12), и 1/I там взрывается: любой импульс трения
+     * раскручивает осколок до бесконечности. Пол — тысячная доля БОЛЬШЕГО
+     * момента: он не «подгоняет форму», он ограничивает обратную величину
+     * снизу так, чтобы контактный рычаг оставался устойчивым. */
+    let imax = i[0].max(i[1]).max(i[2]);
+    if !(imax > 0.0) || !imax.is_finite() {
+        return [0.0; 3];
+    }
+    let floor = 1e-3 * imax;
+    for v in i.iter_mut() {
+        if !v.is_finite() || *v < floor {
+            *v = floor;
+        }
+    }
+    i
+}
+
+/// Скаляр-представитель тензора (след/3) — РОВНО прежняя изотропная величина:
+/// I_xx+I_yy+I_zz = 2·Σ m·r², поэтому след/3 = (2/3)·Σ m·r². Он живёт в
+/// `ang_i.w` и нужен путям, которые тензор не читают (CCD, демпфирование,
+/// сон), — их поведение от правки не меняется.
+fn solid_inertia(b: &LiveBody) -> f64 {
+    let i = solid_inertia_diag(b);
+    (i[0] + i[1] + i[2]) / 3.0
 }
 
 fn gpu_body(b: &LiveBody) -> GpuBody {
@@ -3485,6 +3683,16 @@ fn gpu_body(b: &LiveBody) -> GpuBody {
     let i = solid_inertia(b);
     cpu.inv_inertia = if i > 0.0 { 1.0 / i } else { 0.0 };
     let mut g = GpuBody::from_cpu(&cpu);
+    /* ДИАГОНАЛЬ ТЕНЗОРА В СИСТЕМЕ ТЕЛА. Скаляр в `ang_i.w` остаётся
+     * представителем (след/3) для CCD/демпфирования/сна; солвер контактов
+     * читает эти три числа и применяет I⁻¹ через поворот позы. */
+    let diag = solid_inertia_diag(b);
+    g.inv_i_body = [
+        if diag[0] > 0.0 { (1.0 / diag[0]) as f32 } else { 0.0 },
+        if diag[1] > 0.0 { (1.0 / diag[1]) as f32 } else { 0.0 },
+        if diag[2] > 0.0 { (1.0 / diag[2]) as f32 } else { 0.0 },
+        cpu.inv_inertia as f32,
+    ];
     // Настоящие полуразмеры, а не радиус: солвер берёт по ним плечо для
     // контактов, которые считает сам GPU. Точка контакта из SAT теперь
     // приходит отдельно, но габариты всё равно должны быть честными.
@@ -3727,5 +3935,118 @@ mod split_loop_tests {
         assert!(x1 >= 5.0, "запас 4 узла вокруг своих тетов обязан быть");
         // и сам тет попадает внутрь
         assert!(x0 <= 1.0 && x1 >= 4.0);
+    }
+}
+
+#[cfg(test)]
+mod inertia_tests {
+    //! Тензор инерции: диагональ в системе тела и её физические числа.
+    //!
+    //! Проверяются ДВЕ вещи, обе — приёмочные для солвера:
+    //!   1) куб даёт ровно m·a²/6 по каждой оси (изотропный случай не сломан);
+    //!   2) плоская пластина РЕЗКО анизотропна: момент вокруг нормали к её
+    //!      плоскости больше, чем вокруг осей в плоскости, — именно этого не
+    //!      давал скаляр, из-за чего пластина не опрокидывалась с ребра.
+    use super::*;
+
+    fn body_of(tb: &TetBody) -> LiveBody {
+        let mut b = LiveBody {
+            id: 1,
+            born: 0,
+            crack_after: 0,
+            pos: [0.0; 3],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            vel: [0.0; 3],
+            mass: DENSITY * tb.volume(),
+            radius: 0.2,
+            tets: tb.tets.clone(),
+            origin: tb.origin,
+            level_cap: tb.level_cap,
+            sdf: None,
+            sdf_shift: [0.0; 3],
+            local: Vec::new(),
+            mesh: -1,
+            lines: -1,
+            kind: Kind::Shard,
+            alive: true,
+            parts_done: false,
+        };
+        /* `local` — теты в системе тела (узлы → метры, сдвиг к центроиду);
+         * ровно это и делает боевой путь при создании тела. */
+        b.rebuild();
+        b
+    }
+
+    #[test]
+    fn cube_diagonal_matches_m_a2_over_6() {
+        let tb = TetBody::cube([0.0; 3], 2, 1);
+        let b = body_of(&tb);
+        let i = solid_inertia_diag(&b);
+        /* Сторона — ИЗ ОБЪЁМА самого набора тетов (у BCC-разбиения край
+         * заходит за «идеальный» куб на доли узла), иначе проверялась бы не
+         * геометрия тела, а совпадение двух разных замеров.
+         *
+         * Допуск 5 %, а не 1 %: теты Сомирвилля застилают ячейку с нахлёстом
+         * на краях, и эффективная форма отличается от идеального ящика на
+         * проценты. Проверяется ФИЗИКА тензора (изотропия куба, след/3), а не
+         * совпадение с аналитикой решётки. */
+        let side = tb.volume().cbrt();
+        assert!((side - 0.28).abs() < 0.01, "сторона {side:.4} м, ждали ~0.28");
+        let ideal = b.mass * side * side / 6.0;
+        for (k, v) in i.iter().enumerate() {
+            assert!(
+                (*v - ideal).abs() / ideal < 0.05,
+                "ось {k}: {v:.6e} против m·a²/6 = {ideal:.6e}"
+            );
+        }
+        /* Куб ИЗОТРОПЕН: оси обязаны совпасть между собой с точностью долей
+         * процента — иначе диагональ считается неверно (перепутаны оси или
+         * потерян сдвиг к ЦМ). */
+        let mx = i[0].max(i[1]).max(i[2]);
+        let mn = i[0].min(i[1]).min(i[2]);
+        assert!((mx - mn) / mx < 0.005, "куб обязан быть изотропным: {i:?}");
+        /* Скаляр-представитель — ровно след/3, как обещает комментарий. */
+        assert!((solid_inertia(&b) - (i[0] + i[1] + i[2]) / 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn flat_plate_is_anisotropic() {
+        /* Пластина 0.14×0.0175×0.14: оставлены слои |y| <= 1 узла. */
+        let full = TetBody::cube([0.0; 3], 8, 4);
+        let tets: Vec<Tet> = full
+            .tets
+            .iter()
+            .filter(|t| t.v.iter().all(|n| n.1.abs() <= 1))
+            .copied()
+            .collect();
+        let b = body_of(&TetBody {
+            tets,
+            level_cap: full.level_cap,
+            origin: full.origin,
+            sdf: Default::default(),
+        });
+        let i = solid_inertia_diag(&b);
+        let m = b.mass;
+        /* Аналитика тонкой пластины a×h×c: I_y = m(a²+c²)/12 (нормаль),
+         * I_x = m(h²+c²)/12, I_z = m(a²+h²)/12. */
+        let (a, h, c) = (0.14f64, 0.0175f64, 0.14f64);
+        let want_n = m * (a * a + c * c) / 12.0;
+        let want_in = m * (h * h + c * c) / 12.0;
+        assert!(
+            (i[1] - want_n).abs() / want_n < 0.05,
+            "момент вокруг нормали {:.4e} против {want_n:.4e}",
+            i[1]
+        );
+        assert!(
+            (i[0] - want_in).abs() / want_in < 0.05,
+            "момент в плоскости {:.4e} против {want_in:.4e}",
+            i[0]
+        );
+        assert!(
+            i[1] > 1.5 * i[0],
+            "у пластины нормаль обязана быть заметно «тяжелее» плоскости: {:.3e} против {:.3e}",
+            i[1],
+            i[0]
+        );
     }
 }

@@ -57,6 +57,11 @@ const uint PER_LANE = PROBES / 64u;
  * 48 скан + 12 бисекций по 256 пробным точкам. */
 const uint NEWTON_STEPS = 3u;
 const uint ROOT_STEPS = 8u;
+/* Прыжков шар-трейсинга до ПЕРВОГО входа в поверхность. Шаг — 0.85·зазор
+ * (коэффициент «с запасом»: поле приблизительное, а прыжок по честному
+ * расстоянию не может проскочить поверхность). На 3 м пути при зазоре 1 м
+ * это ~5–6 прыжков; 12 — потолок на извилистую траекторию. */
+const uint SPHERE_STEPS = 12u;
 /* КАНДИДАТОВ на тело за такт (префильтр развёрнутого пути) и РЕШЕНИЙ на тело
  * за такт. Кандидаты — потолок списка в разделяемой памяти: у 512 тел пар
  * больше, но в путь одного такта физически попадает единицы. Решений — 8:
@@ -87,6 +92,30 @@ layout(std430, set = 0, binding = 2) readonly buffer Values { float vals[]; };
 layout(std430, set = 0, binding = 3) buffer Events { vec4 ev[]; };
 layout(std430, set = 0, binding = 4) buffer EventCount { uint nevents; };
 layout(std430, set = 0, binding = 5) buffer Claims { uint claim[]; };
+/* Таблица областей текстуры поля (см. sdf_contact.comp): поле слота — область
+ * в общей 3D-текстуре, [1+2s] = texel origin + признак, [2+2s] = dims + шаг. */
+layout(std430, set = 0, binding = 6) readonly buffer Regs { vec4 regs[]; };
+#ifdef VF_FIELD_TEX
+layout(set = 1, binding = 0) uniform sampler3D field;
+#endif
+/* ТРАССИРОВКА (`VF_CCD_TRACE=1`, бит 8 в `pc.hi.w`): слово 0 — счётчик
+ * записей, дальше по 16 чисел на запись. Слот нумеруется atomicAdd, поэтому
+ * записи от разных групп не затирают друг друга. Выключено — ни одной
+ * атомарной операции и ни одной записи. */
+layout(std430, set = 0, binding = 7) buffer Dbg { uint dbg[]; };
+const uint TRACE_W = 16u;
+const uint TRACE_RECS = 2048u;
+/* Поля записи: 0 тело, 1 партнёр, 2 стадия, дальше — по стадии.
+ *   0 — тело вошло: 3 ncand, 4 threat, 5 флаги hi.w, 6 h (подшаг), 7 dt
+ *   1 — кандидат отсеян коридором: 3 dmin, 4 sbest, 5 коридор, 6 rmove,
+ *       7 rsub, 8 порог пары, 9 n копий, 10 half_i, 11 half_j, 12 th_i, 13 th_j
+ *   2 — кандидат принят (то же, что 1)
+ *   3 — отсеян порогом пары: 3 rsub, 4 порог, 5 th_i, 6 th_j
+ *   4 — цель занята чужим ведущим
+ *   5 — первый корень: 3 d0, 4 e_path, 5 sbest, 6 sbest-копии, 9 s касания,
+ *       10 support, 11 перекрытие, 12..14 нормаль a→c, 15 пробное тело
+ *   6 — тело уже в контакте на начало такта (d0 ≤ e_path)
+ */
 
 shared vec4 s_probe[PROBES];   /* xyz — точка в системе тела, w — глубина м */
 shared vec4 s_pt[64];          /* буфер редукций (support) */
@@ -102,6 +131,10 @@ shared vec4 s_q;               /* точка касания, мир */
 shared vec4 s_push;            /* сдвиг позы тела, м */
 shared vec4 s_hp[MAX_CAND];    /* сдвиг позы на попадание */
 shared vec4 s_hn[MAX_CAND];    /* нормаль партнёра на попадание */
+
+/* трассировка (определения ниже): `resolve` пишет стадии 7 и 8 */
+bool trace_on();
+uint trace_new(uint stage, uint i, uint j);
 
 vec3 qrot(vec4 q, vec3 v) {
     vec3 u = q.yzw;
@@ -120,37 +153,94 @@ uint node_count(SdfDesc d) {
 
 /* Край поля — зажим, как NodeField::at на CPU (иначе на границе выборка
  * улетает в чужой слот пула). */
-float at_node(SdfDesc d, uint base, ivec3 n) {
+float at_node(SdfDesc d, uint slot, ivec3 n) {
     ivec3 dm = dims_of(d);
     ivec3 c = clamp(n, ivec3(0), dm - ivec3(1));
     uint i = (uint(c.z) * uint(dm.y) + uint(c.y)) * uint(dm.x) + uint(c.x);
-    return vals[base + i];
+    return vals[slot * SDF_STRIDE + i];
 }
 
-float sample_node(SdfDesc d, uint base, vec3 n) {
+#ifdef VF_FIELD_TEX
+/* Аппаратная выборка поля (sampler3D, VK_FILTER_LINEAR): узел поля — тексель,
+ * uv = (узел + 0.5)/dims, край зажат в [0.5/dims, 1−0.5/dims] — та же
+ * семантика, что у зажима индекса в `at_node`. Индекс слота в массиве образов
+ * динамически ОДНОРОДЕН по группе: тело-партнёр одинаков у всех 64 потоков
+ * (он выбирается в фазе префильтра, до поиска касания). */
+float tex_node(uint slot, SdfDesc d, vec3 n) {
+    vec4 a = regs[1u + slot * 2u];
+    vec4 b = regs[2u + slot * 2u];
+    vec3 td = regs[0].xyz;
+    if (a.w < 0.5) {
+        /* Области нет — слот читается из SSBO (хост уже сказал об этом). */
+        vec3 p = n - vec3(d.lo_dims.xyz);
+        vec3 f = floor(p);
+        vec3 t = p - f;
+        ivec3 i = ivec3(f);
+        float v000 = at_node(d, slot, i + ivec3(0, 0, 0));
+        float v100 = at_node(d, slot, i + ivec3(1, 0, 0));
+        float v010 = at_node(d, slot, i + ivec3(0, 1, 0));
+        float v110 = at_node(d, slot, i + ivec3(1, 1, 0));
+        float v001 = at_node(d, slot, i + ivec3(0, 0, 1));
+        float v101 = at_node(d, slot, i + ivec3(1, 0, 1));
+        float v011 = at_node(d, slot, i + ivec3(0, 1, 1));
+        float v111 = at_node(d, slot, i + ivec3(1, 1, 1));
+        float lo = mix(mix(v000, v100, t.x), mix(v010, v110, t.x), t.y);
+        float hi = mix(mix(v001, v101, t.x), mix(v011, v111, t.x), t.y);
+        return mix(lo, hi, t.z);
+    }
+    vec3 t = clamp(a.xyz + (n - vec3(d.lo_dims.xyz)), a.xyz, a.xyz + b.xyz - vec3(1.0));
+    return textureLod(field, (t + 0.5) / td, 0.0).r;
+}
+
+/* Точный градиент трилинейной интерполяции — разность значений на двух ГРАНЯХ
+ * ячейки вдоль оси. Внутри ячейки V линейна по каждой оси, поэтому это ровно
+ * dV/dx (центр разности p±0.5 у края ячейки выходит в соседнюю, где наклон
+ * другой). */
+vec3 tex_grad(uint slot, SdfDesc d, vec3 n) {
+    vec3 p = n - vec3(d.lo_dims.xyz);
+    vec3 t = p - floor(p);
+    float gx = tex_node(slot, d, n + vec3(1.0 - t.x, 0.0, 0.0))
+             - tex_node(slot, d, n - vec3(t.x, 0.0, 0.0));
+    float gy = tex_node(slot, d, n + vec3(0.0, 1.0 - t.y, 0.0))
+             - tex_node(slot, d, n - vec3(0.0, t.y, 0.0));
+    float gz = tex_node(slot, d, n + vec3(0.0, 0.0, 1.0 - t.z))
+             - tex_node(slot, d, n - vec3(0.0, 0.0, t.z));
+    return vec3(gx, gy, gz);
+}
+#endif
+
+float sample_node(SdfDesc d, uint slot, vec3 n) {
+#ifdef VF_FIELD_TEX
+    return tex_node(slot, d, n);
+#else
     vec3 p = n - vec3(d.lo_dims.xyz);
     vec3 f = floor(p);
     vec3 t = p - f;
     ivec3 i = ivec3(f);
-    float v000 = at_node(d, base, i + ivec3(0, 0, 0));
-    float v100 = at_node(d, base, i + ivec3(1, 0, 0));
-    float v010 = at_node(d, base, i + ivec3(0, 1, 0));
-    float v110 = at_node(d, base, i + ivec3(1, 1, 0));
-    float v001 = at_node(d, base, i + ivec3(0, 0, 1));
-    float v101 = at_node(d, base, i + ivec3(1, 0, 1));
-    float v011 = at_node(d, base, i + ivec3(0, 1, 1));
-    float v111 = at_node(d, base, i + ivec3(1, 1, 1));
+    float v000 = at_node(d, slot, i + ivec3(0, 0, 0));
+    float v100 = at_node(d, slot, i + ivec3(1, 0, 0));
+    float v010 = at_node(d, slot, i + ivec3(0, 1, 0));
+    float v110 = at_node(d, slot, i + ivec3(1, 1, 0));
+    float v001 = at_node(d, slot, i + ivec3(0, 0, 1));
+    float v101 = at_node(d, slot, i + ivec3(1, 0, 1));
+    float v011 = at_node(d, slot, i + ivec3(0, 1, 1));
+    float v111 = at_node(d, slot, i + ivec3(1, 1, 1));
     float a = mix(mix(v000, v100, t.x), mix(v010, v110, t.x), t.y);
     float c = mix(mix(v001, v101, t.x), mix(v011, v111, t.x), t.y);
     return mix(a, c, t.z);
+#endif
 }
 
-vec3 gradient_node(SdfDesc d, uint base, vec3 p) {
+vec3 gradient_node(SdfDesc d, uint slot, vec3 p) {
+#ifdef VF_FIELD_TEX
+    return tex_grad(slot, d, p);
+#else
     const float h = 0.5;
-    float gx = sample_node(d, base, p + vec3(h, 0, 0)) - sample_node(d, base, p - vec3(h, 0, 0));
-    float gy = sample_node(d, base, p + vec3(0, h, 0)) - sample_node(d, base, p - vec3(0, h, 0));
-    float gz = sample_node(d, base, p + vec3(0, 0, h)) - sample_node(d, base, p - vec3(0, 0, h));
+    float gx = sample_node(d, slot, p + vec3(h, 0, 0)) - sample_node(d, slot, p - vec3(h, 0, 0));
+    float gy = sample_node(d, slot, p + vec3(0, h, 0)) - sample_node(d, slot, p - vec3(0, h, 0));
+    float gz = sample_node(d, slot, p + vec3(0, 0, h)) - sample_node(d, slot, p - vec3(0, 0, h));
     return vec3(gx, gy, gz);
+#endif
 }
 
 /* мир → узел (дробный) */
@@ -159,9 +249,9 @@ vec3 world_to_node(Body bd, SdfDesc d, vec3 w) {
 }
 
 /* Значение поля тела в мировой точке, метры. */
-float value_at(SdfDesc d, uint base, vec4 quat, vec3 pos, vec3 w) {
+float value_at(SdfDesc d, uint slot, vec4 quat, vec3 pos, vec3 w) {
     vec3 n = (qinv_rot(quat, w - pos) - d.shift.xyz) / d.step_pad.x;
-    return sample_node(d, base, n) * d.step_pad.x;
+    return sample_node(d, slot, n) * d.step_pad.x;
 }
 
 /* ЗАЗОР до поверхности партнёра в мировой точке, метры.
@@ -176,7 +266,7 @@ float value_at(SdfDesc d, uint base, vec4 quat, vec3 pos, vec3 w) {
  * Вне блока берём расстояние до САМОГО БЛОКА: тело внутри блока, значит это
  * честная нижняя оценка расстояния до его поверхности. Та же правка давно
  * сделана на CPU (`ccd.rs::BodyView::surf`), здесь её не было. */
-float surf_at(SdfDesc d, uint base, vec4 quat, vec3 pos, vec3 w) {
+float surf_at(SdfDesc d, uint slot, vec4 quat, vec3 pos, vec3 w) {
     vec3 n = (qinv_rot(quat, w - pos) - d.shift.xyz) / d.step_pad.x;
     vec3 lo = vec3(d.lo_dims.xyz);
     vec3 hi = lo + vec3(dims_of(d) - ivec3(1));
@@ -184,7 +274,7 @@ float surf_at(SdfDesc d, uint base, vec4 quat, vec3 pos, vec3 w) {
     if (dot(out_d, out_d) > 0.0) {
         return length(out_d) * d.step_pad.x;
     }
-    return sample_node(d, base, n) * d.step_pad.x;
+    return sample_node(d, slot, n) * d.step_pad.x;
 }
 
 /* `sdf_half_of` / `sdf_thick_of` / `CCD_GATE_K` переехали в `common.glsl`:
@@ -197,7 +287,7 @@ float surf_at(SdfDesc d, uint base, vec4 quat, vec3 pos, vec3 w) {
  * просматривает свою долю узлов и держит PER_LANE самых мелких по глубине:
  * полная сортировка на GPU не нужна, а прореживание (как на CPU) заменяется
  * тем, что узлы идут вразбивку по потокам. */
-void build_probes(SdfDesc d, uint base) {
+void build_probes(SdfDesc d, uint slot) {
     ivec3 dm = dims_of(d);
     uint total = uint(dm.x) * uint(dm.y) * uint(dm.z);
     float bd[PER_LANE];
@@ -207,7 +297,7 @@ void build_probes(SdfDesc d, uint base) {
         bp[k] = vec3(0.0);
     }
     for (uint n = gl_LocalInvocationID.x; n < total; n += 64u) {
-        float v = vals[base + n];
+        float v = vals[slot * SDF_STRIDE + n];
         if (v >= 0.0) continue;
         float depth = -v * d.step_pad.x;
         if (depth >= bd[PER_LANE - 1u]) continue;
@@ -265,16 +355,16 @@ void build_probes(SdfDesc d, uint base) {
  * (−v_rel), а не NaN; нет корня — касания нет. */
 
 /* d(s), м: расстояние от ЦЕНТРА пробного тела до поверхности партнёра. */
-float path_d(Body p, Body o, SdfDesc dj, uint bj, float s) {
+float path_d(Body p, Body o, SdfDesc dj, uint slot, float s) {
     vec3 pp = p.pos_r.xyz + p.vel_m.xyz * (pc.prm0.x * s);
     vec3 op = o.pos_r.xyz + o.vel_m.xyz * (pc.prm0.x * s);
-    return surf_at(dj, bj, o.quat, op, pp);
+    return surf_at(dj, slot, o.quat, op, pp);
 }
 
 /* ∇ поля партнёра в мировой точке, ЕДИНИЧНЫЙ (метры-на-метр).
  * Вне блока — направление на блок: это и есть градиент расстояния до блока.
  * ok=false — направления нет (вырожденное поле), вызывающий берёт откат. */
-vec3 path_grad(Body p, Body o, SdfDesc dj, uint bj, float s, out bool ok) {
+vec3 path_grad(Body p, Body o, SdfDesc dj, uint slot, float s, out bool ok) {
     vec3 pp = p.pos_r.xyz + p.vel_m.xyz * (pc.prm0.x * s);
     vec3 op = o.pos_r.xyz + o.vel_m.xyz * (pc.prm0.x * s);
     vec3 n = (qinv_rot(o.quat, pp - op) - dj.shift.xyz) / dj.step_pad.x;
@@ -282,10 +372,24 @@ vec3 path_grad(Body p, Body o, SdfDesc dj, uint bj, float s, out bool ok) {
     vec3 hi = lo + vec3(dims_of(dj) - ivec3(1));
     vec3 outd = max(max(lo - n, n - hi), vec3(0.0));
     if (dot(outd, outd) > 0.0) {
-        ok = true;
-        return qrot(o.quat, normalize(outd));
+        /* ВНЕ блока — нормаль ГАБАРИТА: знак каждой оси берётся по СТОРОНЕ, с
+         * которой лежит точка (тот же `box_normal`, что на CPU).
+         *
+         * Здесь стоял `normalize(outd)`, а `outd` — не направление, а
+         * РАССТОЯНИЕ со стороной: слева от блока (n.x < lo.x) `lo.x - n.x`
+         * положительно по +x, то есть «градиент» смотрел ВНУТРЬ плиты. Для
+         * шара, летящего слева в плиту, поле давало нормаль навстречу
+         * движению (vn > 0), спасла только «санитарная» подмена на линию
+         * центров — а она у плоской плиты косит нормаль на atan(dy/|c2c|)
+         * (1 м до цели — 7°), и удар уходил в скольжение. */
+        vec3 g = vec3(0.0);
+        if (n.x > hi.x) g.x = 1.0; else if (n.x < lo.x) g.x = -1.0;
+        if (n.y > hi.y) g.y = 1.0; else if (n.y < lo.y) g.y = -1.0;
+        if (n.z > hi.z) g.z = 1.0; else if (n.z < lo.z) g.z = -1.0;
+        ok = dot(g, g) > 0.0;
+        return ok ? qrot(o.quat, normalize(g)) : vec3(0.0);
     }
-    vec3 g = gradient_node(dj, bj, n);
+    vec3 g = gradient_node(dj, slot, n);
     float gl = length(g);
     ok = gl > 1e-5;
     return ok ? qrot(o.quat, g / gl) : vec3(0.0);
@@ -337,9 +441,10 @@ void resolve(Body me, Body other, uint i, uint j, SdfDesc dj, float ds, vec3 q,
 
     vec3 nrm = n_out;   /* уже в конвенции «от a к c» — см. запись попадания */
     if (dot(nrm, nrm) < 0.25) {
-        /* откат: направление от a к c (поле не дало градиента) */
-        vec3 dc_ = c.pos_r.xyz - a.pos_r.xyz;
-        nrm = dot(dc_, dc_) > 1e-12 ? normalize(dc_) : vec3(0.0, 1.0, 0.0);
+        /* откат: направление СБЛИЖЕНИЯ (a.vel − c.vel). Линию центров брать
+         * нельзя: у плоской плиты нормаль грани с ней не совпадает. */
+        vec3 vc_ = a.vel_m.xyz - c.vel_m.xyz;
+        nrm = dot(vc_, vc_) > 1e-12 ? normalize(vc_) : vec3(0.0, 1.0, 0.0);
     }
 
     /* импульс — та же математика, что contact_impulse/solve.comp */
@@ -350,6 +455,13 @@ void resolve(Body me, Body other, uint i, uint j, SdfDesc dj, float ds, vec3 q,
     float vn = dot(vb - va, nrm);
     float energy = 0.0;
     float jmag = 0.0;
+    /* wn и плечи — только для трассировки: в боевом пути они не нужны. */
+    float wn0 = 0.0;
+    if (trace_on()) {
+        vec3 ran0 = cross(ra, nrm);
+        vec3 rbn0 = cross(rb, nrm);
+        wn0 = ima + imb + dot(ran0, ran0) * iia + dot(rbn0, rbn0) * iib;
+    }
     if (vn < 0.0) {
         float mu = (ima + imb) > 0.0 ? 1.0 / (ima + imb) : 0.0;
         energy = 0.5 * mu * vn * vn;
@@ -389,12 +501,70 @@ void resolve(Body me, Body other, uint i, uint j, SdfDesc dj, float ds, vec3 q,
     b[i] = a;
     b[j] = c;
 
+    /* 7 — разрешение: 3 vn, 4 jmag, 5 wn, 6 ima, 7 v тела ДО, 8 v ПОСЛЕ,
+     * 9 over, 10 энергия, 11 ds, 12..14 нормаль */
+    {
+        uint t = trace_new(7u, i, j);
+        if (t != 0xffffffffu) {
+            dbg[t + 3u] = floatBitsToUint(vn);
+            dbg[t + 4u] = floatBitsToUint(jmag);
+            dbg[t + 5u] = floatBitsToUint(wn0);
+            dbg[t + 6u] = floatBitsToUint(iia);
+            dbg[t + 7u] = floatBitsToUint(ra.x);
+            dbg[t + 8u] = floatBitsToUint(ra.y);
+            dbg[t + 15u] = floatBitsToUint(ra.z);
+            dbg[t + 9u] = floatBitsToUint(over);
+            dbg[t + 10u] = floatBitsToUint(energy);
+            dbg[t + 11u] = floatBitsToUint(ds);
+            dbg[t + 12u] = floatBitsToUint(nrm.x);
+            dbg[t + 13u] = floatBitsToUint(nrm.y);
+            dbg[t + 14u] = floatBitsToUint(nrm.z);
+        }
+    }
+
+    /* 8 — геометрия разрешения: 3..5 q, 6..8 pos_a, 9..11 a.pos, 12..14 a.vel */
+    {
+        uint t = trace_new(8u, i, j);
+        if (t != 0xffffffffu) {
+            dbg[t + 3u] = floatBitsToUint(q.x);
+            dbg[t + 4u] = floatBitsToUint(q.y);
+            dbg[t + 5u] = floatBitsToUint(q.z);
+            dbg[t + 6u] = floatBitsToUint(pos_a.x);
+            dbg[t + 7u] = floatBitsToUint(pos_a.y);
+            dbg[t + 8u] = floatBitsToUint(pos_a.z);
+            dbg[t + 9u] = floatBitsToUint(me.pos_r.x);
+            dbg[t + 10u] = floatBitsToUint(me.pos_r.y);
+            dbg[t + 11u] = floatBitsToUint(me.pos_r.z);
+            dbg[t + 12u] = floatBitsToUint(me.vel_m.x);
+            dbg[t + 13u] = floatBitsToUint(me.vel_m.y);
+            dbg[t + 14u] = floatBitsToUint(ds);
+        }
+    }
+
     uint slot = atomicAdd(nevents, 1u);
     if (slot < uint(MAX_EVENTS)) {
         ev[slot * 3u] = vec4(energy, float(i), float(j), ds);
         ev[slot * 3u + 1u] = vec4(nrm, over);
         ev[slot * 3u + 2u] = vec4(q, jmag);
     }
+}
+
+/* --- трассировка: заводит запись, возвращает её базу (или -1) -------------- */
+bool trace_on() { return pc.hi.w >= 8.0; }
+
+/* Запись — биты float: `shaderFloat64`/`GL_EXT_shader_atomic_float` тут нет,
+ * а целочисленный атомик есть всегда. Читатель на хосте разбирает биты. */
+void tw(uint base, uint k, float v) { dbg[base + k] = floatBitsToUint(v); }
+
+uint trace_new(uint stage, uint i, uint j) {
+    if (!trace_on()) return 0xffffffffu;
+    uint s = atomicAdd(dbg[0], 1u);
+    if (s >= TRACE_RECS) return 0xffffffffu;
+    uint base = 1u + s * TRACE_W;
+    tw(base, 0u, float(i));
+    tw(base, 1u, float(j));
+    tw(base, 2u, float(stage));
+    return base;
 }
 
 /* КАНДИДАТЫ: тела, чьё поле пересекает РАЗВЁРНУТЫЙ ПУТЬ тела `me`.
@@ -451,7 +621,16 @@ uint gather(Body me, uint i, uint nbody, float half_i, float th_i, out bool thre
         float rmove = length(other.vel_m.xyz - me.vel_m.xyz) * pc.prm0.x;
         float hsub = pc.lo.w > 0.0 ? pc.lo.w : pc.prm0.x;   /* h = dt/substeps */
         float rsub = length(other.vel_m.xyz - me.vel_m.xyz) * hsub;
-        if (rsub <= CCD_GATE_K * min(th_i, th_j)) continue;
+        if (rsub <= CCD_GATE_K * min(th_i, th_j)) {
+            uint t = trace_new(3u, i, j);
+            if (t != 0xffffffffu) {
+                dbg[t + 3u] = floatBitsToUint(rsub);
+                dbg[t + 4u] = floatBitsToUint(CCD_GATE_K * min(th_i, th_j));
+                dbg[t + 5u] = floatBitsToUint(th_i);
+                dbg[t + 6u] = floatBitsToUint(th_j);
+            }
+            continue;
+        }
         /* В МЕНЯ ЛЕТИТ ТО, ЧТО БЫСТРЕЕ: пары веду не я. Порог — тот же, что у
          * пары, и описание окрестности нарочно ШИРЕ отбора кандидатов
          * (1.5·(a+b)+5 см против a+b+5 см): так «я вижу угрозу» заведомо
@@ -472,6 +651,23 @@ uint gather(Body me, uint i, uint nbody, float half_i, float th_i, out bool thre
             if (d < dmin) { dmin = d; sbest = s; }
         }
         if (faster && dmin <= (half_i + half_j) * 1.5 + 0.05) threat = true;
+        {
+            float corr = half_i + half_j + 0.05;
+            uint t = trace_new(dmin > corr ? 1u : 2u, i, j);
+            if (t != 0xffffffffu) {
+                dbg[t + 3u] = floatBitsToUint(dmin);
+                dbg[t + 4u] = floatBitsToUint(sbest);
+                dbg[t + 5u] = floatBitsToUint(corr);
+                dbg[t + 6u] = floatBitsToUint(rmove);
+                dbg[t + 7u] = floatBitsToUint(rsub);
+                dbg[t + 8u] = floatBitsToUint(CCD_GATE_K * min(th_i, th_j));
+                dbg[t + 9u] = floatBitsToUint(float(n));
+                dbg[t + 10u] = floatBitsToUint(half_i);
+                dbg[t + 11u] = floatBitsToUint(half_j);
+                dbg[t + 12u] = floatBitsToUint(th_i);
+                dbg[t + 13u] = floatBitsToUint(th_j);
+            }
+        }
         if (dmin > half_i + half_j + 0.05) continue;
         if (cnt < MAX_CAND) {
             s_cand[cnt] = j;
@@ -576,6 +772,16 @@ void main() {
         s_val[0] = float(cnt);
         s_val[2] = threat ? 1.0 : 0.0;
         s_val[3] = 0.0;
+        uint t = trace_new(0u, i, 0u);
+        if (t != 0xffffffffu) {
+            dbg[t + 3u] = floatBitsToUint(float(cnt));
+            dbg[t + 4u] = floatBitsToUint(threat ? 1.0 : 0.0);
+            dbg[t + 5u] = floatBitsToUint(pc.hi.w);
+            dbg[t + 6u] = floatBitsToUint(pc.lo.w);
+            dbg[t + 7u] = floatBitsToUint(pc.prm0.x);
+            dbg[t + 8u] = floatBitsToUint(half_i);
+            dbg[t + 9u] = floatBitsToUint(th_i);
+        }
     }
     barrier();
     uint ncand = uint(s_val[0]);
@@ -593,7 +799,7 @@ void main() {
      * выходила поперёк пути ([0.15, 0.53, 0.84] вместо [-0.96, -0.28, 0]),
      * и удар отдавал 0.8 м/с вместо 88 (замер probe_fast_shard). */
     uint cur_probe = i;
-    build_probes(di, i * SDF_STRIDE);
+    build_probes(di, i);
     barrier();
 
     uint nhit = 0u;
@@ -606,6 +812,10 @@ void main() {
         if (lane == 0u) {
             bool ok = atomicCompSwap(claim[PAIR_SLOTS + j], 0u, 1u) == 0u;
             s_val[1] = ok ? 1.0 : 0.0;
+            if (!ok) {
+                uint t = trace_new(4u, i, j);
+                if (t != 0xffffffffu) dbg[t + 3u] = floatBitsToUint(float(c));
+            }
         }
         barrier();
         if (s_val[1] < 0.5) continue;
@@ -615,14 +825,14 @@ void main() {
         uint pi = (ni <= node_count(dj)) ? i : j;
         uint pj = (pi == i) ? j : i;
         if (pi != cur_probe) {
-            build_probes(descs[pi], pi * SDF_STRIDE);
+            build_probes(descs[pi], pi);
             barrier();
             cur_probe = pi;
         }
         Body probe = b[pi];
         Body other = b[pj];
         SdfDesc do_ = descs[pj];
-        uint bj = pj * SDF_STRIDE;
+        uint bj = pj;
 
         float path = length(probe.vel_m.xyz - other.vel_m.xyz) * pc.prm0.x;
         if (path <= 1e-9) continue;
@@ -632,72 +842,76 @@ void main() {
          * доходит он, а не центр, поэтому корень ищется по d(s) = край. */
         float e_path = support_along(probe.quat, normalize(vrel));
 
-        /* --- поиск точки касания: поток 0, без барьеров -------------------- */
+        /* --- ПЕРВЫЙ КОРЕНЬ вдоль пути: поток 0, без барьеров -----------------
+         *
+         * Ищется ТОЧКА ВХОДА, а не минимум поля. Минимум отвечает «где было
+         * глубже всего» и лежит по ДРУГУЮ сторону тела: тело ставилось в позу
+         * на противоположной грани, и выталкивание уносило его СКВОЗЬ партнёра
+         * (это и наблюдалось как туннелирование при полном покрытии пар).
+         * Порядок:
+         *   1) шар-трейсинг от s=0: прыжок 0.85·зазор/|v·dt| (0.85 — запас на
+         *      приблизительность поля). Первый сэмпл с зазором ≤ 0 — это ВХОД;
+         *      дальше по пути не идём:
+         *   2) брекет = [последний положительный, первый отрицательный],
+         *      ширина ровно один прыжок;
+         *   3) 2–3 шага Ньютона по d'(s) = dot(∇d, v·dt) ВНУТРИ брекета. Шаг за
+         *      брекет запрещён (из глубокой точки градиент ведёт к БЛИЖАЙШЕЙ
+         *      поверхности — это может быть выход с другой стороны), вместо
+         *      него бисекция;
+         *   4) бисекция добивает корень: знак зазора на концах брекета разный.
+         *
+         * Зазор — до КРАЯ тела: `d(s) − support(v_отн)`, поэтому корень — это
+         * момент, когда передний край касается поверхности, а не центр. */
         if (lane == 0u) {
             float d0 = path_d(probe, other, do_, bj, 0.0);
             s_val[5] = 0.0;
+            if (trace_on() && d0 - e_path <= 0.0) {
+                uint t = trace_new(6u, i, j);
+                if (t != 0xffffffffu) {
+                    dbg[t + 3u] = floatBitsToUint(d0);
+                    dbg[t + 4u] = floatBitsToUint(e_path);
+                    dbg[t + 6u] = floatBitsToUint(s_cdist[c].y);
+                }
+            }
             /* уже в контакте на начало такта — не наша пара (обычные контакты) */
             if (d0 - e_path > 0.0) {
-                /* брекет из префильтра: лучшая копия и её шаг */
-                float sb = s_cdist[c].y;
-                float sd = max(s_cdist[c].z, 1.0 / 64.0);
-                float lo = max(sb - sd, 0.0);
-                float hi = min(sb + sd, 1.0);
-                if (hi - lo < 1e-3) { hi = 1.0; lo = 0.0; }
-                const uint NS = 4u;
-                float ss[5];
-                float dd[5];
-                for (uint k = 0u; k <= NS; k++) {
-                    ss[k] = mix(lo, hi, float(k) / float(NS));
-                    dd[k] = path_d(probe, other, do_, bj, ss[k]);
+                float vlen = length(vrel) * pc.prm0.x;   /* путь за такт, м */
+                /* 1. ШАР-ТРЕЙСИНГ до первого входа. */
+                float a = 0.0;      /* последний t с зазором > 0 */
+                float bnd = -1.0;   /* первый t с зазором ≤ 0 */
+                float t = 0.0;
+                float gap = d0 - e_path;
+                for (uint k = 0u; k < SPHERE_STEPS; k++) {
+                    float ds_ = 0.85 * gap / max(vlen, 1e-6);
+                    ds_ = clamp(ds_, 1.0 / 4096.0, 1.0);
+                    float tn = min(t + ds_, 1.0);
+                    float gn = path_d(probe, other, do_, bj, tn) - e_path;
+                    if (gn <= 0.0) { a = t; bnd = tn; break; }
+                    t = tn;
+                    gap = gn;
+                    if (t >= 1.0) break;
                 }
-                uint bi = 0u;
-                for (uint k = 1u; k <= NS; k++) if (dd[k] < dd[bi]) bi = k;
-                float s = ss[bi];
-                float d = dd[bi];
-                float a = ss[bi > 0u ? bi - 1u : 0u];
-                float bnd = ss[bi < NS ? bi + 1u : NS];
-                vec3 vdt = vrel * pc.prm0.x;
-
-                /* 2–3 шага Ньютона по d'(s) с брекетом; вырожденная вторая
-                 * производная или отсутствие градиента — откат на бисекцию */
-                float best_s = s, best_d = d;
-                for (uint it = 0u; it < NEWTON_STEPS; it++) {
-                    bool ok;
-                    vec3 g = path_grad(probe, other, do_, bj, s, ok);
-                    if (!ok) {
-                        s = 0.5 * (a + bnd);
-                        d = path_d(probe, other, do_, bj, s);
-                    } else {
-                        float dp = dot(g, vdt);
-                        if (dp < 0.0) a = s; else bnd = s;
-                        float h = max(0.25 * (bnd - a), 1e-3);
-                        bool o1, o2;
-                        float g1 = dot(path_grad(probe, other, do_, bj, clamp(s - h, a, bnd), o1), vdt);
-                        float g2 = dot(path_grad(probe, other, do_, bj, clamp(s + h, a, bnd), o2), vdt);
-                        float d2 = (o1 && o2) ? (g2 - g1) / (2.0 * h) : 0.0;
-                        float sn = (d2 > 1e-4) ? s - dp / d2 : 0.5 * (a + bnd);
-                        sn = clamp(sn, a, bnd);
+                /* 2–4. Вход найден — уточняем его внутри брекета. */
+                if (bnd >= 0.0) {
+                    float s = bnd;
+                    for (uint it = 0u; it < NEWTON_STEPS; it++) {
+                        float f = path_d(probe, other, do_, bj, s) - e_path;
+                        bool ok;
+                        vec3 g = path_grad(probe, other, do_, bj, s, ok);
+                        float dp = ok ? dot(g, vrel * pc.prm0.x) : 0.0;
+                        float sn = (ok && abs(dp) > 1e-6) ? s - f / dp : 0.5 * (a + bnd);
+                        if (!(sn > a && sn < bnd)) sn = 0.5 * (a + bnd);
+                        if (path_d(probe, other, do_, bj, sn) - e_path <= 0.0) bnd = sn;
+                        else a = sn;
                         s = sn;
-                        d = path_d(probe, other, do_, bj, s);
+                        if (bnd - a < 1e-4) break;
                     }
-                    if (d < best_d) { best_d = d; best_s = s; }
-                    if (bnd - a < 1e-3) break;
-                }
-
-                if (best_d - e_path <= 0.0) {
-                    /* КАСАНИЕ: ПЕРВЫЙ корень d(s) = край на [0, минимум].
-                     * Левый конец — 0, а не граница брекета: на скорости шар
-                     * проскакивает цель целиком, и внутри брекета d уже
-                     * отрицательно — бисекция от границы брекета сошлась бы
-                     * к точке ВНУТРИ тела (нормаль оттуда смотрит назад,
-                     * импульс нулевой, шар летит дальше). */
-                    float rl = 0.0, rh = best_s;
                     for (uint k = 0u; k < ROOT_STEPS; k++) {
-                        float m = 0.5 * (rl + rh);
-                        if (path_d(probe, other, do_, bj, m) - e_path <= 0.0) rh = m; else rl = m;
+                        float m = 0.5 * (a + bnd);
+                        if (path_d(probe, other, do_, bj, m) - e_path <= 0.0) bnd = m;
+                        else a = m;
                     }
-                    float sc = 0.5 * (rl + rh);
+                    float sc = 0.5 * (a + bnd);
                     float dc = path_d(probe, other, do_, bj, sc);
                     bool okn;
                     vec3 nn = path_grad(probe, other, do_, bj, sc, okn);
@@ -712,6 +926,7 @@ void main() {
                 }
             }
         }
+
         barrier();
         if (s_val[5] < 0.5) continue;
 
@@ -733,17 +948,40 @@ void main() {
              * ударе nrm смотрел ПО ХОДУ шара: vn > 0, импульс не применялся,
              * событие писалось с нулевой энергией (замер: пластина 120 м/с). */
             vec3 nrm_ac = (pi == i) ? -nn : nn;
-            /* САНИТАРНАЯ ПРОВЕРКА НАПРАВЛЕНИЯ: нормаль обязана смотреть от a к
-             * c. Удар в ОСТРЫЙ КЛИН даёт градиент его поля в точке внутри
-             * клина (там производная почти поперёк среза), и нормаль уезжает в
-             * сторону: vn > 0, импульса нет, событие с нулевой энергией — шар
-             * (или сам клин) летит дальше (замер: клин-снаряд 240 м/с, E=0).
-             * Если поле дало направление больше 72° от линии центров, берём
-             * линию центров: она всегда от a к c. */
-            vec3 c2c = b[j].pos_r.xyz - b[i].pos_r.xyz;
-            float cl = length(c2c);
-            if (cl > 1e-9 && dot(nrm_ac, c2c / cl) < 0.3) nrm_ac = c2c / cl;
-            if (cl <= 1e-9) nrm_ac = vec3(0.0, 1.0, 0.0);
+            /* САНИТАРНАЯ ПРОВЕРКА НАПРАВЛЕНИЯ: нормаль обязана давать СХОДЯЩИЙСЯ
+             * удар, то есть смотреть от a к c (dot с относительным движением
+             * > 0). Проверка — по ДВИЖЕНИЮ, а не по линии центров.
+             *
+             * Раньше здесь стояло «dot(nrm, линия центров) < 0.3 → взять линию
+             * центров». У плоской плиты нормаль грани не совпадает с
+             * направлением на ЦЕНТР тела: шар, вошедший в 1 м от центра плиты
+             * на 12 см выше него, получал подмену на линию центров, скошенную
+             * на atan(0.12/1) ≈ 7°. Импульс гасил только нормальную часть этой
+             * скошенной нормали — оставалось 13 м/с ВДОЛЬ грани, и тело уходило
+             * внутрь плиты (замер: 60 м/с — пролёт, 120/240 — нет: у них до
+             * цели 4 м, тот же сдвиг даёт 2°, и скорость гасится почти вся).
+             * Направление движения от a к c по построению — им и заменяем. */
+            vec3 vcl = b[i].vel_m.xyz - b[j].vel_m.xyz;   /* сближение a → c */
+            float vcl_l = length(vcl);
+            if (dot(nrm_ac, vcl) <= 0.0) {
+                nrm_ac = vcl_l > 1e-9 ? vcl / vcl_l : vec3(0.0, 1.0, 0.0);
+            }
+            {
+                uint t = trace_new(5u, i, j);
+                if (t != 0xffffffffu) {
+                    dbg[t + 3u] = floatBitsToUint(path_d(probe, other, do_, bj, 0.0));
+                    dbg[t + 4u] = floatBitsToUint(s_res.w);
+                    dbg[t + 5u] = floatBitsToUint(s_res.z);
+                    dbg[t + 6u] = floatBitsToUint(s_cdist[c].y);
+                    dbg[t + 9u] = floatBitsToUint(sc);
+                    dbg[t + 10u] = floatBitsToUint(sup);
+                    dbg[t + 11u] = floatBitsToUint(ov);
+                    dbg[t + 12u] = floatBitsToUint(nrm_ac.x);
+                    dbg[t + 13u] = floatBitsToUint(nrm_ac.y);
+                    dbg[t + 14u] = floatBitsToUint(nrm_ac.z);
+                    dbg[t + 15u] = floatBitsToUint(float(pi));
+                }
+            }
             if (nhit < MAX_HITS) {
                 s_hit[nhit] = vec4(sc, ov, float(j), 0.0);
                 s_wp[nhit] = vec4(q, 0.0);

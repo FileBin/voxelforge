@@ -1,0 +1,67 @@
+#version 450
+#include "common.glsl"
+
+/* КАРТА МИНИМУМОВ ПОЛЯ ПО БЛОКАМ SDF_BLOCK³ — то, по чему `sdf_contact.comp`
+ * пропускает блоки перебора целиком.
+ *
+ * Блок — SDF_BLOCK×SDF_BLOCK×SDF_BLOCK УЗЛОВ поля (крайний блок может быть
+ * обрезан). Значение блока — минимум значений его узлов в единицах узла.
+ *
+ * ПОЧЕМУ ИМЕННО МИНИМУМ (и почему это не оценка). Значения поля живут в узлах,
+ * а выборка трилинейна: значение в любой точке ячейки лежит между значениями
+ * её восьми углов. Значит минимум по узлам блока не больше значения поля в
+ * ЛЮБОЙ точке блока — честная нижняя граница. Отсюда условие «блок не может
+ * дать контакт» — `min_fs + min_ft > marg` — ТОЧНОЕ, без запаса на
+ * дискретность: расширять маржу не нужно (ср. грубый шаг S, где запас
+ * `2√3(S−1)` шага съел всю экономию).
+ *
+ * Запуск: один диспатч на всю таблицу слотов.
+ *   gl_WorkGroupID.y — слот пула;  gl_WorkGroupID.x·64 + lane — блок слота.
+ * Пустые слоты и слоты без карты (`dims2.w = 0`) выходят сразу, поэтому
+ * диспатчить по всем слотам дешевле, чем городить список работ: карту
+ * перестраивают только на смену геометрии (заливка поля, запекание осколка),
+ * а не на такт.
+ */
+
+layout(local_size_x = 64) in;
+
+/* Слов на слот в пуле значений — как `sim::SDF_STRIDE`. */
+const uint SDF_STRIDE = 65024u;
+
+layout(std430, set = 0, binding = 0) readonly buffer Descs { SdfDesc descs[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Values { float vals[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Blocks { float bmin[]; };
+
+void main() {
+    /* Слот = база из push-константы + номер группы по y. База нужна, чтобы
+     * пересчитывать карту ОДНОГО слота после заливки одного поля (раскол на
+     * CPU), а не сканировать всю таблицу на каждый слот. */
+    uint slot = uint(int(pc.prm2.y + 0.5)) + gl_WorkGroupID.y;
+    SdfDesc d = descs[slot];
+    if (!sdf_has_field(d) || !sdf_has_map(d)) return;
+    ivec3 dm = sdf_dims(d);
+    ivec3 bd = sdf_block_dims(d);
+    uint nb = uint(bd.x) * uint(bd.y) * uint(bd.z);
+    uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (i >= nb) return;
+
+    ivec3 bb = ivec3(int(i % uint(bd.x)),
+                     int((i / uint(bd.x)) % uint(bd.y)),
+                     int(i / (uint(bd.x) * uint(bd.y))));
+    ivec3 b = int(SDF_BLOCK) * bb;
+    ivec3 e = min(b + ivec3(int(SDF_BLOCK) - 1), dm - ivec3(1));
+
+    /* Читаем ОБЫЧНЫЕ узлы слота (без зажима: блоки нарезаны по dm). Крайний
+     * блок короче — он и так покрыт. */
+    uint base = slot * SDF_STRIDE;
+    float mn = 1e30;
+    for (int z = b.z; z <= e.z; z++) {
+        for (int y = b.y; y <= e.y; y++) {
+            uint row = base + uint((z * dm.y + y) * dm.x);
+            for (int x = b.x; x <= e.x; x++) {
+                mn = min(mn, vals[row + uint(x)]);
+            }
+        }
+    }
+    bmin[slot * SDF_BLOCK_STRIDE + i] = mn;
+}

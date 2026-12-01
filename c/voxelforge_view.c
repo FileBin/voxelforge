@@ -138,6 +138,8 @@ struct vf_view {
      * обновляется раз в такт, а не каждый кадр. */
     int pairs_ok;
     char pairs_line[192];
+    int invalid_ok;
+    char invalid_line[64];
     /* Оверлей запрошен этим кадром (F3 / VF_PERF), даже если данных ещё нет:
      * тогда панель показывает «ждём такт», а не исчезает молча. */
     int perf_show;
@@ -2331,6 +2333,15 @@ static void draw_perf_overlay(vf_view *v) {
         ui_text(v, x0 + 12, y_after_body + 4, sc, text, pl);
         y_after_body += lh;
     }
+    /* СТОРОЖ: `!! INVALID n` — тревожная строка под объёмом работы. Появляется
+     * только когда сторож реально кого-то убрал: постоянный ноль на экране
+     * приучает не смотреть. */
+    if (v->invalid_ok) {
+        char il[64];
+        snprintf(il, sizeof il, "%.60s", v->invalid_line);
+        ui_text(v, x0 + 12, y_after_body + 4, sc, head, il);
+        y_after_body += lh;
+    }
 
     /* Фазы кадра на CPU: где стоит главный поток. Строка interval — фактический
      * ритм кадров; gpu idle — сколько GPU простаивал между кадрами (метки
@@ -2440,6 +2451,16 @@ void vf_view_ccd(vf_view *v, const char *line) {
 
 /* Строка работы по парам SDF: готовая строка от хоста (собирается раз в такт,
  * см. `GpuSim::sdf_hist_line`). Рисуется под строкой CCD. */
+void vf_view_invalid(vf_view *v, const char *line) {
+    if (!v) return;
+    v->invalid_ok = line != NULL;
+    if (!line) {
+        v->invalid_line[0] = '\0';
+        return;
+    }
+    snprintf(v->invalid_line, sizeof(v->invalid_line), "%s", line);
+}
+
 void vf_view_pairs_line(vf_view *v, const char *line) {
     if (!v) return;
     v->pairs_ok = line != NULL;

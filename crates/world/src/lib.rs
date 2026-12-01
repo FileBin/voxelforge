@@ -34,6 +34,8 @@ pub mod vfw;
 #[cfg(test)]
 mod mesh_rebuild_tests;
 #[cfg(test)]
+mod sdf_tex_tests;
+#[cfg(test)]
 mod mesh_coverage_tests;
 #[cfg(test)]
 mod mesh_pool_scale_tests;
@@ -41,3 +43,5 @@ mod mesh_pool_scale_tests;
 mod shard_spike_tests;
 #[cfg(test)]
 mod mesh_cell_parity_tests;
+#[cfg(test)]
+mod body_aabb_tests;

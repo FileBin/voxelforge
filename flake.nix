@@ -197,9 +197,25 @@
           set -eu
           mkdir -p "$out"
           cd ${./shaders}
+          # VF_FIELD_TEX — выборка поля через sampler3D (аппаратная
+          # трилинейная): так собраны основные варианты всех шейдеров.
           for f in *.comp; do
-            glslc -I. "$f" -o "$out/''${f%.comp}.spv"
+            glslc -I. -DVF_FIELD_TEX "$f" -o "$out/''${f%.comp}.spv"
           done
+          # ПРЕЖНИЙ ПУТЬ (ручная трилинейная из SSBO) — отдельные SPIR-V для
+          # A/B и сверки паритета: движок берёт их при VF_FIELD_TEX=0. Один и
+          # тот же бинарь, разные шейдеры — так замер «до/после» не зависит от
+          # версии исполняемого файла.
+          for f in sdf_contact ccd marching_tets sdf_tex_probe; do
+            glslc -I. "$f.comp" -o "$out/''${f}_ssbo.spv"
+          done
+          # ГИБРИД (`VF_FIELD_TEX=2`): ранний отсев по ОДНОМУ значению читается
+          # `texelFetch` (один тексель, без фильтра), трилинейно — только узлы,
+          # прошедшие отсев. Вариант есть лишь у шейдеров, где такой отсев
+          # существует (сейчас — только контакт); у остальных режим 2 — это
+          # обычный текстурный вариант.
+          glslc -I. -DVF_FIELD_TEX -DVF_FIELD_TEX_HYBRID sdf_contact.comp \
+            -o "$out/sdf_contact_hybrid.spv"
           for f in view_*.vert view_*.frag; do
             glslc -O -o "$out/''${f%.*}.''${f##*.}.spv" "$f"
           done

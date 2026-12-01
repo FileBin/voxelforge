@@ -158,6 +158,8 @@ unsafe extern "C" {
     /// Строка работы по парам SDF (гистограмма `sdf_contact`) — готовая строка
     /// от такта, раз в такт, а не каждый кадр.
     fn vf_view_pairs_line(v: *mut c_void, line: *const c_char);
+    /// СТОРОЖ: `!! INVALID n` — сколько тел уничтожено за NaN в позе/скорости.
+    fn vf_view_invalid(v: *mut c_void, line: *const c_char);
     /// Мигание мешей: сколько тел в кадре и сколько нарисовано (F3). NULL —
     /// строку не рисовать. Числа за прошедшее окно, копируются внутрь окна.
     fn vf_view_mesh_stats(v: *mut c_void, s: *const VfMeshStats);
@@ -549,6 +551,8 @@ struct Shared {
     /// Строка работы по парам SDF (гистограмма `sdf_contact`) — собирается
     /// РАЗ В ТАКТ на потоке физики (чтение счётчиков не каждый кадр).
     pairs_line: String,
+    /// СТОРОЖ: `!! INVALID n` (пустая строка — не рисовать).
+    invalid_line: String,
     log: String,
     /// Нагрузка GPU нашими двумя потоками и ограничитель такта
     /// (`VF_LOAD`, `VF_TICK_BUDGET_MS`, `VF_TICK_MIN_GAP_MS`). Один на оба
@@ -607,6 +611,8 @@ struct SnapOut {
     tick_no: u64,
     ccd_line: String,
     pairs_line: String,
+    /// СТОРОЖ: `!! INVALID n` (пустая строка — не рисовать).
+    invalid_line: String,
     log: String,
     near: f32,
     far: f32,
@@ -793,6 +799,7 @@ impl Sim {
             tick_no: live.gpu.perf_ticks(),
             ccd_line: String::new(),
             pairs_line: String::new(),
+            invalid_line: String::new(),
             log: String::new(),
             load: voxelforge_world::loadlog::LoadMeter::from_env(),
         }));
@@ -967,6 +974,11 @@ impl Sim {
                              * (гистограмма + число пар + время стадии) и
                              * готовая строка; кадр только копирует её в окно. */
                             g.pairs_line = live.gpu.sdf_hist_line();
+                            g.invalid_line = if live.despawn_invalid > 0 {
+                                format!("!! INVALID {}", live.despawn_invalid)
+                            } else {
+                                String::new()
+                            };
                             /* В консоль — раз в секунду (как таблица стадий):
                              * строка та же, что уходит в оверлей, поэтому
                              * «оверлей = лог» проверяется глазами на одном
@@ -1209,6 +1221,11 @@ impl Sim {
                     perf_scene: l.gpu.perf_scene(),
                     tick_no: l.gpu.perf_ticks(),
                     ccd_line: if l.gpu.perf_on() { l.ccd_stat.line.clone() } else { String::new() },
+                    invalid_line: if l.despawn_invalid > 0 {
+                        format!("!! INVALID {}", l.despawn_invalid)
+                    } else {
+                        String::new()
+                    },
                     pairs_line: {
                         /* Скриптовый режим: такт и кадр — один поток, строка
                          * пересобирается на кадр (тот же такт), а печать в
@@ -1299,6 +1316,7 @@ impl Sim {
                     tick_no: g.tick_no,
                     ccd_line: g.ccd_line.clone(),
                     pairs_line: g.pairs_line.clone(),
+                    invalid_line: g.invalid_line.clone(),
                     log: std::mem::take(&mut g.log),
                     near: 0.0,
                     far: 60.0,
@@ -2030,6 +2048,16 @@ fn main() {
                 view,
                 if out.perf_on && !out.pairs_line.is_empty() {
                     pairs.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+            );
+            /* СТОРОЖ: `!! INVALID n` — только когда кого-то убрали. */
+            let inv = std::ffi::CString::new(out.invalid_line.as_str()).unwrap_or_default();
+            vf_view_invalid(
+                view,
+                if out.perf_on && !out.invalid_line.is_empty() {
+                    inv.as_ptr()
                 } else {
                     std::ptr::null()
                 },

@@ -66,6 +66,9 @@ int vf_validation_counts(int *errors, int *warns);
  * дескриптора SSBO. Буфер больше него можно связать только куском (см.
  * vf_dispatch.buf_off/buf_range). */
 uint64_t vf_max_storage_range(vf_ctx *c);
+/* Предел стороны 3D-образа (maxImageDimension3D): по нему раскладываются
+ * области поля в одной текстуре. */
+uint32_t vf_max_3d_dim(vf_ctx *c);
 /* `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment`. */
 uint64_t vf_storage_offset_align(vf_ctx *c);
 
@@ -142,6 +145,67 @@ vf_status vf_pipeline_new(vf_ctx *c, const uint32_t *spirv, size_t spirv_bytes,
                           const char *debug_name, vf_pipeline **out);
 void vf_pipeline_free(vf_ctx *c, vf_pipeline *p);
 
+/* --- ПОЛЕ КАК 3D-ОБРАЗ (sampler3D, VK_FILTER_LINEAR) ------------------------
+ *
+ * Ручная трилинейная выборка SDF-поля (8 чтений SSBO + 7 смешиваний на узел)
+ * заменяется аппаратной: поле лежит в 3D-образе, а шейдер делает
+ * `textureLod(field[slot], uv, 0.0)`. Формат образа выбирается ОДИН раз на
+ * контекст по фиче VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT:
+ * R32_SFLOAT (полная точность), иначе R16_SFLOAT (половина памяти).
+ * Сэмплер один на контекст: LINEAR/CLAMP_TO_EDGE, mipmap LINEAR, без
+ * анизотропии.
+ *
+ * Массив образов живёт в ОТДЕЛЬНОМ наборе (`set = 1, binding = 0`) и
+ * ПЕРСИСТЕНТНЫЙ: его обновляет vf_images_bind при смене образа слота, а не
+ * каждый dispatch, поэтому диспатч контакта не переписывает сотни
+ * дескрипторов.
+ * -------------------------------------------------------------------------- */
+
+typedef struct vf_image vf_image;
+
+/* Прямоугольник внутри 3D-образа: начало (в текселях) и размеры. Им
+ * заливается ОБЛАСТЬ поля — тело целиком или лист дерева. */
+typedef struct vf_img_rect_s {
+    uint32_t x, y, z;
+    uint32_t w, h, d;
+    size_t src_off;   /* смещение в источнике (заливка пачкой) */
+} vf_img_rect;
+
+/* 0 — R32_SFLOAT, 1 — R16_SFLOAT, -1 — линейная фильтрация не поддержана
+ * (путь через sampler3D недоступен, остаётся SSBO). */
+int vf_field_format(vf_ctx *c);
+/* Человекочитаемая причина выбора (для строки запуска и отчёта). */
+const char *vf_field_format_note(vf_ctx *c);
+/* Потолок числа сэмплеров в одном дескрипторе (min по лимитам устройства). */
+uint32_t vf_field_slots_max(vf_ctx *c);
+
+/* 3D-образ R32/R16 (fmt: 0 — R32, 1 — R16). Образ SAMPLED|TRANSFER_DST,
+ * разделяется обоими потоками (CONCURRENT при двух очередях). */
+vf_status vf_image_new3d(vf_ctx *c, uint32_t w, uint32_t h, uint32_t d, int fmt,
+                         vf_image **out);
+/* Освободить образ. Ждёт тишину устройства: дескриптор на него уже мог уйти в
+ * полёт. */
+void vf_image_free(vf_ctx *c, vf_image *im);
+/* Залить образ значениями с хоста (bytes = w·h·d·(4|2)). */
+vf_status vf_image_upload(vf_ctx *c, vf_image *im, const void *src, size_t bytes);
+/* Залить ПАЧКУ прямоугольников в образ ОДНИМ submit'ом (значения подряд, по
+ * w·h·d·(4|2) байт на прямоугольник). Так заливается поле тела: одна область
+ * в общей текстуре, без отдельного submit'а на каждую. */
+vf_status vf_image_upload_rects(vf_ctx *c, vf_image *im, const vf_img_rect *r, uint32_t n,
+                                const void *src);
+void *vf_image_handle(vf_image *im);
+uint32_t vf_image_bytes(vf_image *im);
+
+/* Пайплайн с массивом образов поля в наборе 1 (n_images = число слотов).
+ * vf_pipeline_new — то же с n_images = 0. */
+vf_status vf_pipeline_new_img(vf_ctx *c, const uint32_t *spirv, size_t spirv_bytes,
+                              uint32_t n_storage_buffers, uint32_t n_images,
+                              uint32_t push_bytes, const char *debug_name,
+                              vf_pipeline **out);
+/* Обновить массив образов (NULL в слоте — образ-заглушка). Звать при СМЕНЕ
+ * ОБРАЗА слота; функция сама ждёт тишину устройства. */
+vf_status vf_images_bind(vf_ctx *c, vf_image **imgs, uint32_t n);
+
 /* Записать все dispatch'и в один command buffer, отправить, дождаться.
  * Между dispatch'ами ставится барьер «запись шейдера → чтение шейдером»,
  * иначе следующий проход читает недописанные данные. */
@@ -192,12 +256,12 @@ vf_status vf_run_stream(vf_ctx *c, vf_dispatch *list, uint32_t count, uint32_t s
  * и сбрасывается им, когда слот кадра закрыт fence'ом. */
 typedef struct {
     vf_pipeline *pipeline;
-    vf_buffer *buffers[5];   /* не больше VF_MAX_BINDINGS */
+    vf_buffer *buffers[6];   /* не больше VF_MAX_BINDINGS */
     uint32_t n_buffers;
     uint32_t push[24];       /* push-константы как есть, ≤ 96 Б (6 × vec4) */
     uint32_t groups[3];
-    uint64_t buf_off[5];     /* окна дескрипторов (0 — весь буфер) */
-    uint64_t buf_range[5];   /* 0 — VK_WHOLE_SIZE */
+    uint64_t buf_off[6];     /* окна дескрипторов (0 — весь буфер) */
+    uint64_t buf_range[6];   /* 0 — VK_WHOLE_SIZE */
 } vf_step;
 
 vf_status vf_cmd_steps(vf_ctx *c, void *cmdbuf, void *descpool, const vf_step *list,

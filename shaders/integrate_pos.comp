@@ -1,16 +1,102 @@
 #version 450
 #include "common.glsl"
 
+/* Интегрирование поз + ЗАПИСЬ НАКОПЛЕННЫХ ИМПУЛЬСОВ В КЭШ КОНТАКТОВ.
+ *
+ * Проход идёт ПОСЛЕ последней итерации солвера, поэтому `C.meta` содержит
+ * итоговые λn и λt за подшаг. Кэш — по паре тел (см. `integrate.comp`):
+ * контакты «живут» между подшагами/тактами, и следующий подшаг начинает с
+ * этого приближения. Ошибка не копится — солвер умеет уменьшать λ.
+ *
+ * Сумма по контактам ОДНОЙ пары: у тела может быть 4–8 точек с одним
+ * партнёром; в кэш кладётся их сумма (распределение — дело `integrate.comp`,
+ * он делит сумму на число контактов).
+ */
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) buffer Bodies { Body b[]; };
+layout(std430, set = 0, binding = 1) buffer Lists { C list[]; };
+layout(std430, set = 0, binding = 2) buffer ListCount { uint lc[]; };
+layout(std430, set = 0, binding = 3) buffer Warm { vec4 warm[]; };
+
+const uint WSTRIDE = 513u;
+const uint WGROUND = 512u;
+/* Сколько РАЗНЫХ партнёров у одного тела кэшируется за подшаг. У сферы 12
+ * соседей по упаковке плюс пол и стены; больше — значит плотная куча, где
+ * прогрев и так не нужен. */
+const uint WKEEP = 12u;
+
+float fof(int i) { return intBitsToFloat(i); }
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= uint(pc.grid.w)) return;
     Body x = b[i];
+
+    uint n = lc[i];
+    if (n > uint(CAP)) n = uint(CAP);
+    bool warm_on = (int(pc.hi.w) & 16) == 0;
+
+    if (warm_on && n > 0u) {
+        uint who[WKEEP];
+        float s0[WKEEP];
+        float s1[WKEEP];
+        float s2[WKEEP];
+        uint m = 0u;
+        for (uint k = 0u; k < n; k++) {
+            C c = list[i * uint(CAP) + k];
+            int j = c.meta.x;
+            uint oth = (j < 0) ? WGROUND : uint(j);
+            float ln = fof(c.meta.y);
+            float l1 = fof(c.meta.z);
+            float l2 = fof(c.meta.w);
+            uint slot = m;
+            bool seen = false;
+            for (uint q = 0u; q < m; q++) {
+                if (who[q] == oth) { slot = q; seen = true; break; }
+            }
+            if (!seen) {
+                if (m >= WKEEP) continue;   /* больше партнёров — не кэшируем */
+                who[m] = oth;
+                s0[m] = 0.0;
+                s1[m] = 0.0;
+                s2[m] = 0.0;
+                slot = m;
+                m++;
+            }
+            s0[slot] += ln;
+            s1[slot] += l1;
+            s2[slot] += l2;
+        }
+        for (uint q = 0u; q < m; q++) {
+            warm[i * WSTRIDE + who[q]] = vec4(0.0, s0[q], s1[q], s2[q]);
+        }
+    }
+
     if (x.misc.y > 0.5) return;
     float dt = pc.prm0.x;
-    x.pos_r.xyz += x.vel_m.xyz * dt;
+    /* ПОСЛЕДНИЙ РУБЕЖ ДЛЯ ПОЗЫ: НЕЧИСЛО НЕ ПРИМЕНЯЕТСЯ ВООБЩЕ.
+     *
+     * Все деления и нормировки, из которых рождается NaN, закрыты допусками
+     * (см. `sdf_contact`, `depenetrate`, `solve_contacts`). Здесь — то, что
+     * дешевле проверить, чем доказать: если шаг позы или поворот вышли
+     * нечислом, тело ОСТАЁТСЯ на прежней позе (она заведомо конечна — иначе
+     * рубеж сработал бы на прошлом такте), а скорость и ω ГАСЯТСЯ, чтобы
+     * нечисло не переезжало в следующий подшаг уже из скорости.
+     *
+     * Почему это важно именно тут: поза-нечисло рисуется в НУЛЕ КООРДИНАТ —
+     * снаружи это «вся арена схлопнулась в одну точку в центре», с мерцанием
+     * (чётные кадры считаются нормально, нечётные получают NaN). Срабатывание
+     * рубежа помечается `anchor.w = -1`: его считает детектор нечисел
+     * (`nan_scan.comp`, слово 48), поэтому «вылечили тишиной» не пройдёт.
+     */
+    vec3 np = x.pos_r.xyz + x.vel_m.xyz * dt;
+    if (any(isnan(np)) || any(isinf(np))) {
+        np = vec3(x.prev_pos_r.xyz);
+        x.vel_m = vec4(0.0, 0.0, 0.0, x.vel_m.w);
+        x.ang_i = vec4(0.0, 0.0, 0.0, x.ang_i.w);
+        x.anchor.w = -1.0;
+    }
+    x.pos_r.xyz = np;
 
     vec3 w = x.ang_i.xyz;
     if (dot(w, w) > 0.0) {
@@ -18,8 +104,15 @@ void main() {
         vec3 h = w * (0.5 * dt);
         /* (0,h) ⊗ q = (-h·q.xyz, q.w·h + h × q.xyz) */
         vec4 dq = vec4(-dot(h, q.yzw), q.x * h + cross(h, q.yzw));
-        q += dq;
-        x.quat = normalize(q);
+        vec4 qn = q + dq;
+        if (any(isnan(qn)) || any(isinf(qn)) || !(dot(qn, qn) > 1e-12)) {
+            /* поворот испорчен — берём позу начала такта и гасим вращение */
+            x.quat = x.prev_quat;
+            x.ang_i = vec4(0.0, 0.0, 0.0, x.ang_i.w);
+            x.anchor.w = -1.0;
+        } else {
+            x.quat = normalize(qn);
+        }
     }
     b[i] = x;
 }
