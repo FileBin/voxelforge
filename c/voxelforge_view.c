@@ -962,8 +962,18 @@ static int recreate_swapchain(vf_view *v) {
     }
     /* Кадры в полёте (слот N-1) ещё читают старые образы и глубину: сначала
      * тишина на устройстве, потом снятие. Без этого — обращение к
-     * уничтоженным VkImageView из записанного command buffer. */
+     * уничтоженным VkImageView из записанного command buffer.
+     *
+     * vkDeviceWaitIdle ждёт ВСЕ очереди, значит требует внешней синхронизации
+     * с submit'ом ТАКТА (своя очередь в двух-очередном режиме): без замка
+     * валидатор видит UNASSIGNED-Threading-MultipleThreads-Write
+     * «vkDeviceWaitIdle против vkQueueSubmit» ровно на первом ресайзе окна,
+     * когда такт как раз отправляет свой первый такт. Замок такта — тот же,
+     * что берёт сам такт вокруг своего vkQueueSubmit (в одной очереди он
+     * общий), поэтому гонки не остаётся. */
+    vf_queue_lock(v->core, VF_STREAM_TICK);
     vf_idle(v->core);
+    vf_queue_unlock(v->core, VF_STREAM_TICK);
     drop_swapchain(v);
     if (!remake_image_semaphores(v)) {
         v->sc_stale = 1;
@@ -973,7 +983,11 @@ static int recreate_swapchain(vf_view *v) {
     if (!make_swapchain(v) || !make_depth(v) || !make_framebuffers(v)) {
         /* Полусозданное снимаем сразу: иначе образы/память утекут, а кадр
          * всё равно не нарисуется. */
-        if (v->sc) vf_idle(v->core);
+        if (v->sc) {
+            vf_queue_lock(v->core, VF_STREAM_TICK);
+            vf_idle(v->core);
+            vf_queue_unlock(v->core, VF_STREAM_TICK);
+        }
         drop_swapchain(v);
         v->sc_stale = 1;
         v->resize_fail++;
