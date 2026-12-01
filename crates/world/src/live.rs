@@ -19,6 +19,9 @@ pub const MAX_BULLETS: usize = 12;
 /// Срок жизни снаряда в тактах (8 с при 20 Гц). Снаряд, который не покинул
 /// ящик и не заснул, всё равно уходит по TTL — иначе слот занят навсегда.
 pub const BULLET_TTL_TICKS: u64 = 160;
+/// База ГПСЧ раскалывания (`Lcg`): смещение осколков = `SPLIT_SEED ⊕ cracks`.
+/// Константа вынесена из места вызова, потому что её везёт снимок сцены.
+pub const SPLIT_SEED: u64 = 0xB17E_5EED;
 /// Как часто (в тактах) GPU-путь перечитывает позы ради отсечения улетевших
 /// тел. Между чтениями работают только TTL и сон: 20 КБ раз в 4 такта дешевле,
 /// чем полное чтение буфера каждый такт.
@@ -885,6 +888,19 @@ pub struct Live {
     pub sleep_enabled: bool,
     pub params: Params,
     pub cracks: usize,
+    /// База ГПСЧ раскола: поток осколков = `rng_seed ⊕ cracks`. Поле нужно
+    /// снимку: продолжение из файла обязано колоть тем же узором.
+    pub rng_seed: u64,
+    /// Порог энергии раскола (`sim::FRACTURE_ENERGY`): удар слабее него тело
+    /// не колет. Живёт полем, а не только константой, чтобы снимок вёз то, с
+    /// каким порогом мир реально считался.
+    pub crack_energy: f32,
+    /// Параметры солвера прошлого такта. Их везёт снимок: продолжение обязано
+    /// считаться теми же подшагами/итерациями, а не дефолтом бинаря.
+    pub substeps: u32,
+    pub iterations: u32,
+    /// Шаг такта прошлого такта, с. 20 Гц ⇒ 0.05.
+    pub dt: f32,
     pub shards_made: usize,
     pub shots: usize,
     /// Диагностика ёмкости: сколько тел создано, сколько спавнов отклонено
@@ -948,6 +964,13 @@ pub struct Live {
     /// верхняя оценка GPU-времени такта (ожидание прошлого такта + записи +
     /// submit). Выключенный ограничитель это поле просто пишет.
     pub tick_wall_ms: f32,
+}
+
+/// Статика мира, которую `GpuSim::create` ставит из `Params` (`world_box`).
+/// Отдельной функцией, потому что её везёт снимок сцены: пол и стены — часть
+/// мира, и продолжение из файла обязано получить ровно их.
+fn static_scene_for(params: &Params) -> crate::sim::StaticScene {
+    crate::sim::StaticScene::world_box(params.lo, params.hi, 0.0)
 }
 
 /// Исходная сцена мира: ПЛИТА на полу, шар-снаряд при выстреле и пул спящих
@@ -1132,6 +1155,11 @@ impl Live {
             mirror: gpu_bodies,
             params,
             cracks: 0,
+            rng_seed: SPLIT_SEED,
+            crack_energy: crate::sim::FRACTURE_ENERGY,
+            substeps: DEFAULT_SUBSTEPS,
+            iterations: DEFAULT_ITERATIONS,
+            dt: 1.0 / 20.0,
             shards_made: 0,
             shots: 0,
             created: 0,
@@ -1506,57 +1534,7 @@ impl Live {
          * ещё пуст, пар нет, и снаряд пролетает сквозь плиту (найдено на
          * 120 м/с: кадр 0 — 0 пар, кадр 1 — 22976, но уже поздно). */
         if self.geom_dirty {
-            /* Поля этого поколения читает КАДР (марчер в своей очереди), а мы
-             * сейчас их ПЕРЕЗАПИШЕМ. Держим замок рукопожатия до конца заливки
-             * (`MeshSync`): пока он взят, кадр не может взять проход нового
-             * поколения, а то, что он уже отправил, должно быть дочитано на
-             * GPU — ждём значение его таймлайна. Одна очередь — порядок держит
-             * сама очередь, ждать нечего. */
-            let sync = self.mesh_sync.clone();
-            let mut gate = sync.lock.lock().unwrap();
-            /* Ждём ЛЮБОЙ уже отправленный марчинг: поля на устройстве — те, что
-             * он читает, а submit'ы кадра идут по одной очереди, поэтому
-             * последнего значения достаточно. */
-            if self.gpu.split_enabled() && gate.marched_value > 0 {
-                self.gpu.wait_frame_value(gate.marched_value);
-            }
-            /* Мёртвые слоты отдают ПУСТУЮ геометрию: иначе их теты висят в
-             * общем пуле и пул «протекает» с каждым спавном. */
-            let local: Vec<Vec<[[f32; 3]; 4]>> = self
-                .bodies
-                .iter()
-                .map(|b| if b.alive { b.local_tets().clone() } else { Vec::new() })
-                .collect();
-            self.gpu.upload_geometry(&local);
-            /* Таблица SDF-полей: дескриптор и значения на каждый слот. Заливаем
-             * здесь же — вместе с геометрией, потому что набор тел меняется
-             * ровно в этих точках (спавн, раскол, сброс). */
-            let items: Vec<Option<(&crate::field::NodeField, [f32; 3])>> = self
-                .bodies
-                .iter()
-                .map(|b| {
-                    if b.alive {
-                        b.sdf.as_ref().map(|f| (f, b.sdf_shift))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            self.gpu.upload_sdf(&items);
-            /* Части — из тех же полей и НА УСТРОЙСТВЕ (convex.comp): габариты
-             * ПО ЗАНЯТЫМ узлам нужны широкому проходу пар и контакту. Слоты,
-             * чьё поле не изменилось, пропускаются по отпечатку. */
-            self.gpu.bake_parts(&items);
-            /* Меши НЕ собираем здесь: марчинг переехал в КАДРОВУЮ очередь
-             * (docs/plan-mesh-on-frame-queue.md). Такт только объявляет новое
-             * поколение и раскладывает проходы — их запишет кадр в свой command
-             * buffer, и порядок «меш записан → нарисован» держит барьер внутри
-             * одного submit'а. Такт на событии больше не ждёт fence марчера. */
-            let generation = self.gpu.new_geom_generation();
-            let steps = self.gpu.build_mesh_pass();
-            self.mesh_pass = Some((generation, steps));
-            drop(gate);
-            self.geom_dirty = false;
+            self.flush_geometry();
         }
 
         if prof {
@@ -1735,6 +1713,64 @@ impl Live {
         }
 
         self.frames += 1;
+    }
+
+    /// Заливка геометрии нового поколения: теты всех живых тел, таблица SDF и
+    /// части. Вынесено из такта, чтобы тем же путём поднимался мир из снимка:
+    /// загрузка — это тоже «состав тел изменился разом», и мешать её с тактом
+    /// значило бы оставить первый кадр без мешей.
+    fn flush_geometry(&mut self) {
+        /* Поля этого поколения читает КАДР (марчер в своей очереди), а мы
+         * сейчас их ПЕРЕЗАПИШЕМ. Держим замок рукопожатия до конца заливки
+         * (`MeshSync`): пока он взят, кадр не может взять проход нового
+         * поколения, а то, что он уже отправил, должно быть дочитано на
+         * GPU — ждём значение его таймлайна. Одна очередь — порядок держит
+         * сама очередь, ждать нечего. */
+        let sync = self.mesh_sync.clone();
+        let mut gate = sync.lock.lock().unwrap();
+        /* Ждём ЛЮБОЙ уже отправленный марчинг: поля на устройстве — те, что
+         * он читает, а submit'ы кадра идут по одной очереди, поэтому
+         * последнего значения достаточно. */
+        if self.gpu.split_enabled() && gate.marched_value > 0 {
+            self.gpu.wait_frame_value(gate.marched_value);
+        }
+        /* Мёртвые слоты отдают ПУСТУЮ геометрию: иначе их теты висят в
+         * общем пуле и пул «протекает» с каждым спавном. */
+        let local: Vec<Vec<[[f32; 3]; 4]>> = self
+            .bodies
+            .iter()
+            .map(|b| if b.alive { b.local_tets().clone() } else { Vec::new() })
+            .collect();
+        self.gpu.upload_geometry(&local);
+        /* Таблица SDF-полей: дескриптор и значения на каждый слот. Заливаем
+         * здесь же — вместе с геометрией, потому что набор тел меняется
+         * ровно в этих точках (спавн, раскол, сброс). */
+        let items: Vec<Option<(&crate::field::NodeField, [f32; 3])>> = self
+            .bodies
+            .iter()
+            .map(|b| {
+                if b.alive {
+                    b.sdf.as_ref().map(|f| (f, b.sdf_shift))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.gpu.upload_sdf(&items);
+        /* Части — из тех же полей и НА УСТРОЙСТВЕ (convex.comp): габариты
+         * ПО ЗАНЯТЫМ узлам нужны широкому проходу пар и контакту. Слоты,
+         * чьё поле не изменилось, пропускаются по отпечатку. */
+        self.gpu.bake_parts(&items);
+        /* Меши НЕ собираем здесь: марчинг переехал в КАДРОВУЮ очередь
+         * (docs/plan-mesh-on-frame-queue.md). Такт только объявляет новое
+         * поколение и раскладывает проходы — их запишет кадр в свой command
+         * buffer, и порядок «меш записан → нарисован» держит барьер внутри
+         * одного submit'а. Такт на событии больше не ждёт fence марчера. */
+        let generation = self.gpu.new_geom_generation();
+        let steps = self.gpu.build_mesh_pass();
+        self.mesh_pass = Some((generation, steps));
+        drop(gate);
+        self.geom_dirty = false;
     }
 
     /// Будит уснувшее тело: возвращает обратную массу и инерцию, которые
@@ -2125,6 +2161,11 @@ impl Live {
     pub fn step(&mut self, dt: f32, substeps: u32, iterations: u32) {
         self.frames += 1;
         self.ticks += 1;
+        /* Параметры солвера — в поля: снимок сцены обязан везти те, с которыми
+         * мир реально считается, а не дефолт бинаря. */
+        self.dt = dt;
+        self.substeps = substeps;
+        self.iterations = iterations;
         // Контакты нельзя снимать один раз на кадр: за 1/60 с снаряд на 26 м/с
         // пролетает 0.43 м — больше тетраэдра, и просто проходит сквозь тело.
         // Дробим кадр так, чтобы самое быстрое тело смещалось не больше
@@ -2382,7 +2423,7 @@ impl Live {
                 }
                 let mu = 1.0 / (1.0 / self.bodies[ti].mass + 1.0 / self.bodies[oi].mass);
                 let e = 0.5 * mu * vrel * vrel;
-                if e < crate::sim::FRACTURE_ENERGY as f64 {
+                if e < self.crack_energy as f64 {
                     continue;
                 }
                 let pi = self.bodies[ti].pos;
@@ -2412,7 +2453,7 @@ impl Live {
         for rec in ev {
             let (e, partner) = (rec[0], rec[2]);
             let i = rec[1] as usize;
-            if partner < 0.0 || e < crate::sim::FRACTURE_ENERGY {
+            if partner < 0.0 || e < self.crack_energy {
                 continue;
             }
             if i >= self.bodies.len() || !self.bodies[i].alive {
@@ -3041,7 +3082,7 @@ impl Live {
         }
         let drift = [net[0] / mass_total, net[1] / mass_total, net[2] / mass_total];
 
-        let mut rng = crate::tet::Lcg::new(0xB17E_5EED ^ (self.cracks as u64));
+        let mut rng = crate::tet::Lcg::new(self.rng_seed ^ (self.cracks as u64));
         let mut new_slots: Vec<usize> = Vec::new();
         /* Бюджет общего пула тетов: пул уже выращен под спрос (см. выше), а
          * `pool_left` — остаток ПОСЛЕ тетов других живых тел. Проверка ниже
@@ -3638,6 +3679,11 @@ impl Live {
         self.ticks = 0;
         self.next_id = 1 + (MAX_BODIES as u64);
         self.cracks = 0;
+        self.rng_seed = SPLIT_SEED;
+        self.crack_energy = crate::sim::FRACTURE_ENERGY;
+        self.substeps = DEFAULT_SUBSTEPS;
+        self.iterations = DEFAULT_ITERATIONS;
+        self.dt = 1.0 / 20.0;
         self.shards_made = 0;
         self.shots = 0;
         self.created = 0;
@@ -3660,7 +3706,273 @@ impl Live {
         self.ccd_probes.clear();
     }
 
-    /// Каркас тетов тела (отладка окна): только геометрия, поле не нужно.
+    /// СНЯТЬ СНИМОК СЦЕНЫ: всё, что нужно, чтобы поднять тот же мир.
+    ///
+    /// Позы, скорости, ω, состояние сна и обратные моменты берутся ИЗ ЗАПИСИ
+    /// УСТРОЙСТВА (`read_bodies`), а не из CPU-зеркала: зеркало живёт по
+    /// событиям и на GPU-пути отстаёт (см. `pose_log`). Теты, поле, вид и
+    /// происхождение тела — из `LiveBody`: их на устройстве нет в исходном виде.
+    ///
+    /// Ждёт закрытия такта: снимок, снятый между submit'ом и fence, показал бы
+    /// половину старого мира и половину нового.
+    pub fn snapshot_state(&mut self) -> crate::snapshot::Scene {
+        use crate::snapshot as sn;
+        self.gpu.wait_idle();
+        let snap = self.gpu.read_bodies();
+        let mut bodies = Vec::new();
+        for (i, b) in self.bodies.iter().enumerate() {
+            if !b.alive {
+                continue;
+            }
+            let g = match snap.get(i) {
+                Some(g) => *g,
+                // Слот за пределами активных на устройстве — такого быть не
+                // должно; тело без состояния устройства в снимок не кладём,
+                // чтобы не подсунуть продолжению позу из зеркала.
+                None => continue,
+            };
+            bodies.push(body_rec(i, b, &g));
+        }
+        let statics = static_scene_for(&self.params)
+            .bodies
+            .iter()
+            .map(|sb| sn::StaticBodyRec {
+                prims: sb
+                    .prims
+                    .iter()
+                    .map(|p| match *p {
+                        crate::sim::StaticShape::Plane { n, offset } => sn::PrimRec::Plane { n, offset },
+                        crate::sim::StaticShape::Box {
+                            center,
+                            half,
+                            quat,
+                        } => sn::PrimRec::Box {
+                            center,
+                            half,
+                            quat,
+                        },
+                    })
+                    .collect(),
+            })
+            .collect();
+        let p = &self.params;
+        sn::Scene {
+            build: sn::build_info(),
+            tick: self.ticks,
+            frames: self.frames,
+            crack_energy: self.crack_energy,
+            rng_seed: self.rng_seed,
+            cracks: self.cracks,
+            slots: self.bodies.len().max(1),
+            next_id: self.next_id,
+            dt: self.dt,
+            substeps: self.substeps,
+            iterations: self.iterations,
+            params: sn::ParamsRec {
+                gravity: p.gravity,
+                beta: p.beta,
+                max_push: p.max_push,
+                margin: p.margin,
+                friction: p.friction,
+                ang_damp: p.ang_damp,
+                lo: p.lo,
+                hi: p.hi,
+                cell: p.cell,
+            },
+            statics,
+            bodies,
+            free_list: self.free_list.clone(),
+            bullets: self
+                .bullets
+                .iter()
+                .filter_map(|&s| self.bodies.get(s).filter(|b| b.alive).map(|b| b.id))
+                .collect(),
+            counters: sn::CountersRec {
+                shots: self.shots,
+                shards_made: self.shards_made,
+                created: self.created,
+                refused: self.refused,
+                despawn_bounds: self.despawn_bounds,
+                despawn_ttl: self.despawn_ttl,
+                despawn_sleep: self.despawn_sleep,
+                despawn_evicted: self.despawn_evicted,
+                despawn_manual: self.despawn_manual,
+                despawn_invalid: self.despawn_invalid,
+            },
+        }
+    }
+
+    /// Снять снимок и записать его в файл. Возвращает число тел и тетов —
+    /// ровно то, что печатает вызывающий.
+    pub fn write_snapshot(&mut self, path: &std::path::Path) -> Result<(usize, usize), String> {
+        let sc = self.snapshot_state();
+        let tets: usize = sc.bodies.iter().map(|b| b.tets.len()).sum();
+        let text = sc.to_json();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("не создать каталог {}: {e}", dir.display()))?;
+        }
+        std::fs::write(path, text.as_bytes())
+            .map_err(|e| format!("не записать {}: {e}", path.display()))?;
+        Ok((sc.bodies.len(), tets))
+    }
+
+    /// Снять снимок в стандартный каталог (`snapshot_dir`) под именем с текущим
+    /// тактом. Возвращает путь и счётчики — имя строит тот, кто снимает: такт
+    /// знает только мир, а главный поток о нём спрашивать не должен (в потоковом
+    /// режиме мир живёт в своём потоке).
+    pub fn write_snapshot_dir(
+        &mut self,
+        dir: &std::path::Path,
+    ) -> Result<(std::path::PathBuf, usize, usize), String> {
+        let path = crate::snapshot::snapshot_path(dir, self.ticks);
+        let (bodies, tets) = self.write_snapshot(&path)?;
+        Ok((path, bodies, tets))
+    }
+
+    /// ПОДНЯТЬ МИР ИЗ СНИМКА. Заменяет состав тел, их состояние, поля,
+    /// статику, параметры и счётчики; после этого обычный `step` продолжает
+    /// мир с того же такта.
+    ///
+    /// Ошибки — строкой и до единой записи на устройство: сначала проверяется
+    /// весь файл (слоты, теты, масса, `next_id`), и только потом мир меняется.
+    pub fn restore_snapshot(&mut self, sc: &crate::snapshot::Scene) -> Result<(), String> {
+        /* ---- проверка до записи в устройство: сначала весь файл, потом мир ---- */
+        let free = validate_scene(sc)?;
+        let total_tets: usize = sc.bodies.iter().map(|b| b.tets.len()).sum();
+        let pool = self.gpu.reserve_pool_tets(total_tets);
+        if !crate::capacity::fits(total_tets, pool) {
+            return Err(format!(
+                "снимок: {} тетов не влезают в пул {pool}",
+                total_tets
+            ));
+        }
+
+        /* ---- сборка тел ---- */
+        self.gpu.wait_idle();
+        let slots = sc.slots.min(MAX_BODIES);
+        let mut bodies: Vec<LiveBody> = (0..slots)
+            .map(|_| LiveBody {
+                id: 0,
+                born: 0,
+                crack_after: 0,
+                pos: [0.0, -400.0, 0.0],
+                quat: [1.0, 0.0, 0.0, 0.0],
+                vel: [0.0; 3],
+                mass: 1.0,
+                radius: 0.05,
+                tets: Vec::new(),
+                origin: [0.0; 3],
+                level_cap: 0,
+                local: Vec::new(),
+                mesh: -1,
+                lines: -1,
+                kind: Kind::Shard,
+                alive: false,
+                parts_done: false,
+                sdf: None,
+                sdf_shift: [0.0; 3],
+            })
+            .collect();
+        /* Зеркало на устройстве — на ВСЮ ёмкость, как в `scene_plate`: слоты за
+         * пределами файла остаются парковочными. Длина 5 (только живые) ломала
+         * `mirror[slot]` на первом же спавне в свободный слот. */
+        let mut gpus: Vec<GpuBody> = Vec::with_capacity(MAX_BODIES);
+        for _ in 0..MAX_BODIES {
+            let parked = Body::new([0.0, -400.0, 0.0], [0.0; 3], 1.0, 0.05);
+            let mut p = GpuBody::from_cpu(&parked);
+            p.misc[1] = 1.0;
+            gpus.push(p);
+        }
+        for rec in &sc.bodies {
+            let body = live_body_from_rec(rec);
+            let g = gpu_from_rec(&body, rec);
+            bodies[rec.slot] = body;
+            gpus[rec.slot] = g;
+        }
+
+        /* ---- статика и параметры ---- */
+        self.params = Params {
+            gravity: sc.params.gravity,
+            beta: sc.params.beta,
+            max_push: sc.params.max_push,
+            margin: sc.params.margin,
+            friction: sc.params.friction,
+            ang_damp: sc.params.ang_damp,
+            lo: sc.params.lo,
+            hi: sc.params.hi,
+            cell: sc.params.cell,
+        };
+        let mut statics = crate::sim::StaticScene::default();
+        for sb in &sc.statics {
+            let mut body = crate::sim::StaticBody::default();
+            for p in &sb.prims {
+                body.prims.push(match *p {
+                    crate::snapshot::PrimRec::Plane { n, offset } => {
+                        crate::sim::StaticShape::Plane { n, offset }
+                    }
+                    crate::snapshot::PrimRec::Box {
+                        center,
+                        half,
+                        quat,
+                    } => crate::sim::StaticShape::Box {
+                        center,
+                        half,
+                        quat,
+                    },
+                });
+            }
+            statics.bodies.push(body);
+        }
+
+        /* ---- установка мира ---- */
+        self.crack_energy = sc.crack_energy;
+        self.rng_seed = sc.rng_seed;
+        self.cracks = sc.cracks;
+        self.ticks = sc.tick;
+        self.frames = sc.frames;
+        self.next_id = sc.next_id;
+        self.shots = sc.counters.shots;
+        self.shards_made = sc.counters.shards_made;
+        self.created = sc.counters.created;
+        self.refused = sc.counters.refused;
+        self.despawn_bounds = sc.counters.despawn_bounds;
+        self.despawn_ttl = sc.counters.despawn_ttl;
+        self.despawn_sleep = sc.counters.despawn_sleep;
+        self.despawn_evicted = sc.counters.despawn_evicted;
+        self.despawn_manual = sc.counters.despawn_manual;
+        self.despawn_invalid = sc.counters.despawn_invalid;
+        self.free_list = free;
+        /* Порядок снарядов — по `id`, а не по слоту: слоты переиспользуются,
+         * и «кто старше» задаёт именно порядок выстрела. */
+        self.bullets = sc
+            .bullets
+            .iter()
+            .filter_map(|&id| bodies.iter().position(|b| b.alive && b.id == id))
+            .collect();
+        /* Бодрствующих считаем по восстановленному флагу сна: по нему
+         * потоковый такт решает, шагать ли миром вовсе. */
+        self.last_awake = gpus
+            .iter()
+            .take(slots)
+            .zip(bodies.iter())
+            .filter(|(g, b)| b.alive && g.misc[1] <= 0.5)
+            .count() as u32;
+        self.pending_vmax = 0.0;
+        self.last_vmax = 0.0;
+        self.last_log.clear();
+        self.ccd_probes.clear();
+        self.bodies = bodies;
+        self.gpu.set_active(slots);
+        self.gpu.write_bodies(&gpus);
+        self.mirror = gpus;
+        self.gpu.upload_statics(&statics);
+        self.geom_dirty = true;
+        self.flush_geometry();
+        Ok(())
+    }
+
+
     pub fn edges_for(&self, i: usize) -> Option<Vec<[f32; 3]>> {
         let b = self.bodies.get(i)?;
         if !b.alive || b.tets.is_empty() {
@@ -3927,6 +4239,201 @@ fn gpu_body(b: &LiveBody) -> GpuBody {
         ]
     };
     g.half_shape = [half[0], half[1], half[2], 1.0];
+    g
+}
+
+/// Проверка снимка ДО того, как мир начнёт меняться. Возвращает нормализованный
+/// `free_list` (без повторов). Всё, что может испортить буфер устройства (слот
+/// вне `slots`, два тела в слоте, повтор id, пустые теты, нулевая масса) или
+/// сломать продолжение (`next_id` не больше последнего id), — ошибка с текстом,
+/// а не «пропустим и поедем».
+fn validate_scene(sc: &crate::snapshot::Scene) -> Result<Vec<usize>, String> {
+    use std::collections::BTreeSet;
+    if sc.slots == 0 {
+        return Err("снимок: slots = 0".into());
+    }
+    let mut seen_slot = BTreeSet::new();
+    let mut seen_id = BTreeSet::new();
+    let mut max_id = 0u64;
+    for b in &sc.bodies {
+        if b.slot >= sc.slots {
+            return Err(format!(
+                "снимок: тело id={} в слоте {} вне slots={}",
+                b.id, b.slot, sc.slots
+            ));
+        }
+        if !seen_slot.insert(b.slot) {
+            return Err(format!("снимок: два тела в слоте {}", b.slot));
+        }
+        if !seen_id.insert(b.id) {
+            return Err(format!("снимок: повтор id={}", b.id));
+        }
+        max_id = max_id.max(b.id);
+        if b.tets.is_empty() {
+            return Err(format!("снимок: у тела id={} нет тетов", b.id));
+        }
+        if !(b.mass > 0.0) || !b.mass.is_finite() {
+            return Err(format!("снимок: у тела id={} масса {}", b.id, b.mass));
+        }
+        if !b.pos.iter().all(|v| v.is_finite())
+            || !b.vel.iter().all(|v| v.is_finite())
+            || !b.quat.iter().all(|v| v.is_finite())
+            || !b.omega.iter().all(|v| v.is_finite())
+        {
+            return Err(format!("снимок: у тела id={} нечисло в позе/скорости", b.id));
+        }
+    }
+    if sc.next_id <= max_id {
+        return Err(format!(
+            "снимок: next_id={} не больше последнего id={}",
+            sc.next_id, max_id
+        ));
+    }
+    let mut free = Vec::with_capacity(sc.free_list.len());
+    for &s in &sc.free_list {
+        if s >= sc.slots {
+            return Err(format!("снимок: свободный слот {s} вне slots={}", sc.slots));
+        }
+        if seen_slot.contains(&s) {
+            return Err(format!("снимок: слот {s} и жив, и в free_list"));
+        }
+        if !free.contains(&s) {
+            free.push(s);
+        }
+    }
+    /* Пропущенный слот хуже лишнего: он не занят телом и не лежит в free_list,
+     * то есть недостижим для спавна навсегда. Инвариант мира — «мёртв ⟺ в
+     * free_list»; файл, который его нарушает, отвергаем. */
+    for s in 0..sc.slots {
+        if !seen_slot.contains(&s) && !free.contains(&s) {
+            return Err(format!(
+                "снимок: слот {s} не занят телом и не в free_list (дыра в слотах)"
+            ));
+        }
+    }
+    Ok(free)
+}
+
+/// Тело → запись снимка. Состояние берётся из записи УСТРОЙСТВА (`g`): позы,
+/// ω и сон живут там, а `LiveBody::pos` на GPU-пути отстаёт (обновляется по
+/// событиям). `LiveBody` даёт то, чего на устройстве нет: теты, поле, вид.
+fn body_rec(i: usize, b: &LiveBody, g: &GpuBody) -> crate::snapshot::BodyRec {
+    use crate::snapshot as sn;
+    sn::BodyRec {
+        slot: i,
+        id: b.id,
+        kind: match b.kind {
+            Kind::Target => 0,
+            Kind::Shard => 1,
+            Kind::Bullet => 2,
+        },
+        born: b.born,
+        crack_after: b.crack_after,
+        pos: [g.pos_r[0] as f64, g.pos_r[1] as f64, g.pos_r[2] as f64],
+        quat: [
+            g.quat[0] as f64,
+            g.quat[1] as f64,
+            g.quat[2] as f64,
+            g.quat[3] as f64,
+        ],
+        vel: [g.vel_m[0] as f64, g.vel_m[1] as f64, g.vel_m[2] as f64],
+        omega: [g.ang_i[0] as f64, g.ang_i[1] as f64, g.ang_i[2] as f64],
+        mass: b.mass,
+        radius: b.radius,
+        origin: b.origin,
+        level_cap: b.level_cap,
+        parts_done: b.parts_done,
+        inv_i: g.inv_i_body,
+        sleep: sn::SleepRec {
+            timer: g.misc[0],
+            asleep: g.misc[1] > 0.5,
+            anchor: [g.anchor[0], g.anchor[1], g.anchor[2]],
+        },
+        sdf: b.sdf.as_ref().map(|f| sn::FieldRec {
+            lo: f.lo,
+            dims: f.dims,
+            step: f.step,
+            val: f.val.clone(),
+        }),
+        tets: b
+            .tets
+            .iter()
+            .map(|t| sn::TetRec {
+                level: t.level,
+                v: t.v,
+            })
+            .collect(),
+    }
+}
+
+/// Запись снимка → тело мира. `rebuild()` пересчитывает локальные теты и
+/// сдвиг поля; поле приходит из файла байтами (у осколков оно запечено НА
+/// УСТРОЙСТВЕ и из тетов один в один не повторяется).
+fn live_body_from_rec(rec: &crate::snapshot::BodyRec) -> LiveBody {
+    let mut body = LiveBody {
+        id: rec.id,
+        born: rec.born,
+        crack_after: rec.crack_after,
+        pos: rec.pos,
+        quat: rec.quat,
+        vel: rec.vel,
+        mass: rec.mass,
+        radius: rec.radius,
+        tets: rec
+            .tets
+            .iter()
+            .map(|t| Tet {
+                level: t.level,
+                v: t.v,
+            })
+            .collect(),
+        origin: rec.origin,
+        level_cap: rec.level_cap,
+        sdf: rec.sdf.as_ref().map(|f| crate::field::NodeField {
+            lo: f.lo,
+            dims: f.dims,
+            step: f.step,
+            val: f.val.clone(),
+        }),
+        sdf_shift: [0.0; 3],
+        local: Vec::new(),
+        mesh: -1,
+        lines: -1,
+        kind: match rec.kind {
+            0 => Kind::Target,
+            2 => Kind::Bullet,
+            _ => Kind::Shard,
+        },
+        alive: true,
+        parts_done: rec.parts_done,
+    };
+    body.rebuild();
+    body
+}
+
+/// Запись снимка → состояние на устройстве. `gpu_body` даёт геометрию, массу
+/// и полуразмеры из самого тела, а здесь поверх кладётся то, что живёт только
+/// в буфере: ω, обратный тензор и СОСТОЯНИЕ СНА.
+///
+/// Сон — дословно: спящее тело держит физические 1/m и 1/I в `misc.zw`, а
+/// рабочие (`vel_m.w`, `ang_i.w`) обнулены. Записать «как у бодрого» — значит
+/// разбудить осколки, которые в оригинале лежали.
+fn gpu_from_rec(body: &LiveBody, rec: &crate::snapshot::BodyRec) -> GpuBody {
+    let mut g = gpu_body(body);
+    let asleep = rec.sleep.asleep;
+    g.misc = [rec.sleep.timer, if asleep { 1.0 } else { 0.0 }, g.misc[2], g.misc[3]];
+    if asleep {
+        g.vel_m[3] = 0.0;
+    }
+    g.anchor = [rec.sleep.anchor[0], rec.sleep.anchor[1], rec.sleep.anchor[2], 0.0];
+    g.inv_i_body = rec.inv_i;
+    g.ang_i[0] = rec.omega[0] as f32;
+    g.ang_i[1] = rec.omega[1] as f32;
+    g.ang_i[2] = rec.omega[2] as f32;
+    g.ang_i[3] = if asleep { 0.0 } else { rec.inv_i[3] };
+    g.vel_m[0] = rec.vel[0] as f32;
+    g.vel_m[1] = rec.vel[1] as f32;
+    g.vel_m[2] = rec.vel[2] as f32;
     g
 }
 
@@ -4353,5 +4860,172 @@ mod inertia_tests {
             (ii - want).abs() / want < 0.05,
             "скаляр-представитель {ii:.5e} против {want:.5e}"
         );
+    }
+
+    /// СНИМОК: снял → записал JSON → прочитал → поднял.
+    ///
+    /// Проверяется ровно то, что ломается тихо: поза, кватернион, скорость, ω,
+    /// масса, теты и поле обязаны вернуться теми же числами (JSON везёт
+    /// кратчайшую round-trip запись, поэтому совпадение — бит в бит, а
+    /// допуск 1e-6 держит требование приёмки). Состояние сна — отдельно:
+    /// спящее тело в буфере держит 1/m в `misc.z`, а рабочую — нулём.
+    #[test]
+    fn snapshot_round_trip_keeps_poses_and_masses() {
+        use crate::snapshot as sn;
+        let tb = TetBody::cube([0.0, 0.6, 0.0], 8, 1);
+        let mut body = body_of(&tb);
+        body.id = 7;
+        body.kind = Kind::Target;
+        body.sdf = Some(tb.sdf().clone());
+        body.pos = [0.125, 0.599, -0.25];
+        body.quat = [0.923_879_5, 0.0, 0.382_683_43, 0.0];
+        body.vel = [1.0 / 3.0, -2.5e-3, 0.7];
+        body.rebuild();
+        /* Состояние «с устройства»: ω, спящий флаг, порог покоя. */
+        let mut g = gpu_body(&body);
+        g.ang_i = [0.25, -1.0 / 7.0, 3.5, g.inv_i_body[3]];
+        g.misc = [0.25, 1.0, g.misc[2], g.misc[3]];
+        g.vel_m[3] = 0.0;
+        g.ang_i[3] = 0.0;
+        g.anchor = [body.pos[0] as f32, body.pos[1] as f32, body.pos[2] as f32, 0.0];
+
+        let rec = body_rec(3, &body, &g);
+        let mass = body.mass;
+        let tets = body.tets.len();
+        let scene = sn::Scene {
+            build: sn::build_info(),
+            tick: 30,
+            frames: 30,
+            crack_energy: 150.0,
+            rng_seed: SPLIT_SEED,
+            cracks: 3,
+            slots: 4,
+            next_id: 600,
+            dt: 0.05,
+            substeps: 2,
+            iterations: 50,
+            params: sn::ParamsRec {
+                gravity: 9.81,
+                beta: 0.2,
+                max_push: 0.55,
+                margin: 5e-4,
+                friction: 0.45,
+                ang_damp: 1.5,
+                lo: [-8.0, 0.0, -8.0],
+                hi: [8.0, 10.0, 8.0],
+                cell: 0.3,
+            },
+            statics: vec![sn::StaticBodyRec {
+                prims: vec![sn::PrimRec::Plane {
+                    n: [0.0, 1.0, 0.0],
+                    offset: 0.0,
+                }],
+            }],
+            bodies: vec![rec.clone()],
+            free_list: vec![2, 1, 0],
+            bullets: vec![],
+            counters: sn::CountersRec::default(),
+        };
+        let text = scene.to_json();
+        let back = sn::Scene::from_json(&text).expect("снимок обязан читаться");
+        let body2 = live_body_from_rec(&back.bodies[0]);
+        let g2 = gpu_from_rec(&body2, &back.bodies[0]);
+
+        for k in 0..3 {
+            assert!(
+                (body.pos[k] - body2.pos[k]).abs() <= 1e-6,
+                "позиция {k}: {} против {}",
+                body.pos[k],
+                body2.pos[k]
+            );
+            assert!((body.vel[k] - body2.vel[k]).abs() <= 1e-6, "скорость {k}");
+            assert!(
+                (g.ang_i[k] - g2.ang_i[k]).abs() <= 1e-6,
+                "ω {k}: {} против {}",
+                g.ang_i[k],
+                g2.ang_i[k]
+            );
+        }
+        for k in 0..4 {
+            assert!((body.quat[k] - body2.quat[k]).abs() <= 1e-6, "кватернион {k}");
+        }
+        assert!((body.mass - body2.mass).abs() <= 1e-6, "масса");
+        assert_eq!(body.mass.to_bits(), body2.mass.to_bits(), "масса — бит в бит");
+        assert_eq!(body2.tets.len(), tets, "теты: число");
+        assert_eq!(body.tets[0].v, body2.tets[0].v, "теты: узлы");
+        assert_eq!(body.local.len(), body2.local.len(), "локальные теты");
+        assert_eq!(body.sdf_shift, body2.sdf_shift, "сдвиг поля");
+        let (f1, f2) = (body.sdf.as_ref().unwrap(), body2.sdf.as_ref().unwrap());
+        assert_eq!(f1.val.len(), f2.val.len(), "поле: узлы");
+        assert!(
+            f1.val.iter().zip(&f2.val).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "поле SDF обязано вернуться байт в байт"
+        );
+        assert!(g2.misc[1] > 0.5, "флаг сна потерян");
+        assert_eq!(g2.vel_m[3], 0.0, "у спящего рабочая 1/m обязана быть нулём");
+        assert!(
+            (g2.misc[2] - (1.0 / mass) as f32).abs() <= 1e-6,
+            "физическая 1/m в misc.z"
+        );
+        assert_eq!(g2.anchor[0], g.anchor[0], "якорь сна");
+        assert_eq!(g2.misc[0], g.misc[0], "таймер покоя");
+        assert_eq!(g2.inv_i_body, g.inv_i_body, "обратный тензор");
+    }
+
+    /// Снимок отвергает файл, где слот тела вне `slots`: иначе загрузка писала
+    /// бы за буфер. Проверка вынесена из `restore_snapshot` чистой функцией —
+    /// её видно тесту без GPU.
+    #[test]
+    fn snapshot_validation_rejects_bad_slot_layout() {
+        use crate::snapshot as sn;
+        let tb = TetBody::cube([0.0, 0.6, 0.0], 8, 1);
+        let body = body_of(&tb);
+        let mut scene = sn::Scene {
+            build: sn::build_info(),
+            tick: 1,
+            frames: 1,
+            crack_energy: 150.0,
+            rng_seed: SPLIT_SEED,
+            cracks: 0,
+            slots: 1,
+            next_id: 10,
+            dt: 0.05,
+            substeps: 2,
+            iterations: 50,
+            params: sn::ParamsRec {
+                gravity: 9.81,
+                beta: 0.2,
+                max_push: 0.55,
+                margin: 5e-4,
+                friction: 0.45,
+                ang_damp: 1.5,
+                lo: [-8.0, 0.0, -8.0],
+                hi: [8.0, 10.0, 8.0],
+                cell: 0.3,
+            },
+            statics: Vec::new(),
+            bodies: vec![body_rec(5, &body, &gpu_body(&body))],
+            free_list: Vec::new(),
+            bullets: Vec::new(),
+            counters: sn::CountersRec::default(),
+        };
+        let e = validate_scene(&scene).unwrap_err();
+        assert!(e.contains("вне slots"), "{e}");
+        /* Тот же снимок с честным числом слотов и всеми свободными слотами в
+         * free_list проходит проверку. */
+        scene.slots = 6;
+        scene.free_list = vec![4, 3, 2, 1, 0];
+        let free = validate_scene(&scene).expect("снимок обязан пройти проверку");
+        assert_eq!(free, vec![4, 3, 2, 1, 0], "порядок free_list сохранён");
+        /* Живой слот в free_list — ошибка, а не «повод молча выбросить»: иначе
+         * следующий спавн займёт занятый слот. */
+        scene.free_list = vec![5];
+        let e = validate_scene(&scene).unwrap_err();
+        assert!(e.contains("free_list"), "{e}");
+        /* Дыра в слотах: слот не занят и не свободен — недостижим навсегда. */
+        scene.free_list = Vec::new();
+        scene.slots = 7;
+        let e = validate_scene(&scene).unwrap_err();
+        assert!(e.contains("дыра в слотах"), "{e}");
     }
 }
