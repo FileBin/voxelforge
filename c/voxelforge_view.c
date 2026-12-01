@@ -44,6 +44,11 @@ static double now_ms(void) {
 /* История работы кадра и такта для графиков: 120 кадров ≈ 2 с при 60 fps. */
 #define VF_HIST_MAX 120
 #define VF_UI_VBUF_BYTES (2u * 1024u * 1024u)
+/* Подписи боксов (F3+B) пишутся в ХВОСТ буфера оверлея: панель F3 и подписи
+ * рисуются ДВУМЯ draw-вызовами из одного буфера, и общая голова значила бы,
+ * что второй набор вершин затёр первый ещё до исполнения команд на GPU.
+ * 36000 вершин — это 64 подписи по ~14 знаков при scale 1 с запасом. */
+#define VF_BOX_LABEL_VERTS 36000u
 
 typedef struct gpu_shape {
     VkBuffer vbuf, ibuf;
@@ -105,6 +110,8 @@ struct vf_view {
     int fb_count;
 
     VkPipeline pipe_mesh, pipe_line;
+    /* Линии БЕЗ проверки глубины — габариты тел (F3+B): бокс виден сквозь меш. */
+    VkPipeline pipe_line_xray;
     VkPipelineLayout lay_mesh, lay_line;
     /* Оверлей диагностики: треугольники в NDC с цветом на вершине, без
      * дескрипторов и push-констант. Вершины собираются на CPU каждый кадр. */
@@ -140,6 +147,13 @@ struct vf_view {
     char pairs_line[192];
     int invalid_ok;
     char invalid_line[64];
+    /* F3+B: подписи боксов на кадр (копия из хоста) и строка `[boxes]` в
+     * панели. labels живут один кадр: хост кладёт их заново, а окно рисует
+     * в vf_view_end — после сцены, поверх неё. */
+    vf_box_label box_labs[VF_BOX_LABEL_MAX];
+    uint32_t box_n;
+    int boxes_ok;
+    char boxes_line[128];
     /* Оверлей запрошен этим кадром (F3 / VF_PERF), даже если данных ещё нет:
      * тогда панель показывает «ждём такт», а не исчезает молча. */
     int perf_show;
@@ -203,6 +217,21 @@ struct vf_view {
     VkDeviceMemory ubo_mem_slot[VF_FIF];
     void *ubo_ptr_slot[VF_FIF];
     int fif;                /* какой слот сейчас в работе */
+    /* СНИМОК КАДРА БЕЗ КОМПОЗИТОРА (`VF_SHOT=/path.bmp`, `VF_SHOT_FRAME=N`).
+     * В headless нет пути «swapchain → композитор»: grim под pixman отдаёт
+     * чёрное, потому что образ Vulkan приходит как dmabuf, который pixman не
+     * читает. Поэтому кадр копируется с самого образа swapchain в host-visible
+     * буфер ДО показа и пишется BMP — то, что реально нарисовано, включая
+     * оверлей и подписи F3+B. Один раз за прогон, после показа — vkQueueWaitIdle
+     * (это отладочный путь, кадр он не оптимизирует). */
+    char shot_path[256];
+    int shot_frame;         /* на каком кадре окна снимать; <0 — сразу не снимать */
+    int shot_wait;          /* кадров окна записано (номер текущего) */
+    int shot_done;
+    VkBuffer shot_buf;
+    VkDeviceMemory shot_mem;
+    void *shot_ptr;
+    VkDeviceSize shot_bytes;
     /* Сколько кадров в полёте: 2 по умолчанию, VF_FIF=1 — прежний путь с одним
      * кадром (для сравнения «до/после» на одном бинаре). */
     int n_fif;
@@ -518,7 +547,7 @@ static VkPipelineLayout make_layout(vf_view *v) {
 }
 
 static VkPipeline make_pipeline(vf_view *v, VkPipelineLayout lay, VkShaderModule vs,
-                                VkShaderModule fs, int lines) {
+                                VkShaderModule fs, int lines, int xray) {
     VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                              {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -554,7 +583,7 @@ static VkPipeline make_pipeline(vf_view *v, VkPipelineLayout lay, VkShaderModule
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
     VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    ds.depthTestEnable = VK_TRUE;
+    ds.depthTestEnable = xray ? VK_FALSE : VK_TRUE;
     ds.depthWriteEnable = lines ? VK_FALSE : VK_TRUE;
     ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 
@@ -1176,6 +1205,21 @@ vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *tit
      * Включён — печатается хостом, счётчики копятся здесь (см. vf_view_end). */
     v->flog = getenv("VF_FRAME_LOG") != NULL;
     if (v->flog) fprintf(stderr, "[view] лог кадра включён (VF_FRAME_LOG)\n");
+    /* Снимок кадра: VF_SHOT=/path.bmp (пишется BMP), VF_SHOT_FRAME=N — на
+     * каком кадре окна (по умолчанию 30: сцена уже есть, первая трещина ещё
+     * впереди). Один раз за прогон. */
+    v->shot_frame = 30;
+    v->shot_wait = 0;
+    v->shot_done = 0;
+    v->shot_buf = VK_NULL_HANDLE;
+    {
+        const char *p = getenv("VF_SHOT");
+        if (p && *p) snprintf(v->shot_path, sizeof v->shot_path, "%s", p);
+        const char *f = getenv("VF_SHOT_FRAME");
+        if (f) v->shot_frame = atoi(f);
+        if (v->shot_path[0])
+            fprintf(stderr, "[view] снимок кадра: %s на кадре %d\n", v->shot_path, v->shot_frame);
+    }
     uint32_t qn = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(v->phys, &qn, NULL);
     VkQueueFamilyProperties *qprops = calloc(qn ? qn : 1, sizeof(*qprops));
@@ -1212,8 +1256,9 @@ static int make_swapchain_shaders(vf_view *v) {
     v->lay_mesh = make_layout(v);
     v->lay_line = make_layout(v);
     if (!v->lay_mesh || !v->lay_line) return 0;
-    v->pipe_mesh = make_pipeline(v, v->lay_mesh, vs, fs, 0);
-    v->pipe_line = make_pipeline(v, v->lay_line, lvs, lfs, 1);
+    v->pipe_mesh = make_pipeline(v, v->lay_mesh, vs, fs, 0, 0);
+    v->pipe_line = make_pipeline(v, v->lay_line, lvs, lfs, 1, 0);
+    v->pipe_line_xray = make_pipeline(v, v->lay_line, lvs, lfs, 1, 1);
     vkDestroyShaderModule(v->dev, vs, NULL);
     vkDestroyShaderModule(v->dev, fs, NULL);
     vkDestroyShaderModule(v->dev, lvs, NULL);
@@ -1327,6 +1372,7 @@ void vf_view_free(vf_view *v) {
     fflush(stdout);
     if (v->pipe_mesh) vkDestroyPipeline(v->dev, v->pipe_mesh, NULL);
     if (v->pipe_line) vkDestroyPipeline(v->dev, v->pipe_line, NULL);
+    if (v->pipe_line_xray) vkDestroyPipeline(v->dev, v->pipe_line_xray, NULL);
     if (v->pipe_ui) vkDestroyPipeline(v->dev, v->pipe_ui, NULL);
     if (v->lay_mesh) vkDestroyPipelineLayout(v->dev, v->lay_mesh, NULL);
     if (v->lay_line) vkDestroyPipelineLayout(v->dev, v->lay_line, NULL);
@@ -1347,6 +1393,11 @@ void vf_view_free(vf_view *v) {
     for (uint32_t i = 0; i < MAX_SWAP; i++)
         if (v->sem_done_img[i]) vkDestroySemaphore(v->dev, v->sem_done_img[i], NULL);
     for (int i = 0; i < VF_FIF; i++) free_buffer(v, v->ui_vbuf[i], v->ui_vmem[i]);
+    if (v->shot_buf) {
+        vkUnmapMemory(v->dev, v->shot_mem);
+        vkDestroyBuffer(v->dev, v->shot_buf, NULL);
+        vkFreeMemory(v->dev, v->shot_mem, NULL);
+    }
     if (v->cmd_pool) vkDestroyCommandPool(v->dev, v->cmd_pool, NULL);
     /* девайс и instance принадлежат ядру — здесь только своё */
     if (v->surf) vkDestroySurfaceKHR(v->inst, v->surf, NULL);
@@ -1390,6 +1441,11 @@ int vf_view_poll(vf_view *v, vf_input *in) {
             case SDLK_R: in->key_r = 1; break;
             case SDLK_T: in->key_t = 1; break;
             case SDLK_F: in->key_f = 1; break;
+            /* B — боксы тел (F3+B). Автоповтор не считаем, как у F3: иначе
+             * удержание клавиши мигало бы режимом каждый кадр. */
+            case SDLK_B:
+                if (!e.key.repeat) in->key_b = 1;
+                break;
             /* F3 — переключатель диагностики стадий (как в Minecraft). Автоповтор
              * SDL не считаем: иначе удержание клавиши мигало бы таблицей. */
             case SDLK_F3:
@@ -1984,11 +2040,13 @@ void vf_view_draw(vf_view *v, int32_t mesh, uint32_t body, float alpha, const fl
     vkCmdDrawIndexed(v->cmd, g->n_idx, 1, 0, 0, 0);
 }
 
-void vf_view_draw_lines(vf_view *v, int32_t lines, const float *model, const float *tint) {
+static void draw_lines_impl(vf_view *v, int32_t lines, const float *model, const float *tint,
+                            int xray) {
     if (!v->recording || lines < 0 || lines >= v->n_shapes) return;
     gpu_shape *g = &v->shapes[lines];
     if (!g->is_lines) return;
-    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_line);
+    VkPipeline pipe = xray && v->pipe_line_xray ? v->pipe_line_xray : v->pipe_line;
+    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdBindDescriptorSets(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->lay_line, 0, 1, &v->dset, 0, NULL);
     vkCmdPushConstants(v->cmd, v->lay_line, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, 64, model);
@@ -1997,6 +2055,16 @@ void vf_view_draw_lines(vf_view *v, int32_t lines, const float *model, const flo
     VkDeviceSize off = 0;
     vkCmdBindVertexBuffers(v->cmd, 0, 1, &g->vbuf, &off);
     vkCmdDraw(v->cmd, g->n_idx, 1, 0, 0);
+}
+
+void vf_view_draw_lines(vf_view *v, int32_t lines, const float *model, const float *tint) {
+    draw_lines_impl(v, lines, model, tint, 0);
+}
+
+/* Габарит тела: те же 12 рёбер, но БЕЗ проверки глубины — бокс виден сквозь
+ * меш (иначе дальняя грань спрятана за телом и «коробка» читается половиной). */
+void vf_view_draw_lines_xray(vf_view *v, int32_t lines, const float *model, const float *tint) {
+    draw_lines_impl(v, lines, model, tint, 1);
 }
 
 // ---------------------------------------------------------------- оверлей стадий
@@ -2152,6 +2220,7 @@ static void draw_perf_overlay(vf_view *v) {
     float h = (yhead - y0)
             + lh * (float)(nrows ? nrows + 2 + (v->perf_scene_ok ? 1 : 0)
                                       + (v->perf_mesh_ok ? 1 : 0)
+                                      + (v->boxes_ok ? 1 : 0)
                                       + (v->ccd_ok ? 1 : 0)
                                       + (v->pairs_ok ? 1 : 0)
                             : 2)
@@ -2320,6 +2389,14 @@ static void draw_perf_overlay(vf_view *v) {
     float y_after_body = yhead
             + lh * (float)(nrows + 2 + (v->perf_scene_ok ? 1 : 0)
                                       + (v->perf_mesh_ok ? 1 : 0));
+    /* Боксы (F3+B): режим и его цена. Строка появляется, как только режим
+     * включали хоть раз, — по умолчанию панель остаётся прежней. */
+    if (v->boxes_ok) {
+        char bl[128];
+        snprintf(bl, sizeof bl, "%.110s", v->boxes_line);
+        ui_text(v, x0 + 12, y_after_body + 4, sc, head, bl);
+        y_after_body += lh;
+    }
     if (v->ccd_ok) {
         char cl[160];
         snprintf(cl, sizeof cl, "%.120s", v->ccd_line);
@@ -2479,11 +2556,165 @@ void vf_view_mesh_stats(vf_view *v, const vf_mesh_stats *s) {
     if (s) v->perf_mesh = *s;
 }
 
+/* Подписи боксов на ЭТОТ кадр. Копируются внутрь: хост строит их в своём
+ * массиве и волен забыть после вызова. n > VF_BOX_LABEL_MAX — лишние
+ * отбрасываются (хост и так присылает не больше). */
+void vf_view_box_labels(vf_view *v, const vf_box_label *labs, uint32_t n) {
+    if (!v) return;
+    v->box_n = 0;
+    if (!labs || !n) return;
+    if (n > VF_BOX_LABEL_MAX) n = VF_BOX_LABEL_MAX;
+    memcpy(v->box_labs, labs, (size_t)n * sizeof(*labs));
+    v->box_n = n;
+}
+
+/* Строка `[boxes]` в панели F3. NULL — строки нет (режим ни разу не
+ * включался): так кадр по умолчанию остаётся прежним, без лишней строки. */
+void vf_view_boxes_line(vf_view *v, const char *line) {
+    if (!v) return;
+    v->boxes_ok = line != NULL;
+    if (!line) {
+        v->boxes_line[0] = '\0';
+        return;
+    }
+    snprintf(v->boxes_line, sizeof(v->boxes_line), "%s", line);
+}
+
+/* Подписи боксов: экранные координаты уже посчитал хост (он один знает
+ * матрицу vp), окно только рисует их шрифтом 5x7. Вершины идут в ХВОСТ
+ * буфера оверлея (см. VF_BOX_LABEL_VERTS) — панель F3 и подписи это два
+ * разных draw-вызова из одного буфера, и общая голова означала бы, что один
+ * набор вершин затирает другой ещё до исполнения команд. */
+static void draw_box_labels(vf_view *v) {
+    if (!v->box_n) return;
+    if (!v->pipe_ui || !v->ui_ptr || !v->recording) {
+        v->box_n = 0;
+        return;
+    }
+    uint32_t base = v->ui_cap > VF_BOX_LABEL_VERTS + 1024u
+                        ? v->ui_cap - VF_BOX_LABEL_VERTS
+                        : 0u;
+    v->ui_n = base;
+    const float W = (float)v->extent.width, H = (float)v->extent.height;
+    for (uint32_t i = 0; i < v->box_n; i++) {
+        const vf_box_label *l = &v->box_labs[i];
+        /* За образом подпись не нужна; 24 px запаса — чтобы знак у самого края
+         * дорисовывался, а не обрезался пополам. */
+        if (l->x < -24.0f || l->y < -24.0f || l->x > W + 24.0f || l->y > H + 24.0f) continue;
+        float sc = l->scale > 0.0f ? l->scale : 1.0f;
+        float tw = 6.0f * sc * (float)strlen(l->text);
+        /* Тёмная подложка: подпись читается и на светлом осколке, и на небе. */
+        float bg[4] = {0.02f, 0.03f, 0.05f, 0.72f};
+        ui_quad(v, l->x - 2.0f, l->y - 2.0f, tw + 4.0f, 7.0f * sc + 4.0f, bg);
+        float c[4] = {l->r, l->g, l->b, 1.0f};
+        ui_text(v, l->x, l->y, sc, c, l->text);
+    }
+    uint32_t n = v->ui_n - base;
+    if (n) {
+        vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off);
+        vkCmdDraw(v->cmd, n, 1, base, 0);
+    }
+    v->ui_n = 0;
+    v->box_n = 0;
+}
+
+/* BMP 32bpp снизу вверх — формат, который читают все: без PNG-библиотек и без
+ * внешних зависимостей. `swap_rb` — источник R8G8B8A8 (Вулкан отдал RGBA),
+ * иначе B8G8R8A8 уже лежит в порядке BMP. */
+static int write_bmp(const char *path, uint32_t w, uint32_t h, const unsigned char *px,
+                     int swap_rb) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    uint32_t row = w * 4, img = row * h;
+    unsigned char hdr[54] = {0};
+    hdr[0] = 'B'; hdr[1] = 'M';
+    uint32_t fsize = 54 + img;
+    memcpy(hdr + 2, &fsize, 4);
+    uint32_t off = 54;
+    memcpy(hdr + 10, &off, 4);
+    uint32_t ih = 40;
+    memcpy(hdr + 14, &ih, 4);
+    memcpy(hdr + 18, &w, 4);
+    memcpy(hdr + 22, &h, 4);
+    uint16_t planes = 1, bpp = 32;
+    memcpy(hdr + 26, &planes, 2);
+    memcpy(hdr + 28, &bpp, 2);
+    memcpy(hdr + 34, &img, 4);
+    int okw = fwrite(hdr, 1, sizeof hdr, f) == sizeof hdr;
+    /* BMP хранит строки СНИЗУ вверх, а образ — сверху вниз. */
+    for (uint32_t y = 0; okw && y < h; y++) {
+        const unsigned char *s = px + (size_t)(h - 1 - y) * row;
+        if (!swap_rb) {
+            okw = fwrite(s, 1, row, f) == row;
+        } else {
+            for (uint32_t x = 0; x < w && okw; x++) {
+                unsigned char p[4] = {s[x * 4 + 2], s[x * 4 + 1], s[x * 4 + 0], s[x * 4 + 3]};
+                okw = fwrite(p, 1, 4, f) == 4;
+            }
+        }
+    }
+    fclose(f);
+    return okw;
+}
+
 void vf_view_end(vf_view *v) {
     if (!v->recording) return;
     int slot = v->fif;
     draw_perf_overlay(v);
+    /* Подписи — ПОСЛЕ панели: обе стороны пишут в свои области буфера, но
+     * порядок фиксирован, чтобы панель никогда не легла поверх подписи. */
+    draw_box_labels(v);
     vkCmdEndRenderPass(v->cmd);
+    /* СНИМОК: копия образа ДО показа. Render pass оставил образ в
+     * PRESENT_SRC_KHR — переводим в TRANSFER_SRC и обратно: показ с чужим
+     * layout'ом валидатор запрещает. */
+    int shot_now = v->shot_path[0] && !v->shot_done && v->shot_wait == v->shot_frame;
+    if (shot_now) {
+        VkDeviceSize bytes = (VkDeviceSize)v->extent.width * v->extent.height * 4;
+        if (v->shot_buf == VK_NULL_HANDLE || v->shot_bytes != bytes) {
+            if (v->shot_buf) {
+                vkUnmapMemory(v->dev, v->shot_mem);
+                vkDestroyBuffer(v->dev, v->shot_buf, NULL);
+                vkFreeMemory(v->dev, v->shot_mem, NULL);
+                v->shot_buf = VK_NULL_HANDLE;
+            }
+            if (!make_buffer(v, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &v->shot_buf,
+                             &v->shot_mem,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                v->shot_path[0] = '\0'; /* не смогли — молча не снимаем */
+            } else {
+                vkMapMemory(v->dev, v->shot_mem, 0, VK_WHOLE_SIZE, 0, &v->shot_ptr);
+                v->shot_bytes = bytes;
+            }
+        }
+        if (v->shot_buf != VK_NULL_HANDLE) {
+            VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = v->sc_img[v->cur_img];
+            b.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(v->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+            VkBufferImageCopy r = {0};
+            r.imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = (VkExtent3D){v->extent.width, v->extent.height, 1};
+            vkCmdCopyImageToBuffer(v->cmd, v->sc_img[v->cur_img],
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, v->shot_buf, 1, &r);
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            b.dstAccessMask = 0;
+            vkCmdPipelineBarrier(v->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+        }
+    }
+    v->shot_wait++;
     if (v->ts_ok) {
         vkCmdWriteTimestamp(v->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, v->fq[slot], 1);
         vkCmdCopyQueryPoolResults(v->cmd, v->fq[slot], 0, 2, v->fts[slot], 0,
@@ -2612,6 +2843,26 @@ void vf_view_end(vf_view *v) {
      * проверяет, что после последнего размера картинка РИСУЕТСЯ, а не висит
      * чёрной (кадр собран, отправлен и отдан композитору). */
     if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) v->frames_presented++;
+    if (shot_now && v->shot_buf != VK_NULL_HANDLE && v->shot_ptr) {
+        /* Ждём исполнения кадра и пишем файл: путь отладочный (один раз за
+         * прогон), поэтому лишнее ожидание здесь допустимо, зато снимок —
+         * ровно тот кадр, который попросили, без гонки с развёрткой. */
+        vkQueueWaitIdle(v->queue);
+        int rgba = 0;
+        switch (v->sc_fmt) {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_SRGB:
+            rgba = 1;
+            break;
+        default:
+            break;
+        }
+        int wrote = write_bmp(v->shot_path, v->extent.width, v->extent.height,
+                              (const unsigned char *)v->shot_ptr, rgba);
+        fprintf(stderr, "[view] снимок %s: %ux%u · %s\n", v->shot_path,
+                v->extent.width, v->extent.height, wrote ? "записан" : "ОШИБКА записи");
+        v->shot_done = 1;
+    }
     /* Простой GPU между кадрами: начало этого кадра минус конец прошлого
      * (один и тот же домен часов — обе метки пишет одна очередь). Больше нуля
      * — GPU ждал CPU или развёртку; ноль — очередь была занята. */
