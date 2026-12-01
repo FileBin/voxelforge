@@ -26,7 +26,7 @@ layout(std430, set = 0, binding = 3) buffer BodiesOut { Body bout[]; };
 const float RELAX = 0.85;
 /* Параметры ограниченного bias'а (см. ниже). Допуск совпадает с позиционным
  * проходом: то, что он и так выталкивает, скорость не трогает. */
-const float BIAS_SLOP = 0.003;   /* м */
+const float BIAS_SLOP = 0.0005;  /* м — тот же допуск, что SLOP в depenetrate */
 const float BIAS_BETA = 0.2;     /* доля избытка за такт */
 const float BIAS_VMAX = 0.1;     /* м/с — потолок скорости выталкивания */
 

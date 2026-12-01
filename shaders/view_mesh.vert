@@ -28,7 +28,10 @@ layout(std430, set = 0, binding = 1) readonly buffer Bodies { vec4 b[]; } bodies
 layout(location = 0) out vec3 vN;
 layout(location = 1) out vec3 vW;
 
-const int STRIDE = 9;
+/* 10 vec4 (160 Б): с диагональным тензором `inv_i_body` запись выросла с 9.
+ * Зашитая 9 читала у тела N позу и кватернион тела N−1 — меши скакали между
+ * соседними позициями при любом движении. */
+const int STRIDE = 10;
 
 vec3 qrot(vec4 q, vec3 v) {
     vec3 u = q.yzw;

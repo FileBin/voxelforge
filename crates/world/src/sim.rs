@@ -358,6 +358,170 @@ struct Push {
     prm2: [f32; 4],
 }
 
+/// Сколько примитивов статической геометрии влезает в буфер. Пол и четыре
+/// стенки — пять; потолок с запасом под коробки и второе статическое тело.
+/// Память: 64 × 112 Б = 7 КБ, не зависит от числа тел.
+pub const MAX_STATIC_PRIMS: usize = 64;
+
+/// Байт на примитив статики (`struct SdfPrim` в `common.glsl`: 7 vec4).
+const STATIC_PRIM_BYTES: usize = 112;
+
+/// Заголовок буфера статики: uvec4 = (примитивов, статических тел, 0, 0).
+/// Счётчик живёт ЗДЕСЬ, а не в push-константах: `vf_step.push` в C — ровно
+/// 96 байт (6 vec4), и седьмой vec4 сломал бы раскладку `VfStep`.
+const STATIC_HDR_BYTES: usize = 16;
+
+/// ВИД ПРИМИТИВА — тот же `PRIM_*`, что в `common.glsl`.
+pub const PRIM_PLANE: i32 = 0;
+/// Повёрнутая коробка: центр, полуразмеры, кватернион.
+pub const PRIM_BOX: i32 = 1;
+
+/// ПРИМИТИВ СТАТИЧЕСКОЙ ГЕОМЕТРИИ (мир, метры).
+///
+/// Статика — такие же тела мира, только неподвижные: у них нет ни массы, ни
+/// тетов, ни запечённого поля, ПОЛЕ СЧИТАЕТСЯ ФОРМУЛОЙ. У плоскости нет
+/// узлов — значит нет и «дна», на которое тело может провалиться между ними;
+/// у коробки считается точное расстояние до повёрнутого параллелепипеда.
+#[derive(Clone, Copy, Debug)]
+pub enum StaticShape {
+    /// Полупространство: `f(p) = dot(p, n) − offset`, `n` — ЕДИНИЧНАЯ
+    /// нормаль ИЗ ТВЁРДОГО ТЕЛА В МИР (у пола +Y), `offset` — координата
+    /// плоскости вдоль неё (`dot(p, n) = offset` на плоскости).
+    Plane { n: [f32; 3], offset: f32 },
+    /// Коробка (центр, полуразмеры в её системе, поворот w,x,y,z).
+    Box {
+        center: [f32; 3],
+        half: [f32; 3],
+        quat: [f32; 4],
+    },
+}
+
+/// Статическое тело: список примитивов, объединённых по минимуму (SDF-union).
+#[derive(Clone, Debug, Default)]
+pub struct StaticBody {
+    pub prims: Vec<StaticShape>,
+}
+
+/// СТАТИЧЕСКАЯ ГЕОМЕТРИЯ МИРА: список статических тел (у каждого — свой
+/// список примитивов). Контакт с ней считает `static_emit.comp`: каналов
+/// столько, сколько примитивов, а не пять захардкоженных.
+///
+/// Почему отдельный список, а не записи в буфере тел: динамическое тело в
+/// шейдерах — это масса, теты, запечённое поле и место в широкой фазе пар.
+/// Статике из этого не нужно ничего, кроме поля, а лишний слот в буфере тел
+/// тянул бы за собой пары, меши, сон и статистику.
+#[derive(Clone, Debug, Default)]
+pub struct StaticScene {
+    pub bodies: Vec<StaticBody>,
+}
+
+impl StaticScene {
+    /// ЯЩИК МИРА: пол и четыре стенки — ровно та геометрия, которую раньше
+    /// держали захардкоженные каналы `static_emit` (`pc.lo`/`pc.hi`).
+    ///
+    /// Потолка нет намеренно: тело, улетевшее вверх, уходит за границу мира и
+    /// выбраковывается хостом (`Despawn::Bounds`), а не отбивается потолком.
+    pub fn world_box(lo: [f32; 3], hi: [f32; 3], floor_y: f32) -> Self {
+        Self {
+            bodies: vec![StaticBody {
+                prims: vec![
+                    StaticShape::Plane { n: [0.0, 1.0, 0.0], offset: floor_y },
+                    StaticShape::Plane { n: [1.0, 0.0, 0.0], offset: lo[0] },
+                    StaticShape::Plane { n: [-1.0, 0.0, 0.0], offset: -hi[0] },
+                    StaticShape::Plane { n: [0.0, 0.0, 1.0], offset: lo[2] },
+                    StaticShape::Plane { n: [0.0, 0.0, -1.0], offset: -hi[2] },
+                ],
+            }],
+        }
+    }
+
+    /// Сколько примитивов всего (то, что уходит в `pc.prm3.x`).
+    pub fn prim_count(&self) -> usize {
+        self.bodies.iter().map(|b| b.prims.len()).sum()
+    }
+
+    /// Раскладка в буфер устройства — ровно `struct SdfPrim` из `common.glsl`.
+    fn to_gpu(&self) -> Vec<StaticPrimGpu> {
+        let mut out = Vec::with_capacity(self.prim_count());
+        for (bi, body) in self.bodies.iter().enumerate() {
+            for (pi, p) in body.prims.iter().enumerate() {
+                let mut g = StaticPrimGpu::default();
+                g.ids = [0, bi as i32, pi as i32, 0];
+                match *p {
+                    StaticShape::Plane { n, offset } => {
+                        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+                        g.ids[0] = PRIM_PLANE;
+                        g.n_off = [n[0] / l, n[1] / l, n[2] / l, offset / l];
+                    }
+                    StaticShape::Box { center, half, quat } => {
+                        g.ids[0] = PRIM_BOX;
+                        g.center = [center[0], center[1], center[2], 0.0];
+                        g.hs = [half[0], half[1], half[2], 0.0];
+                        g.quat = quat;
+                        /* Мировой AABB повёрнутой коробки: протяжённость по
+                         * оси k = Σ_j |R_kj|·half_j. По нему шейдер решает,
+                         * считать примитив или нет (расстояние до AABB —
+                         * нижняя граница поля коробки). */
+                        let r = quat_matrix(quat);
+                        let mut ext = [0.0f32; 3];
+                        for k in 0..3 {
+                            ext[k] = (0..3).map(|j| r[k][j].abs() * half[j]).sum();
+                        }
+                        g.aabb_lo = [center[0] - ext[0], center[1] - ext[1], center[2] - ext[2], 1.0];
+                        g.aabb_hi = [center[0] + ext[0], center[1] + ext[1], center[2] + ext[2], 0.0];
+                    }
+                }
+                out.push(g);
+            }
+        }
+        out
+    }
+}
+
+/// Матрица поворота кватерниона (w, x, y, z) — строки: мировые оси в системе
+/// коробки.
+fn quat_matrix(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - z * w),
+            2.0 * (x * z + y * w),
+        ],
+        [
+            2.0 * (x * y + z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - x * w),
+        ],
+        [
+            2.0 * (x * z - y * w),
+            2.0 * (y * z + x * w),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+/// Примитив на устройстве: 7 vec4, 112 Б, без паддингов — `struct SdfPrim`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StaticPrimGpu {
+    /// вид (PRIM_*), индекс статического тела, номер в теле, резерв
+    ids: [i32; 4],
+    /// PLANE: xyz — нормаль, w — смещение
+    n_off: [f32; 4],
+    /// BOX: центр (мир)
+    center: [f32; 4],
+    /// BOX: полуразмеры (система коробки); `half` — зарезервированное слово
+    /// GLSL, поэтому поле называется `hs` и в шейдере.
+    hs: [f32; 4],
+    /// BOX: поворот (w, x, y, z)
+    quat: [f32; 4],
+    /// BOX: мировой габарит, xyz; w — 1 «габарит есть»
+    aabb_lo: [f32; 4],
+    /// BOX: мировой габарит, xyz
+    aabb_hi: [f32; 4],
+}
+
 /// МАРЖА КОНТАКТА ИЗ `VF_MARG_STEPS`: шагов узла на запас. Дефолт — 3.
 ///
 /// Не разбирается значение, нет его или оно неположительно — берём 3: маржа
@@ -1470,6 +1634,9 @@ pub struct GpuSim {
     work: *mut c_void,
     /// Свёртки по каналам: на (тет, канал) — максимум в монотонных битах float
     /// (0 — кандидата нет). Пишется `static_work`, читается `static_tie`.
+    /// ДИСПАТЧИ СНЯТЫ (см. `push_static`): каналы статики теперь по числу
+    /// примитивов, а не 8 фиксированных. Буферы оставлены — память мелочь, а
+    /// PIPE_BUFNS/диагностика не меняются.
     cand: *mut c_void,
     /// Победитель по каналу (тела × каналы): максимум в монотонных битах float.
     static_score: *mut c_void,
@@ -1479,6 +1646,13 @@ pub struct GpuSim {
     static_slots: usize,
     /// Сколько рабочих групп шлёт static_work/static_tie (0 — работы нет).
     work_groups: u32,
+    /// СТАТИЧЕСКАЯ ГЕОМЕТРИЯ (`StaticScene`): примитивы всех статических тел
+    /// подряд, host-visible, фиксированного размера (`MAX_STATIC_PRIMS`).
+    /// Читает `static_emit.comp` (binding 7), число — `pc.prm3.x`.
+    static_prims: *mut c_void,
+    /// Сколько примитивов и статических тел залито (`pc.prm3`).
+    static_nprim: u32,
+    static_nbody: u32,
     /// Счётчики сетки тетов (host-visible, для раскладки и сверки).
     tetcnt: *mut c_void,
     /// Префиксные суммы и курсоры раскладки по ячейкам.
@@ -2592,6 +2766,10 @@ impl GpuSim {
         let cand = mk((pool_tets + WG as usize) * STATIC_CH * 4, false);
         let static_score = mk(static_slots * 4, false);
         let static_win = mk(static_slots * 4, false);
+        /* СТАТИЧЕСКАЯ ГЕОМЕТРИЯ: ЗАГОЛОВОК (uvec4) + примитивы. Размер
+         * фиксирован и не растёт с телами (7 КБ). Host-visible — сцена
+         * заливается при смене. */
+        let static_prims = mk(STATIC_HDR_BYTES + MAX_STATIC_PRIMS * STATIC_PRIM_BYTES, true);
         let pairs = mk(MAX_PAIRS * 8, true);
         let tetcnt = mk(ncells as usize * 4, true);
         let tetstart = mk((ncells as usize + 1) * 4, true);
@@ -3018,6 +3196,11 @@ impl GpuSim {
             static_win,
             static_slots,
             work_groups: 0,
+            static_prims,
+            /* Примитивов ещё нет: их заливает `upload_statics` сразу после
+             * сборки мира (см. `create` ниже). */
+            static_nprim: 0,
+            static_nbody: 0,
             tetcnt,
             tetstart,
             tetcursor,
@@ -3174,6 +3357,12 @@ impl GpuSim {
             frame_submits: 0,
             frame_t0: std::time::Instant::now(),
         };
+        /* СТАТИКА СЦЕНЫ: пол и стенки — примитивы, залитые ДО первого кадра.
+         * Раньше эту геометрию держали константы `pc.lo`/`pc.hi` в
+         * `static_emit.comp`; теперь это данные, и `Live::set_statics`
+         * может их заменить (коробка, второе тело). */
+        let mut me = me;
+        me.upload_statics(&StaticScene::world_box(params.lo, params.hi, 0.0));
         /* Начальная публикация — ДО первого кадра: иначе кадру нечего читать
          * (см. `publish_initial`). VF_BANK_OLD=1 — прежнее поведение целиком,
          * вместе с холодным стартом: флаг остаётся для сверки «до/после». */
@@ -3321,40 +3510,22 @@ impl GpuSim {
         self.perf.maybe_print(std::time::Instant::now());
     }
 
-    /// Контакты со статикой: четыре прохода по списку РАБОТЫ (тетам), а не
-    /// один диспатч по телам. Раньше invocation на тело обходила все его теты
-    /// последовательно — на плите это десятки тысяч вершин одним потоком, и
-    /// стадия съедала ~80 % такта при одной занятой рабочей группе.
+    /// КОНТАКТЫ СО СТАТИКОЙ — ОДИН ДИСПАТЧ НА ТЕЛО.
     ///
-    /// Все четыре шага помечены стадией `P_STATIC`, поэтому таблица
-    /// F3/VF_PERF=1 показывает их одной строкой `static_contacts` — числа
-    /// остаются сравнимыми со старой схемой.
+    /// Раньше их было четыре: сброс свёрток (`static_contacts`), свёртка по
+    /// тетам (`static_work`), выбор победителя по 8 фиксированным каналам
+    /// (`static_tie`) и выброс (`static_emit`). Каналов больше нет: их число
+    /// задаёт СПИСОК ПРИМИТИВОВ статики (`pc.prm3.x`), а опора ищется по телу
+    /// целиком (`body_low` в `static_emit.comp`) — в том числе по вершинам
+    /// тетов, поэтому свёртка по тетам больше ничего не добавляет.
+    ///
+    /// Числа: раньше стадия читала ВЕСЬ тетовый пул дважды (work + tie) и
+    /// стоила тем дороже, чем крупнее тела; теперь — одна инвокация на тело,
+    /// и теты читаются только у тел, чей габарит дотягивается до примитива.
     fn push_static(&self, steps: &mut Vec<Step>, a: *mut c_void, push: Push, g_body: u32) {
-        steps.push(Step {
-            indirect: None,
-            pipe: P_STATIC, /* проход 0 — сброс свёрток (см. static_contacts.comp) */
-            bufs: vec![self.static_score, self.static_win],
-            push,
-            groups: [(self.static_slots as u32) / WG, 1, 1],
-        });
-        let g_work = self.work_groups;
-        if g_work == 0 {
-            return; /* тетов нет — и контактов со статикой нет */
+        if self.static_nprim == 0 {
+            return; /* статики нет — и контактов с ней нет */
         }
-        steps.push(Step {
-            indirect: None,
-            pipe: P_STATWORK,
-            bufs: vec![a, self.tets, self.span, self.work, self.cand, self.static_score],
-            push,
-            groups: [g_work, 1, 1],
-        });
-        steps.push(Step {
-            indirect: None,
-            pipe: P_STATTIE,
-            bufs: vec![self.span, self.work, self.cand, self.static_score, self.static_win],
-            push,
-            groups: [g_work, 1, 1],
-        });
         steps.push(Step {
             indirect: None,
             pipe: P_STATEMIT,
@@ -3362,19 +3533,77 @@ impl GpuSim {
                 a,
                 self.tets,
                 self.span,
-                self.static_win,
                 self.list,
                 self.lcount,
-                /* Поле тела: по нему считается ГЛУБИНА контакта со статикой
-                 * (тет — только разметка занятости, поверхность — изополе).
-                 * Без этого шар r=0.14 садился на пол по оболочке тетов
-                 * (±0.105) и «тонул» на 3.5 см — см. шапку static_emit.comp. */
+                /* Поле тела: по нему считается ГЛУБИНА контакта (теты —
+                 * для опоры по вершинам, поле — для проекции на поверхность). */
                 self.sdf_desc,
                 self.sdf_vals,
+                /* Статика: пол, стенки, коробки — примитивами (`SdfPrim`). */
+                self.static_prims,
             ],
             push,
             groups: [g_body, 1, 1],
         });
+    }
+
+    /// ЗАЛИТЬ СТАТИЧЕСКУЮ ГЕОМЕТРИЮ (`StaticScene`: пол, стенки, коробки).
+    ///
+    /// Пол и стенки мира ставит сам `create` из `Params` (`world_box`), поэтому
+    /// обычный запуск ничего не зовёт. Метод нужен тем, кто хочет ДРУГУЮ
+    /// статику (коробка, второе тело с другим трением) — путь тот же.
+    pub fn upload_statics(&mut self, scene: &StaticScene) {
+        let prims = scene.to_gpu();
+        let n = prims.len().min(MAX_STATIC_PRIMS);
+        if prims.len() > MAX_STATIC_PRIMS {
+            eprintln!(
+                "статика: {} примитивов не влезает в {MAX_STATIC_PRIMS} — лишние пропущены",
+                prims.len()
+            );
+        }
+        let mut data = vec![StaticPrimGpu::default(); MAX_STATIC_PRIMS];
+        data[..n].copy_from_slice(&prims[..n]);
+        /* Заголовок + примитивы одной записью: шейдер читает счётчик из
+         * буфера (`hdr.x`), а не из push-констант. */
+        let mut blob = Vec::with_capacity(STATIC_HDR_BYTES + MAX_STATIC_PRIMS * STATIC_PRIM_BYTES);
+        for v in [n as u32, scene.bodies.len() as u32, 0, 0] {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        for g in &data {
+            /* порядок и раскладка — ровно `struct SdfPrim` (7 vec4, 112 Б) */
+            for v in g.ids {
+                blob.extend_from_slice(&v.to_le_bytes());
+            }
+            for f in [&g.n_off, &g.center, &g.hs, &g.quat, &g.aabb_lo, &g.aabb_hi] {
+                for v in f {
+                    blob.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        debug_assert_eq!(blob.len(), STATIC_HDR_BYTES + MAX_STATIC_PRIMS * STATIC_PRIM_BYTES);
+        blob.truncate(STATIC_HDR_BYTES + MAX_STATIC_PRIMS * STATIC_PRIM_BYTES);
+        blob.resize(STATIC_HDR_BYTES + MAX_STATIC_PRIMS * STATIC_PRIM_BYTES, 0);
+        unsafe {
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.static_prims,
+                    0,
+                    blob.as_ptr() as *const c_void,
+                    blob.len(),
+                ),
+                "upload_statics",
+            );
+        }
+        self.bytes_up += blob.len() as u64;
+        self.static_nprim = n as u32;
+        self.static_nbody = scene.bodies.len() as u32;
+        if std::env::var("VF_STATIC_DEBUG").is_ok() {
+            eprintln!("[static] залито примитивов {n} · тел {}", self.static_nbody);
+            for g in prims.iter().take(8) {
+                eprintln!("[static]   ids {:?} n_off {:?} aabb {:?}..{:?}", g.ids, g.n_off, g.aabb_lo, g.aabb_hi);
+            }
+        }
     }
 
     /// ШАГ ДЕТЕКТОРА НЕЧИСЕЛ (`VF_NAN_TRACE=1`).
@@ -8479,6 +8708,7 @@ impl Drop for GpuSim {
                 self.cand,
                 self.static_score,
                 self.static_win,
+                self.static_prims,
                 self.ccd_claim,
                 self.ccd_dbg,
                 self.nan_rep,
