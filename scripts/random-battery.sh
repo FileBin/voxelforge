@@ -19,6 +19,11 @@ BIN="$ROOT/target/release/voxelforge-live"
 ICD=${VK_ICD_FILENAMES:-/nix/store/nc0hbgkzl5lqjg8rp9inyzb4ix5113v1-mesa-26.3.1/share/vulkan/icd.d/lvp_icd.x86_64.json}
 SPV=${VF_SHADERS:-$(nix build "$ROOT#spirv" --print-out-paths --no-link)}
 
+# Сон прячет дефекты (уснувшее тело не дрожит и не проваливается), поэтому
+# по умолчанию гоняем БЕЗ сна; VF_BATTERY_SLEEP=1 — контрольный прогон со сном.
+NOSLEEP=${VF_BATTERY_SLEEP:+0}; NOSLEEP=${NOSLEEP:-1}
+MODE=$([ "$NOSLEEP" = 1 ] && echo "без сна" || echo "со сном")
+
 [ -x "$BIN" ] || { echo "[random] нет $BIN — собери: cargo build --release --locked --features live"; exit 2; }
 
 work=$(mktemp -d)
@@ -31,10 +36,11 @@ for i in $(seq 1 "$RUNS"); do
     out="$work/run-$i.out"
     VF_SHADERS="$SPV" VK_ICD_FILENAMES="$ICD" \
         VF_RANDOM_SHOTS="$SHOTS" VF_SEED="$seed" VF_POSE_LOG="$log" \
+        VF_NO_SLEEP="$NOSLEEP" \
         bash "$ROOT/scripts/headless-run.sh" "$BIN" "$FRAMES" >"$out" 2>&1
     rc=$?
 
-    line=$(printf 'прогон %d (сид %d): ' "$i" "$seed")
+    line=$(printf 'прогон %d (%s, сид %d): ' "$i" "$MODE" "$seed")
     [ $rc -eq 0 ] || { line+="exit=$rc "; bad=$((bad + 1)); }
 
     if [ -s "$log" ]; then

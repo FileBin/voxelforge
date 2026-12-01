@@ -1349,7 +1349,13 @@ fn main() {
     let mut explicit: Option<std::path::PathBuf> = None;
     let mut max_frames: u64 = 0; // 0 — без ограничения
     let mut tick_arg: Option<f32> = None;
-    let mut sleep_on = true;
+    /* СОН МОЖЕТ ПРЯТАТЬ ДЕФЕКТЫ: уснувшее тело не дрожит и не проваливается.
+     * Поэтому прогоны приёмки обязаны идти с `VF_NO_SLEEP=1` (или --no-sleep),
+     * чтобы «тишина» не была сном. */
+    let mut sleep_on = !matches!(
+        std::env::var("VF_NO_SLEEP").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    );
     // Раскол включён по умолчанию; --no-fracture выключает его для отладки
     // столкновений: с цельной целью видно, останавливает ли контакт снаряд.
     let mut fracture_on = true;
