@@ -80,6 +80,23 @@
               # Electron, и битая запись ломает отрисовку у всего рабочего стола
               # (квады композитора начинают выводиться обрезанными).
               export MESA_SHADER_CACHE_DIR="''${MESA_SHADER_CACHE_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/voxelforge-mesa}"
+              # БЭКЕНД ОКНА — ПО ТОМУ, ЧТО РЕАЛЬНО ЕСТЬ. SDL выбирает драйвер по
+              # переменным окружения и молча не открывает окно, если выбранный
+              # путь недоступен: в песочнице Hermes бывает DISPLAY=:0 без
+              # X-сокета, и тогда SDL лезет в X11 вхолостую. Проверяем сокеты:
+              # сначала Wayland (там окно настоящее), потом X11, иначе — как есть.
+              if [ -z "''${SDL_VIDEODRIVER:-}" ]; then
+                wl="''${WAYLAND_DISPLAY:-}"
+                [ -n "$wl" ] && [ "''${wl#/}" = "$wl" ] && wl="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$wl"
+                if [ -n "''${WAYLAND_DISPLAY:-}" ] && [ -S "$wl" ]; then
+                  export SDL_VIDEODRIVER=wayland
+                else
+                  xs="''${DISPLAY#*:}"; xs="''${xs%%.*}"
+                  if [ -n "''${DISPLAY:-}" ] && [ -S "/tmp/.X11-unix/X$xs" ]; then
+                    export SDL_VIDEODRIVER=x11
+                  fi
+                fi
+              fi
               # Шейдеры принадлежат рапперу: он их и передаёт (и аргументом, и в
               # окружение), так что запуск никогда не зависит от того, что лежит
               # в репозитории или в чужом каталоге сборки.
@@ -89,6 +106,21 @@
               exec ${self.packages.${system}.live}/bin/voxelforge-live \
                 --shaders ${self.packages.${system}.spirv} "$@"
             '' + ''
+            '';
+          };
+
+          # Снимок сцены в окне: nix run .#snapshot -- путь/файл.vfsnap [флаги].
+          # Раппер live сам выставляет Wayland-бэкенд и шейдеры, поэтому здесь
+          # только подстановка --load и проверка аргумента.
+          snapshot = pkgs.writeShellApplication {
+            name = "voxelforge-snapshot";
+            text = ''
+              if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+                echo "использование: nix run .#snapshot -- путь/к/scene.vfsnap [--substeps N] [--iterations N]"
+                [ $# -lt 1 ] && exit 2
+                exit 0
+              fi
+              exec ${live}/bin/voxelforge-live --load "$@"
             '';
           };
 
@@ -183,6 +215,7 @@
           world = { type = "app"; program = "${world}/bin/voxelforge-world"; };
           viewer = { type = "app"; program = "${viewer}/bin/voxelforge-viewer"; };
           live = { type = "app"; program = "${live}/bin/voxelforge-live"; };
+          snapshot = { type = "app"; program = "${snapshot}/bin/voxelforge-snapshot"; };
           validation = { type = "app"; program = "${validation}/bin/voxelforge-live-validation"; };
           headless = { type = "app"; program = "${headless}/bin/voxelforge-headless"; };
           probe = { type = "app"; program = "${probe}/bin/voxelforge-probe"; };
