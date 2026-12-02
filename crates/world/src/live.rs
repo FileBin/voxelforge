@@ -1892,6 +1892,28 @@ impl Live {
             /* Сдвиг коррекции за такт — из отдельного буфера (`depenetrate`
              * копит его по подшагам, `snapshot` обнуляет в начале такта). */
             let dep = self.gpu.read_dep_shift();
+            /* VF_TRACE_BODY=<id>: на тактах [VF_TRACE_FROM, VF_TRACE_TO] —
+             * все контакты тела плюс ЗНАЧЕНИЕ И ГРАДИЕНТ каждой примитивы
+             * статики в точке контакта (CPU-зеркало `prim_value`/`prim_normal`)
+             * и победитель `min`. Только диагностика; без переменной — ноль
+             * работы (contacts не читаются). */
+            let trace = std::env::var("VF_TRACE_BODY")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|_| {
+                    let lo: u64 = std::env::var("VF_TRACE_FROM")
+                        .ok()
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    let hi: u64 = std::env::var("VF_TRACE_TO")
+                        .ok()
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(u64::MAX);
+                    self.ticks >= lo && self.ticks <= hi
+                });
+            let tcons = if trace.is_some() { self.gpu.read_contacts() } else { Vec::new() };
+            let tprims = if trace.is_some() { Some(self.gpu.static_prims_dbg()) } else { None };
+            let tstatic = self.gpu.static_slot_dbg();
             let mut out = String::with_capacity(80 + 96 * self.bodies.len());
             out.push_str(&format!("T {}\n", self.ticks));
             for (i, b) in self.bodies.iter().enumerate() {
@@ -1955,6 +1977,53 @@ impl Live {
                     im, ii, sl,
                     c[0], c[1], c[2],
                 ));
+                /* --- VF_TRACE_BODY: разбор контактов статик-полем (см. выше) --- */
+                if trace == Some(b.id) {
+                    out.push_str(&format!(
+                        "  TR tick{} slot{i} p({:.4},{:.4},{:.4})\n",
+                        self.ticks, p[0], p[1], p[2]
+                    ));
+                    let prims: &[_] = tprims.as_deref().unwrap_or(&[]);
+                    let cons: &[_] = tcons.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                    let probe = |out: &mut String, w: [f32; 3], tag: &str| {
+                        let mut best = (f32::MAX, usize::MAX);
+                        for (k, pr) in prims.iter().enumerate() {
+                            let v = pr.cpu_value(w);
+                            let nn = pr.cpu_normal(w);
+                            if v < best.0 {
+                                best = (v, k);
+                            }
+                            out.push_str(&format!(
+                                "    {tag} k{k} {:<5} v{:9.5} n({:6.2},{:6.2},{:6.2}) | {}\n",
+                                pr.kind_name(), v, nn[0], nn[1], nn[2], pr.describe()
+                            ));
+                        }
+                        out.push_str(&format!(
+                            "    {tag} winner k{} v{:9.5}\n",
+                            best.1, best.0
+                        ));
+                    };
+                    for ct in cons {
+                        let src = if ct.other as usize == tstatic {
+                            "STATIC"
+                        } else if ct.other < 0 {
+                            "old-floor"
+                        } else {
+                            "body"
+                        };
+                        out.push_str(&format!(
+                            "    c: other {:4} [{src:9}] n({:7.4},{:7.4},{:7.4}) pen {:7.3}mm p({:.4},{:.4},{:.4})\n",
+                            ct.other, ct.n[0], ct.n[1], ct.n[2],
+                            ct.pen * 1000.0, ct.p[0], ct.p[1], ct.p[2]
+                        ));
+                        if ct.other as usize == tstatic {
+                            probe(&mut out, ct.p, "at-p");
+                        }
+                    }
+                    if cons.is_empty() {
+                        probe(&mut out, p, "at-c");
+                    }
+                }
             }
             if let Some(f) = self.pose_log.as_mut() {
                 let _ = f.write_all(out.as_bytes());
