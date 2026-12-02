@@ -114,8 +114,8 @@
               # scene.conf из сборки — это «значения для всех». Юзер перекрывает
               # их файлом в текущей папке, в ~/.config/voxelforge/ или одной
               # переменной VF_<КЛЮЧ> (например VF_BULLET_MASS=16).
-              export VF_PHYSICS_CONF_DEFAULT=${./config/physics.conf}
-              export VF_SCENE_CONF_DEFAULT=${./config/scene.conf}
+              export VF_PHYSICS_CONF_DEFAULT=${self.packages.${system}.config}/physics.conf
+              export VF_SCENE_CONF_DEFAULT=${self.packages.${system}.config}/scene.conf
               # Путь контактов НЕ фиксируем: по умолчанию SDF-поля (VF_COLLIDE=sdf),
               # старый тет-путь — VF_COLLIDE=gpu. Пусть решает код, а не обёртка.
               exec ${self.packages.${system}.live}/bin/voxelforge-live \
@@ -300,7 +300,7 @@
             src = ./.;
             filter = path: type:
               let base = baseNameOf (toString path);
-              in !(builtins.elem base [ "target" "result" "demos" ".direnv" ]);
+              in !(builtins.elem base [ "target" "result" "demos" ".direnv" "config" ]);
           };
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [ pkgs.gcc ];
@@ -309,6 +309,15 @@
           buildInputs = [ pkgs.vulkan-headers pkgs.vulkan-loader ];
           meta.mainProgram = "voxelforge";
         };
+
+        /* КОНФИГИ — ОТДЕЛЬНАЯ ДЕРИВАЦИЯ. Правка config/*.conf не меняет
+         * исходники движка (каталог `config` исключён из src выше), поэтому
+         * Nix пересобирает только эту мелочь и раппер, а не весь Rust/C.
+         * Путь стабилен по содержимому: одинаковые файлы — тот же store-путь. */
+        config = pkgs.runCommandLocal "voxelforge-config" { } ''
+          mkdir -p $out
+          cp -r ${./config}/. $out/
+        '';
 
         # Живое окно: тот же движок плюс SDL3-слой и графические конвейеры.
         live = pkgs.rustPlatform.buildRustPackage {
@@ -321,7 +330,7 @@
             src = ./.; 
             filter = path: type:
               let base = baseNameOf (toString path);
-              in !(builtins.elem base [ "target" "result" "demos" ".direnv" ]);
+              in !(builtins.elem base [ "target" "result" "demos" ".direnv" "config" ]);
           };
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "--features" "live" ];
@@ -340,7 +349,7 @@
             src = ./.;
             filter = path: type:
               let base = baseNameOf (toString path);
-              in !(builtins.elem base [ "target" "result" "demos" ".direnv" ]);
+              in !(builtins.elem base [ "target" "result" "demos" ".direnv" "config" ]);
           };
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "voxelforge-refsim" "--examples" ];
