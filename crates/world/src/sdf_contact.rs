@@ -682,6 +682,80 @@ mod tests {
         assert!(!near.is_empty(), "зазор 5 мм должен дать спекулятивный контакт: {:?}",
             cs.iter().map(|c| c.depth).collect::<Vec<_>>());
     }
+
+    /// ИНВАРИАНТ ОРИЕНТАЦИИ НОРМАЛИ — на нём держится `ns = -1.0` в
+    /// `depenetrate.comp`, где множитель ОДИН на все пары (статика включена:
+    /// с тех пор как статика стала обычным телом, отдельного знака для неё
+    /// нет). Если бы у какой-то пары нормаль смотрела не «от тела к
+    /// партнёру», один и тот же `ns` развернул бы выталкивание навстречу паре.
+    ///
+    /// Требуем два факта разом:
+    ///  1. нормаль антисимметрична по порядку пары: `n(B→A) ≈ −n(A→B)`. Значит
+    ///     «кто из пары первый» на знак не влияет — одно выталкивание `−n`
+    ///     разводит ОБА тела сразу, для любого порядка вызова;
+    ///  2. `−n` именно разводит: CPU-оракул `penetration` после сдвига первого
+    ///     тела на `−n·depth` МЕНЬШЕ, чем до сдвига, а после `+n·depth` —
+    ///     БОЛЬШЕ. Перевёрнутая ориентация роняет первый тест вверх, и тест
+    ///     встаёт.
+    #[test]
+    fn minus_n_separates_any_pair_order() {
+        let cases = [
+            ("шар в шар по x", [0.0f32, 0.0, 0.0], [0.35f32, 0.0, 0.0]),
+            ("шар в шар по диагонали", [0.0f32, 0.0, 0.0], [0.3f32, 0.2, 0.0]),
+        ];
+        for (name, ca, cb) in cases {
+            let a = TetBody::ball(ca, 0.3, 0);
+            let b = TetBody::ball(cb, 0.3, 0);
+            let cs = contacts(a.sdf(), a.origin, b.sdf(), b.origin, 16);
+            assert!(!cs.is_empty(), "{name}: перекрытие есть, а контактов нет");
+            let mut ci = 0usize;
+            for (k, c) in cs.iter().enumerate() {
+                if c.depth > cs[ci].depth {
+                    ci = k;
+                }
+            }
+            let c = &cs[ci];
+            assert!(c.depth > 0.05, "{name}: ждали реальное перекрытие, depth {}", c.depth);
+
+            /* 1 — антисимметрия: тот же контакт, пара в обратном порядке. */
+            let rs = contacts(b.sdf(), b.origin, a.sdf(), a.origin, 16);
+            assert!(!rs.is_empty(), "{name}: в обратном порядке контактов нет");
+            let mut ri = 0usize;
+            for (k, x) in rs.iter().enumerate() {
+                if (x.depth - c.depth).abs() < (rs[ri].depth - c.depth).abs() {
+                    ri = k;
+                }
+            }
+            let n = &c.n;
+            let m = &rs[ri].n;
+            let dot = n[0] * m[0] + n[1] * m[1] + n[2] * m[2];
+            assert!(
+                dot < -0.7,
+                "{name}: нормаль не антисимметрична: n·n' = {dot:.3} n={n:?} n'={m:?}"
+            );
+
+            /* 2 — знак выталкивания по CPU-оракулу глубины. */
+            let p0 = penetration(a.sdf(), a.origin, b.sdf(), b.origin);
+            assert!(p0 > 0.05, "{name}: оракул не видит перекрытия: {p0}");
+            let d = c.depth;
+            let mut away = a.origin;
+            let mut into = a.origin;
+            for k in 0..3 {
+                away[k] -= n[k] * d;
+                into[k] += n[k] * d;
+            }
+            let p_away = penetration(a.sdf(), away, b.sdf(), b.origin);
+            let p_into = penetration(a.sdf(), into, b.sdf(), b.origin);
+            assert!(
+                p_away < p0,
+                "{name}: сдвиг на −n углубил ({p_away:.4} ≥ {p0:.4}) — ориентация перевёрнута"
+            );
+            assert!(
+                p_into > p0,
+                "{name}: сдвиг на +n не углубил ({p_into:.4} ≤ {p0:.4}) — ориентация перевёрнута"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
