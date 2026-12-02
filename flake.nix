@@ -109,6 +109,13 @@
               # окружение), так что запуск никогда не зависит от того, что лежит
               # в репозитории или в чужом каталоге сборки.
               export VF_SHADERS=${self.packages.${system}.spirv}
+              # ДЕФОЛТЫ ИЗ РЕПОЗИТОРИЯ: файлы лежат рядом и попадают в замыкание,
+              # поэтому `nix run .#live` откуда угодно берёт physics.conf и
+              # scene.conf из сборки — это «значения для всех». Юзер перекрывает
+              # их файлом в текущей папке, в ~/.config/voxelforge/ или одной
+              # переменной VF_<КЛЮЧ> (например VF_BULLET_MASS=16).
+              export VF_PHYSICS_CONF_DEFAULT=${./physics.conf}
+              export VF_SCENE_CONF_DEFAULT=${./scene.conf}
               # Путь контактов НЕ фиксируем: по умолчанию SDF-поля (VF_COLLIDE=sdf),
               # старый тет-путь — VF_COLLIDE=gpu. Пусть решает код, а не обёртка.
               exec ${self.packages.${system}.live}/bin/voxelforge-live \
@@ -123,7 +130,8 @@
           config = pkgs.writeShellApplication {
             name = "voxelforge-config";
             text = ''
-              exec ${self.packages.${system}.live}/bin/voxelforge-live --print-config "$@"
+              # через раппер live: он подставляет репозиторные physics.conf/scene.conf
+              exec ${live}/bin/voxelforge-live --print-config "$@"
             '';
           };
 

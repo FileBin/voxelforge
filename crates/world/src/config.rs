@@ -228,11 +228,14 @@ fn build() -> Config {
         Some(p) => apply_scene(&p, &mut scene),
         None => (None, 0),
     };
+    /* переменные окружения перекрывают файл: так юзер меняет одно число,
+     * не трогая репозиторный дефолт */
+    let env_keys = apply_env(&mut physics, &mut scene);
 
     let phys_line = match (&physics_path, physics_keys) {
         (Some(p), n) => format!("{} (ключей {n})", p.display()),
         (None, _) => "встроенные значения".to_string(),
-    };
+    } + &if env_keys > 0 { format!(" + {env_keys} из окружения") } else { String::new() };
     let scene_line = match (&scene_path, scene_keys) {
         (Some(p), n) => format!("{} (ключей {n})", p.display()),
         (None, _) => "встроенные значения".to_string(),
@@ -273,7 +276,69 @@ fn find(env: &str, name: &str) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    /* ДЕФОЛТЫ РЕПОЗИТОРИЯ. Раппер `nix run .#live` подставляет сюда файл из
+     * сборки (он лежит в замыкании), поэтому «как у всех» работает и без
+     * локальных файлов — а `./имя` и XDG выше по-прежнему главнее. */
+    let stem = name.trim_end_matches(".conf").to_ascii_uppercase();
+    let key = format!("VF_{stem}_CONF_DEFAULT");
+    if let Some(v) = std::env::var_os(&key) {
+        let p = PathBuf::from(v);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     None
+}
+
+/// Число из окружения: `VF_<КЛЮЧ>` (регистр ключа в верхнем).
+fn env_num<T: std::str::FromStr>(key: &str) -> Option<T> {
+    let name = format!("VF_{}", key.to_ascii_uppercase());
+    std::env::var(name).ok()?.trim().parse::<T>().ok()
+}
+
+/// Перекрытие файла переменными окружения: побеждает всё, кроме `--load` снимка.
+fn apply_env(physics: &mut Physics, scene: &mut Scene) -> usize {
+    let mut n = 0usize;
+    macro_rules! pf {
+        ($key:literal, $field:ident, $ty:ty) => {
+            if let Some(v) = env_num::<$ty>($key) {
+                physics.$field = v;
+                n += 1;
+            }
+        };
+    }
+    pf!("density", density, f64);
+    pf!("gravity", gravity, f32);
+    pf!("beta", beta, f32);
+    pf!("max_push", max_push, f32);
+    pf!("margin", margin, f32);
+    pf!("friction", friction, f32);
+    pf!("ang_damp", ang_damp, f32);
+    pf!("restitution", restitution, f32);
+    pf!("rest_static", rest_static, f32);
+    pf!("fracture_energy", fracture_energy, f32);
+    pf!("min_tets", min_tets, usize);
+    pf!("substeps", substeps, u32);
+    pf!("iterations", iterations, u32);
+    pf!("sleep_speed", sleep_speed, f32);
+    pf!("sleep_time", sleep_time, f32);
+    macro_rules! sf {
+        ($key:literal, $field:ident, $ty:ty) => {
+            if let Some(v) = env_num::<$ty>($key) {
+                scene.$field = v;
+                n += 1;
+            }
+        };
+    }
+    sf!("bullet_mass", bullet_mass, f64);
+    sf!("bullet_radius", bullet_radius, f64);
+    sf!("bullet_speed", bullet_speed, f64);
+    sf!("max_bullets", max_bullets, usize);
+    sf!("cell", cell, f32);
+    sf!("plate_size", plate_size, f64);
+    sf!("random_speed_min", random_speed_min, f64);
+    sf!("random_speed_max", random_speed_max, f64);
+    n
 }
 
 /// Разбор `ключ = значение # комментарий`. Возвращает пары в порядке файла.
