@@ -225,6 +225,11 @@ fn run(split: bool, shaders: &PathBuf, ticks: u32, frames_per_tick: u32) -> Run 
 }
 
 fn main() {
+    if voxelforge_world::config::print_config_requested() {
+        voxelforge_world::config::print_all();
+        return;
+    }
+    voxelforge_world::config::load();
     let mut args = std::env::args().skip(1);
     let ticks: u32 = args.next().and_then(|v| v.parse().ok()).unwrap_or(30);
     let fpt: u32 = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);

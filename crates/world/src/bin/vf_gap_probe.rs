@@ -414,6 +414,11 @@ fn run_pile(a: &[String]) {
 }
 
 fn main() {
+    if voxelforge_world::config::print_config_requested() {
+        voxelforge_world::config::print_all();
+        return;
+    }
+    voxelforge_world::config::load();
     let a: Vec<String> = std::env::args().skip(1).collect();
     if a.len() < 2 {
         eprintln!("usage: vf-gap-probe snap|trace|hold|place ... (см. шапку файла)");

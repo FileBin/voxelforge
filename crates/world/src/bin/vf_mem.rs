@@ -35,6 +35,11 @@ fn env_usize(k: &str, def: usize) -> usize {
 }
 
 fn main() {
+    if voxelforge_world::config::print_config_requested() {
+        voxelforge_world::config::print_all();
+        return;
+    }
+    voxelforge_world::config::load();
     let shaders: PathBuf = match std::env::args().nth(1) {
         Some(p) if p == "--shaders" => PathBuf::from(
             std::env::args().nth(2).expect("--shaders требует каталог со SPIR-V"),

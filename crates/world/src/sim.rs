@@ -363,6 +363,18 @@ struct Push {
     prm2: [f32; 4],
 }
 
+/// Push-константы ДЛЯ ПРОХОДА СНА: `prm2.y` — порог скорости сна (м/с),
+/// `prm2.z` — окно покоя (с). В остальных проходах эти компоненты заняты
+/// (`aabb_force`, режим карты блоков), но проход сна их не читает — поэтому
+/// отдельная копия push, а не новые 16 байт: `VfStep` в C ровно 96 Б.
+fn sleep_push(base: Push) -> Push {
+    let ph = crate::config::physics();
+    let mut p = base;
+    p.prm2[1] = ph.sleep_speed;
+    p.prm2[2] = ph.sleep_time;
+    p
+}
+
 /// Сколько примитивов статической геометрии влезает в буфер. Пол и четыре
 /// стенки — пять; потолок с запасом под коробки и второе статическое тело.
 /// Память: 64 × 112 Б = 7 КБ, не зависит от числа тел.
@@ -3691,8 +3703,14 @@ impl GpuSim {
             ],
             grid: [self.dims[0], self.dims[1], self.dims[2], self.n as i32],
             /* lo.w — порог энергии раскола: отдельного vec4 в push-константах
-             * нет (128 Б — гарантированный минимум), а это поле пустовало. */
-            lo: [p.lo[0], p.lo[1], p.lo[2], FRACTURE_ENERGY],
+             * нет (128 Б — гарантированный минимум), а это поле пустовало.
+             * Число — из `physics.conf: fracture_energy`. */
+            lo: [
+                p.lo[0],
+                p.lo[1],
+                p.lo[2],
+                crate::config::physics().fracture_energy,
+            ],
             /* hi.w — БИТОВЫЕ флаги прохода: 1 — CCD (`ccd.comp`), 2 — диагностика
              * прохода пар (`tet_pairs_flat.comp`). Поле одно, потребители
              * разные, поэтому биты, а не «кто последний записал». */
@@ -4528,7 +4546,7 @@ impl GpuSim {
                 indirect: None,
                 pipe: P_SLEEP,
                 bufs: vec![a],
-                push,
+                push: sleep_push(push),
                 groups: [g_body, 1, 1],
             });
         }
@@ -4816,7 +4834,7 @@ impl GpuSim {
                     indirect: None,
                     pipe: P_SLEEP,
                     bufs: vec![a],
-                    push,
+                    push: sleep_push(push),
                     groups: [g_body, 1, 1],
                 });
             }
