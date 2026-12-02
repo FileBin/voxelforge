@@ -1899,7 +1899,13 @@ impl Live {
              * работы (contacts не читаются). */
             let trace = std::env::var("VF_TRACE_BODY")
                 .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
+                .and_then(|v| {
+                    if v.trim() == "all" {
+                        Some(u64::MAX)
+                    } else {
+                        v.trim().parse::<u64>().ok()
+                    }
+                })
                 .filter(|_| {
                     let lo: u64 = std::env::var("VF_TRACE_FROM")
                         .ok()
@@ -1978,7 +1984,7 @@ impl Live {
                     c[0], c[1], c[2],
                 ));
                 /* --- VF_TRACE_BODY: разбор контактов статик-полем (см. выше) --- */
-                if trace == Some(b.id) {
+                if trace.is_some() && (trace == Some(b.id) || trace == Some(u64::MAX)) {
                     out.push_str(&format!(
                         "  TR tick{} slot{i} p({:.4},{:.4},{:.4})\n",
                         self.ticks, p[0], p[1], p[2]
