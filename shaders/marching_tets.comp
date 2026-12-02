@@ -256,6 +256,8 @@ void main() {
     if (slot >= uint(pc.grid.w)) return;
     SdfDesc d = descs[slot];
     if (!sdf_has_field(d)) return;
+    /* У статик-тела поля СЕТКИ нет — марчить нечего (и значений в пуле нет). */
+    if (sdf_is_prims(d)) return;
     uint base = slot;   /* теперь это НОМЕР СЛОТА: SSBO адресуется slot*SDF_STRIDE */
     ivec3 dm = sdf_dims(d);
     ivec3 flo = d.lo_dims.xyz;

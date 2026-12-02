@@ -84,6 +84,11 @@ layout(std430, set = 0, binding = 9) readonly buffer Regs { vec4 regs[]; };
  * Пишет `sdf_blockmin.comp` на смену геометрии, читает перебор ниже —
  * им пропускается целый блок, когда ни один его узел не может дать контакт. */
 layout(std430, set = 0, binding = 10) readonly buffer BlockMin { float bmin[]; };
+/* СТАТИК-ТЕЛО: список примитивов его поля. Заголовок — uvec4 (x — сколько
+ * примитивов), дальше `SdfPrim` подряд, объединённые по минимуму. Читается
+ * ТОЛЬКО для поля вида `SDF_KIND_PRIMS` (см. `sdf_is_prims`): у сеточных тел
+ * этой ветки нет вовсе — она уходит в `sample_node`/`tex_node`. */
+layout(std430, set = 0, binding = 11) readonly buffer Prims { uvec4 phdr; SdfPrim prims[]; };
 #ifdef VF_FIELD_TEX
 /* Одна текстура (set = 1) на весь мир: дескриптор заводится один раз, поэтому
  * диспатч контакта не переписывает дескрипторы и не платит за это. */
@@ -187,7 +192,65 @@ vec3 qinv_rot(vec4 q, vec3 v) { return qrot(vec4(q.x, -q.yzw), v); }
 ivec3 dims_of(SdfDesc d) { return sdf_dims(d); }
 
 /* Шаг узла для маржи: сетка затравок — по более мелкому полю. */
-float ds_step(SdfDesc da, SdfDesc db) { return min(da.step_pad.x, db.step_pad.x); }
+float grid_step(SdfDesc d) { return sdf_is_prims(d) ? 3.0e38 : d.step_pad.x; }
+float ds_step(SdfDesc da, SdfDesc db) { return min(grid_step(da), grid_step(db)); }
+
+/* ---------- ПОЛЕ СТАТИК-ТЕЛА: АНАЛИТИЧЕСКИЙ МИНИМУМ ПО ПРИМИТИВАМ ----------
+ *
+ * Статик — обычное тело с нулевыми обратными массой и моментом, поэтому
+ * контакт с ним идёт ЭТИМ ЖЕ проходом: отдельного пути статики больше нет.
+ * Отличается он только полем: вместо запечённой сетки — список примитивов
+ * (`SdfPrim`), объединённых по минимуму. Значение определено в ЛЮБОЙ точке
+ * мира, поэтому:
+ *
+ *   * у статики нет «дна» между узлами, на которое тело проваливается (у пола
+ *     нет узлов вовсе);
+ *   * опора берётся с ИЗОПОВЕРХНОСТИ, а не с вершин тетов — именно смешение
+ *     двух источников опоры и давало прыжки тела 596 на 10 см над полом;
+ *   * нормаль объединения — нормаль ТОГО примитива, чья `f_i` минимальна,
+ *     поэтому полупространство давит строго по своей нормали.
+ *
+ * КООРДИНАТЫ УЗЛА СОВПАДАЮТ С МИРОМ: поза статик-тела единичная, shift = 0,
+ * шаг дескриптора 1 м (`GpuSim::write_static`), поэтому `world_to_node` —
+ * тождество, а `* step_pad.x` в местах вызова — умножение на единицу. Так
+ * `node_value`/`sample_node`/`part_box`/`sdf_half_of` работают без правок.
+ */
+float prims_value(vec3 w) {
+    float m = 1e30;
+    uint n = min(phdr.x, 64u);
+    for (uint k = 0u; k < n; k++) m = min(m, prim_value(prims[k], w));
+    return m;
+}
+
+vec3 prims_normal(vec3 w) {
+    float m = 1e30;
+    vec3 nrm = vec3(0.0, 1.0, 0.0);
+    uint n = min(phdr.x, 64u);
+    for (uint k = 0u; k < n; k++) {
+        float v = prim_value(prims[k], w);
+        if (v < m) {
+            m = v;
+            nrm = prim_normal(prims[k], w);
+        }
+    }
+    return nrm;
+}
+
+/* ЗНАЧЕНИЕ И НОРМАЛЬ ОДНИМ ПРОХОДОМ: нормаль — примитива-победителя, а его
+ * номер уже известен из поиска минимума. Отдельные `prims_value` +
+ * `prims_normal` считали бы все примитивы ДВАЖДЫ, а это самый горячий счёт на
+ * узле пары со статикой. */
+void prims_value_normal(vec3 w, out float v, out vec3 nrm) {
+    float m = 1e30;
+    uint best = 0u;
+    uint n = min(phdr.x, 64u);
+    for (uint k = 0u; k < n; k++) {
+        float vv = prim_value(prims[k], w);
+        if (vv < m) { m = vv; best = k; }
+    }
+    v = m;
+    nrm = (n > 0u) ? prim_normal(prims[best], w) : vec3(0.0, 1.0, 0.0);
+}
 
 /* узел (в координатах узлов) → мир */
 vec3 node_to_world(Body bd, SdfDesc d, vec3 n) {
@@ -326,6 +389,9 @@ vec3 tex_grad(uint slot, SdfDesc d, vec3 n) {
 
 /* трилинейная выборка в координатах узлов (абсолютных, с lo) */
 float sample_node(SdfDesc d, uint slot, vec3 n) {
+    /* СТАТИК: интерполяции нет — значение аналитическое в самой точке (координата
+     * узла у такого поля и есть мировая точка, см. `prims_value`). */
+    if (sdf_is_prims(d)) return prims_value(n);
 #ifdef VF_FIELD_TEX
     return tex_node(slot, d, n);
 #else
@@ -363,6 +429,7 @@ float sample_node(SdfDesc d, uint slot, vec3 n) {
  * прежней смесью (полное значение — `texture()`, отсев — SSBO), а гибрид
  * меняет ровно отсев, и меняет его БЕЗ потери точности. */
 float node_value(SdfDesc d, uint slot, vec3 n) {
+    if (sdf_is_prims(d)) return prims_value(n);
 #if defined(VF_FIELD_TEX) && defined(VF_FIELD_TEX_HYBRID)
     return texel_node(slot, d, ivec3(n));
 #else
@@ -372,6 +439,7 @@ float node_value(SdfDesc d, uint slot, vec3 n) {
 
 /* градиент в координатах узлов — нормаль изоповерхности в системе тела */
 vec3 gradient_node(SdfDesc d, uint slot, vec3 p) {
+    if (sdf_is_prims(d)) return prims_normal(p);
     const float h = 0.5;
     float gx = sample_node(d, slot, p + vec3(h, 0, 0)) - sample_node(d, slot, p - vec3(h, 0, 0));
     float gy = sample_node(d, slot, p + vec3(0, h, 0)) - sample_node(d, slot, p - vec3(0, h, 0));
@@ -395,6 +463,7 @@ vec3 gradient_node(SdfDesc d, uint slot, vec3 p) {
  * (h = 0.5): направление и знак проекции совпадают, а значение берётся одной
  * выборкой. */
 void sample_grad(SdfDesc d, uint slot, vec3 n, out float v, out vec3 g) {
+    if (sdf_is_prims(d)) { prims_value_normal(n, v, g); return; }
 #ifdef VF_FIELD_TEX
     v = tex_node(slot, d, n);
     g = tex_grad(slot, d, n);
@@ -443,6 +512,13 @@ vec3 field_grad(SdfDesc d, uint slot, vec3 n) {
 /* `depth` — глубина МАНИФОЛДА (одна на пятно), `depth_pt` — глубина этой
  * точки (её читает позиционная коррекция). */
 void push_contact(uint self, uint other, vec3 p, vec3 n, float depth, float depth_pt) {
+    /* СИЛА К СТАТИКУ НЕ ПРИЛАГАЕТСЯ. Пара симметрична по нормали, но обратная
+     * масса статика нулевая: импульс к нему — «бесконечно малый сдвиг», и
+     * единственный след такого контакта в его списке — деление `inv` в солвере
+     * на число его же контактов. Поэтому статику не пишем ВООБЩЕ (его список
+     * пуст, `lc = 0`, а динамическая сторона делит на своё число, как раньше
+     * на паре со спящим). */
+    if (body_is_static(b[self])) return;
     C c;
     c.meta = ivec4(int(other), 0, 0, 0);
     c.n_pen = vec4(n, depth);
@@ -460,6 +536,7 @@ void push_contact(uint self, uint other, vec3 p, vec3 n, float depth) {
 /* Значение поля в МИРОВОЙ точке, метры. */
 float field_m(SdfDesc d, uint slot, Body bd, vec3 w) {
     if (HIST_ON) g_steps++;   /* счётчик шагов трейсинга для гистограммы */
+    if (sdf_is_prims(d)) return prims_value(w);
     return sample_node(d, slot, world_to_node(bd, d, w)) * d.step_pad.x;
 }
 
@@ -480,6 +557,7 @@ bool in_grid(SdfDesc d, vec3 n) {
 /* Градиент поля в мировой точке — нормаль изоповерхности в мире.
  * За сеткой градиент не считается: там выборка зажата и направление врёт. */
 vec3 grad_m(SdfDesc d, uint slot, Body bd, vec3 w) {
+    if (sdf_is_prims(d)) return prims_normal(w);
     vec3 n = world_to_node(bd, d, w);
     if (!in_grid(d, n)) return vec3(0.0);
     return qrot(bd.quat, gradient_node(d, slot, n));
@@ -513,23 +591,26 @@ void part_box(uint slot, uint part, out vec3 plo, out vec3 phi, out vec3 ctr) {
  * как 0.21. */
 bool surface_along(SdfDesc d, uint slot, Body bd, vec3 p, vec3 dir, out float t) {
     t = 0.0;
+    bool prims = sdf_is_prims(d);
     float f0 = field_m(d, slot, bd, p);
     if (isnan(f0) || isinf(f0)) return false;
-    if (!in_grid(d, world_to_node(bd, d, p))) return false;
+    if (!prims && !in_grid(d, world_to_node(bd, d, p))) return false;
     if (abs(f0) < 1e-5) return true;
-    /* предел хода — диагональ сетки: дальше выборка упирается в край */
+    /* предел хода — диагональ сетки: дальше выборка упирается в край.
+     * У статик-поля сетка = габарит мира в метрах, а значение определено везде. */
     float ext = d.step_pad.x * length(vec3(dims_of(d)));
     float sgn = f0 < 0.0 ? 1.0 : -1.0;
     float tt = 0.0, prev = 0.0, v = f0;
     bool crossed = false;
     for (int it = 0; it < 128; it++) {
         /* шаг — |f| (расстояние до ближайшей поверхности), но не меньше
-         * четверти шага узла: иначе у плоской грани шаг вырождается */
-        float stp = max(abs(v), 0.25 * d.step_pad.x);
+         * четверти шага узла: иначе у плоской грани шаг вырождается.
+         * У аналитического поля шага узла нет — пол минимум 1 мм. */
+        float stp = max(abs(v), prims ? 1e-3 : 0.25 * d.step_pad.x);
         prev = tt;
         tt += sgn * stp;
         if (abs(tt) > ext) return false;
-        if (!in_grid(d, world_to_node(bd, d, p + dir * tt))) return false;
+        if (!prims && !in_grid(d, world_to_node(bd, d, p + dir * tt))) return false;
         v = field_m(d, slot, bd, p + dir * tt);
         if (v * f0 <= 0.0) { crossed = true; break; }
     }
@@ -728,6 +809,13 @@ Best scan(
      * самого чтения карты. */
     ivec3 bds = sdf_block_dims(ds);
     ivec3 bdt = sdf_block_dims(dt);
+    /* СТАТИК-СОСЕД: карты минимумов у его поля нет — сетки нет вовсе. Минимум
+     * по блоку считается АНАЛИТИЧЕСКИ: по 8 углам габарита блока в мире, с
+     * запасом на полудиагональ (поле 1-липшицево, ниже минимума углов больше
+     * чем на полудиагональ оно не опустится). Условие отсева — то же точное
+     * `min_fs + min_ft > marg`, что у карты, поэтому пропуск не отнимает
+     * контакт, но снимает перебор блоков в глубине тела (у пола — 90 % блоков). */
+    bool prims_t = sdf_is_prims(dt) && mb_mode > 0.5;
     /* Запас дешёвого отсева читается ОДИН раз на пару (pc.prm2.w). */
     float rej_steps = pc_reject_steps();
     uint nskip = 0u;
@@ -808,6 +896,54 @@ Best scan(
             }
         }
 
+        /* ОТСЕВ СТАТИК-СОСЕДА ПО ГАБАРИТУ БЛОКА (см. `prims_t`).
+         *
+         * ДВА УСЛОВИЯ:
+         *   1. min_fs > шаг — все узлы блока СНАРУЖИ тела-затравки дальше шага,
+         *      а такой узел не может быть ни «внутри» (нужно fs < 0), ни
+         *      спекулятивным (`|fs| ≤ шаг`). Читается ОДНО слово карты;
+         *   2. min_fs + min_ft > marg — ни один узел блока не в окне запаса.
+         *
+         * ГЛАВНАЯ ЭКОНОМИЯ — ПЕРВОЕ. Без него блоки ПОД полом не отсеивались:
+         * значение поля пола там сильно отрицательное, сумма `min_fs + min_ft`
+         * выходит в минус, и весь объём мира вокруг тела перебирался по узлам
+         * (замер: `sdf_contact` 65 → 40 мс на сцене `столб 8`).
+         */
+        if (!map_on && prims_t) {
+            float st = ds.step_pad.x;
+            /* СНАЧАЛА — ОДНО СЛОВО КАРТЫ: блок вне тела-затравки дальше шага не
+             * может дать ни «внутреннего», ни спекулятивного узла. Это самая
+             * частая причина пропуска (объём вокруг тела), и она бесплатна. */
+            float mn_s = sdf_has_map(ds)
+                ? bmin[mbase_s + (bc.z * bds.y + bc.y) * bds.x + bc.x] * ds.step_pad.x
+                : -1e30;
+            if (mn_s > st) { nskip++; continue; }
+            vec3 bc0 = vec3(1e30), bc1 = vec3(-1e30);
+            for (int c = 0; c < 8; c++) {
+                ivec3 nd = ivec3((c & 1) != 0 ? n1.x : n0.x,
+                                 (c & 2) != 0 ? n1.y : n0.y,
+                                 (c & 4) != 0 ? n1.z : n0.z);
+                vec3 w = node_to_world(Bs, ds, vec3(nd));
+                bc0 = min(bc0, w);
+                bc1 = max(bc1, w);
+            }
+            float mn_t = 1e30;
+            for (int c = 0; c < 8; c++) {
+                vec3 w = vec3((c & 1) != 0 ? bc1.x : bc0.x,
+                              (c & 2) != 0 ? bc1.y : bc0.y,
+                              (c & 4) != 0 ? bc1.z : bc0.z);
+                mn_t = min(mn_t, prims_value(w));
+            }
+            mn_t -= 0.5 * length(bc1 - bc0);   /* 1-липшицевость */
+            /* ОБ ОДНОМ НЕ СТАВШЕМ УСЛОВИИ (на будущее): здесь пробовалось ещё
+             * «вся статика в блоке дальше ШАГА» (`mn_t > шаг`) — по логике
+             * узлов это тоже точный отсев, но на фикстуре `id 596` оно
+             * отнимало опору: тело садилось в пол на 4 см и засыпало там.
+             * Механизм не подтверждён, поэтому условие не включено. */
+            bool no_win = mn_s < 1e29 && mn_s + mn_t > marg;
+            if (no_win) { nskip++; continue; }
+        }
+
         for (int z = n0.z; z <= n1.z; z++) {
         for (int y = n0.y; y <= n1.y; y++) {
         float xlo = float(n0.x);
@@ -871,12 +1007,29 @@ Best scan(
              * |∇|≈1), поэтому запас `K` шагов (VF_REJECT_STEPS, дефолт 2)
              * оставляет место перестраховке: отброшенный узел заведомо вне
              * маржи, и поведение не меняется (см. `pc_reject_steps`). */
-            float ftn = node_value(dt, it, vec3(ivec3(round(nb0)))) * dt.step_pad.x;
-            if (fs + ftn - rej_steps * dt.step_pad.x >= marg) continue;
+            /* ЗАПАС ОТСЕВА — ТОЛЬКО У СЕТОЧНОГО ПАРТНЁРА. У статик-поля
+             * значения аналитические (шаг дескриптора там — единица ГАБАРИТА
+             * МИРА, а не разрешение), и запас `K·шаг` = K метров отбросил бы
+             * ВСЕ узлы: у пола `ftn` ровно 0, и с запасом 2 м ни один узел не
+             * прошёл бы. Запас нужен там, где значение взято в УЗЛЕ, а не в
+             * точке, — то есть только у сетки. */
+            bool pt = sdf_is_prims(dt);
+            /* У статики значение берётся В ТОЧКЕ (не в ближайшем узле): узла
+             * там нет, а округление до метра исказило бы зазор на полметра. */
+            float ftn = pt ? prims_value(nb0)
+                           : node_value(dt, it, vec3(ivec3(round(nb0)))) * dt.step_pad.x;
+            float rej_pad = pt ? 0.0 : rej_steps * dt.step_pad.x;
+            if (fs + ftn - rej_pad >= marg) continue;
             float ft;
             vec3 gtb;
-            sample_grad(dt, it, nb0, ft, gtb);
-            ft *= dt.step_pad.x;
+            if (pt) {
+                /* значение уже точное — берём только нормаль (одним проходом
+                 * с ним, чтобы не считать примитивы дважды) */
+                prims_value_normal(nb0, ft, gtb);
+            } else {
+                sample_grad(dt, it, nb0, ft, gtb);
+                ft *= dt.step_pad.x;
+            }
             float gap0 = fs + ft;
             if (gap0 >= marg) continue;
             vec3 w = node_to_world(Bs, ds, nf);

@@ -64,42 +64,39 @@ void main() {
         vec3 nrm = c.n_pen.xyz;
         float pen = c.n_pen.w;
 
-        vec3 ov = vec3(0.0);
-        vec3 ow = vec3(0.0);
-        float oim = 0.0;
-        vec3 opos = vec3(0.0);
-        Body o;
-        if (j >= 0) {
-            o = bin[j];
-            opos = o.pos_r.xyz;
-            ov = o.vel_m.xyz;
-            ow = o.ang_i.xyz;
-            oim = o.vel_m.w;
-        }
+        /* ПАРТНЁР — ВСЕГДА ТЕЛО, в том числе статик-тело (у него нулевые
+         * обратные масса и момент, поза и скорости — константы). Отдельной
+         * ветки «это пол» больше нет: импульс к статику выходит нулевым сам,
+         * потому что `dv += P·im` при im = 0. */
+        Body o = bin[j];
+        vec3 opos = o.pos_r.xyz;
+        vec3 ov = o.vel_m.xyz;
+        vec3 ow = o.ang_i.xyz;
+        float oim = o.vel_m.w;
 
         /* Плечо — от центра тела до НАСТОЯЩЕЙ точки контакта. */
         vec3 rself = c.point.xyz - me.pos_r.xyz;
         vec3 rother = c.point.xyz - opos;
-        bool is_static = (j < 0);
-        vec3 vrel = is_static
-            ? (v + cross(w, rself))
-            : (ov + cross(ow, rother)) - (v + cross(w, rself));
+        vec3 vrel = (ov + cross(ow, rother)) - (v + cross(w, rself));
         float vn = dot(vrel, nrm);
         /* ЗНАМЕНАТЕЛЬ — ЧЕРЕЗ ТЕНЗОР (см. `ang_inv_mass`). */
-        float wn = im + oim + ang_inv_mass(me, rself, nrm);
-        if (j >= 0) wn += ang_inv_mass(o, rother, nrm);
+        float wn = im + oim + ang_inv_mass(me, rself, nrm)
+                 + ang_inv_mass(o, rother, nrm);
         if (wn <= 0.0) continue;
-        float sgn = is_static ? 1.0 : -1.0;
+        /* ОТНОСИТЕЛЬНАЯ НОРМАЛЬ СМОТРИТ ОТ СЕБЯ К ПАРТНЁРУ: свой импульс —
+         * против неё, у пары это полный импульс на двоих (Jacobi). */
+        float sgn = -1.0;
 
-        uint nj = (j >= 0) ? min(lc[j], uint(CAP)) : 1u;
+        /* Статик своего списка не имеет (`lc = 0`): делим на своё число
+         * контактов, ровно как на паре со спящим. */
+        uint nj = min(lc[j], uint(CAP));
         float inv = 1.0 / float(max(max(n, 1u), max(nj, 1u)));
 
         /* Спекулятивный контакт разрешает сближение ровно на зазор;
          * состоявшийся — чистый кламп (цель 0). Восстановление — от явного e
          * и только от ВХОДЯЩЕЙ скорости (в этом проходе `v` не меняется до
          * конца вызова, поэтому `vn` — входная): `v_n' = −e·v_n`. */
-        float e = me.rest_pad.x;
-        e = max(e, is_static ? pc.prm1.y : o.rest_pad.x);
+        float e = max(me.rest_pad.x, o.rest_pad.x);
         bool bounce = (e > 0.0 && vn < -BOUNCE_MIN);
         float push;
         if (pen < 0.0) {
@@ -125,12 +122,8 @@ void main() {
         tangents(nrm, t1, t2);
         float vt1 = dot(vrel, t1);
         float vt2 = dot(vrel, t2);
-        float w1 = im + oim + ang_inv_mass(me, rself, t1);
-        float w2 = im + oim + ang_inv_mass(me, rself, t2);
-        if (j >= 0) {
-            w1 += ang_inv_mass(o, rother, t1);
-            w2 += ang_inv_mass(o, rother, t2);
-        }
+        float w1 = im + oim + ang_inv_mass(me, rself, t1) + ang_inv_mass(o, rother, t1);
+        float w2 = im + oim + ang_inv_mass(me, rself, t2) + ang_inv_mass(o, rother, t2);
         if (mu > 0.0 && w1 > 0.0 && w2 > 0.0) {
             vec2 lt_new = lt + vec2(-vt1 / w1, -vt2 / w2) * inv * RELAX;
             float cap = mu * ln;

@@ -53,9 +53,9 @@ const float BOUNCE_MIN = 0.4;
  *
  * Состоявшийся контакт (pen ≥ 0) — ЧИСТЫЙ КЛАМП: цель по нормали ровно 0
  * (`vn_target = 0`), импульс только снимает сближение. Никакого отскока по
- * умолчанию: восстановление задаётся явным параметром `e` (`rest_pad.x` тела,
- * `pc.prm1.y` статики) и применяется ОТДЕЛЬНЫМ проходом (`REST_PASS`), один
- * раз на подшаг, по ВХОДЯЩЕЙ скорости. */
+ * умолчанию: восстановление задаётся явным параметром `e` (`rest_pad.x` тела;
+ * у статик-тела там лежит `Params::rest_static`) и применяется ОТДЕЛЬНЫМ
+ * проходом (`REST_PASS`), один раз на подшаг, по ВХОДЯЩЕЙ скорости. */
 
 /* Биты float в int для хранения накопленного импульса в ivec4 контакта.
  * `meta.yzw` больше ничем не заняты (x — партнёр). */
@@ -110,37 +110,30 @@ void main() {
     if (any(isnan(nrm)) || any(isinf(nrm)) || any(isnan(c.point)) || any(isinf(c.point))
         || isnan(pen) || isinf(pen)) return;
 
-    vec3 ov = vec3(0.0);
-    vec3 ow = vec3(0.0);
-    float oim = 0.0;
-    vec3 opos = vec3(0.0);
-    Body o;
-    if (j >= 0) {
-        o = bin[j];
-        opos = o.pos_r.xyz;
-        ov = o.vel_m.xyz;
-        ow = o.ang_i.xyz;
-        oim = o.vel_m.w;
-    }
+    /* ПАРТНЁР — ВСЕГДА ТЕЛО, включая статик: у него нулевые обратные масса и
+     * момент, поэтому импульс к нему нулевой по построению (`dv += P·im`). */
+    Body o = bin[j];
+    vec3 opos = o.pos_r.xyz;
+    vec3 ov = o.vel_m.xyz;
+    vec3 ow = o.ang_i.xyz;
+    float oim = o.vel_m.w;
 
     vec3 rself = c.point.xyz - me.pos_r.xyz;
     vec3 rother = c.point.xyz - opos;
-    bool is_static = (j < 0);
-    vec3 vrel = is_static
-        ? (v + cross(w, rself))
-        : (ov + cross(ow, rother)) - (v + cross(w, rself));
+    vec3 vrel = (ov + cross(ow, rother)) - (v + cross(w, rself));
     float vn = dot(vrel, nrm);
     /* ЗНАМЕНАТЕЛЬ — ЧЕРЕЗ ТЕНЗОР (см. `ang_inv_mass`). */
-    float wn = im + oim + ang_inv_mass(me, rself, nrm);
-    if (j >= 0) wn += ang_inv_mass(o, rother, nrm);
+    float wn = im + oim + ang_inv_mass(me, rself, nrm) + ang_inv_mass(o, rother, nrm);
     if (wn <= 0.0) return;
-    float sgn = is_static ? 1.0 : -1.0;
+    /* Относительная нормаль — от себя к партнёру: свой импульс против неё. */
+    float sgn = -1.0;
 
     /* Сумма по контактам тела не должна перебирать: каждый контакт решается
      * против одного и того же снимка и требует полной коррекции, поэтому
      * делим на число контактов (по большему из двух тел пары, чтобы обе
      * стороны считали одинаково). */
-    uint nj = (j >= 0) ? min(lc[j], uint(CAP)) : 1u;
+    /* У статика списка нет (`lc = 0`) — делим на своё число контактов. */
+    uint nj = min(lc[j], uint(CAP));
     float inv = 1.0 / float(max(max(n, 1u), max(nj, 1u)));
 
     /* ПРОХОД ВОССТАНОВЛЕНИЯ (`REST_PASS`, бит 256): ОДИН раз на подшаг, до
@@ -173,8 +166,7 @@ void main() {
          * `pen >= vn·dt` (оба отрицательные); у касающегося/глубокого
          * (`pen ≥ 0`) оно выполнено всегда. */
         if (pen < vn * dt) return;
-        float e = me.rest_pad.x;
-        e = max(e, is_static ? pc.prm1.y : o.rest_pad.x);
+        float e = max(me.rest_pad.x, o.rest_pad.x);
         if (e <= 0.0 || vn >= -BOUNCE_MIN) return;
         float tgt = -e * vn;
         c.point.w = -(tgt + 1.0);
@@ -216,12 +208,8 @@ void main() {
     tangents(nrm, t1, t2);
     float vt1 = dot(vrel, t1);
     float vt2 = dot(vrel, t2);
-    float w1 = im + oim + ang_inv_mass(me, rself, t1);
-    float w2 = im + oim + ang_inv_mass(me, rself, t2);
-    if (j >= 0) {
-        w1 += ang_inv_mass(o, rother, t1);
-        w2 += ang_inv_mass(o, rother, t2);
-    }
+    float w1 = im + oim + ang_inv_mass(me, rself, t1) + ang_inv_mass(o, rother, t1);
+    float w2 = im + oim + ang_inv_mass(me, rself, t2) + ang_inv_mass(o, rother, t2);
     if (mu > 0.0 && w1 > 0.0 && w2 > 0.0) {
         vec2 lt_new = lt + vec2(-vt1 / w1, -vt2 / w2) * inv * RELAX;
         float cap = mu * ln;

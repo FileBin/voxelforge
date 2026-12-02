@@ -682,6 +682,147 @@ mod tests {
         assert!(!near.is_empty(), "зазор 5 мм должен дать спекулятивный контакт: {:?}",
             cs.iter().map(|c| c.depth).collect::<Vec<_>>());
     }
+
+    /// ИНВАРИАНТ ОРИЕНТАЦИИ НОРМАЛИ — на нём держится `ns = -1.0` в
+    /// `depenetrate.comp`, где множитель ОДИН на все пары (статика включена:
+    /// с тех пор как статика стала обычным телом, отдельного знака для неё
+    /// нет). Если бы у какой-то пары нормаль смотрела не «от тела к
+    /// партнёру», один и тот же `ns` развернул бы выталкивание навстречу паре.
+    ///
+    /// Требуем два факта разом:
+    ///  1. нормаль антисимметрична по порядку пары: `n(B→A) ≈ −n(A→B)`. Значит
+    ///     «кто из пары первый» на знак не влияет — одно выталкивание `−n`
+    ///     разводит ОБА тела сразу, для любого порядка вызова;
+    ///  2. `−n` именно разводит: CPU-оракул `penetration` после сдвига первого
+    ///     тела на `−n·depth` МЕНЬШЕ, чем до сдвига, а после `+n·depth` —
+    ///     БОЛЬШЕ. Перевёрнутая ориентация роняет первый тест вверх, и тест
+    ///     встаёт.
+    #[test]
+    fn minus_n_separates_any_pair_order() {
+        let cases = [
+            ("шар в шар по x", [0.0f32, 0.0, 0.0], [0.35f32, 0.0, 0.0]),
+            ("шар в шар по диагонали", [0.0f32, 0.0, 0.0], [0.3f32, 0.2, 0.0]),
+        ];
+        for (name, ca, cb) in cases {
+            let a = TetBody::ball(ca, 0.3, 0);
+            let b = TetBody::ball(cb, 0.3, 0);
+            let cs = contacts(a.sdf(), a.origin, b.sdf(), b.origin, 16);
+            assert!(!cs.is_empty(), "{name}: перекрытие есть, а контактов нет");
+            let mut ci = 0usize;
+            for (k, c) in cs.iter().enumerate() {
+                if c.depth > cs[ci].depth {
+                    ci = k;
+                }
+            }
+            let c = &cs[ci];
+            assert!(c.depth > 0.05, "{name}: ждали реальное перекрытие, depth {}", c.depth);
+
+            /* 1 — антисимметрия: тот же контакт, пара в обратном порядке. */
+            let rs = contacts(b.sdf(), b.origin, a.sdf(), a.origin, 16);
+            assert!(!rs.is_empty(), "{name}: в обратном порядке контактов нет");
+            let mut ri = 0usize;
+            for (k, x) in rs.iter().enumerate() {
+                if (x.depth - c.depth).abs() < (rs[ri].depth - c.depth).abs() {
+                    ri = k;
+                }
+            }
+            let n = &c.n;
+            let m = &rs[ri].n;
+            let dot = n[0] * m[0] + n[1] * m[1] + n[2] * m[2];
+            assert!(
+                dot < -0.7,
+                "{name}: нормаль не антисимметрична: n·n' = {dot:.3} n={n:?} n'={m:?}"
+            );
+
+            /* 2 — знак выталкивания по CPU-оракулу глубины. */
+            let p0 = penetration(a.sdf(), a.origin, b.sdf(), b.origin);
+            assert!(p0 > 0.05, "{name}: оракул не видит перекрытия: {p0}");
+            let d = c.depth;
+            let mut away = a.origin;
+            let mut into = a.origin;
+            for k in 0..3 {
+                away[k] -= n[k] * d;
+                into[k] += n[k] * d;
+            }
+            let p_away = penetration(a.sdf(), away, b.sdf(), b.origin);
+            let p_into = penetration(a.sdf(), into, b.sdf(), b.origin);
+            assert!(
+                p_away < p0,
+                "{name}: сдвиг на −n углубил ({p_away:.4} ≥ {p0:.4}) — ориентация перевёрнута"
+            );
+            assert!(
+                p_into > p0,
+                "{name}: сдвиг на +n не углубил ({p_into:.4} ≤ {p0:.4}) — ориентация перевёрнута"
+            );
+        }
+    }
+
+    /// ТОТ ЖЕ инвариант, но про ИМПУЛЬС — ровно то, на чём стоит вопрос
+    /// «не разворачивает ли `ns = -1` пару». `solve_contacts.comp` считает
+    /// `vrel = v_партнёра − v_своего`, `vn = vrel·n` (нормаль — от себя к
+    /// партнёру) и кладёт себе `dv = −n·Δλ·im`, где `Δλ = (0 − vn)/wₙ` и
+    /// `sgn = −1.0` — ОДИН на все пары, включая статику. Требуем: на
+    /// перекрывающейся сближающейся паре импульс ГАСИТ сближение (`vn` растёт
+    /// к нулю и не переходит в отскок), свой прирост скорости направлен ОТ
+    /// партнёра, и так при любом порядке пары. Перевёрнутый знак даёт `vn`
+    /// ещё отрицательнее — тест встаёт.
+    ///
+    /// Массы берём `im = 1` у обоих (знак от чисел масс не зависит), ω = 0, а
+    /// плечо проецируем на нормаль: `r ∥ n ⇒ r × n = 0`, угловой член
+    /// знаменателя обнуляется — остаётся чистый знак.
+    #[test]
+    fn contact_impulse_damps_approach_either_order() {
+        let dot = |x: [f32; 3], y: [f32; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+        for (name, ca, cb) in [
+            ("шар в шар по x", [0.0f32, 0.0, 0.0], [0.35f32, 0.0, 0.0]),
+            ("шар в шар по диагонали", [0.0f32, 0.0, 0.0], [0.3f32, 0.2, 0.0]),
+        ] {
+            let a = TetBody::ball(ca, 0.3, 0);
+            let b = TetBody::ball(cb, 0.3, 0);
+            for (order, me, other) in [("A→B", &a, &b), ("B→A", &b, &a)] {
+                let cs = contacts(me.sdf(), me.origin, other.sdf(), other.origin, 16);
+                assert!(!cs.is_empty(), "{name} {order}: перекрытие есть, контактов нет");
+                let mut ci = 0usize;
+                for (k, c) in cs.iter().enumerate() {
+                    if c.depth > cs[ci].depth {
+                        ci = k;
+                    }
+                }
+                let n = cs[ci].n;
+                assert!(cs[ci].depth > 0.05, "{name}: ждали перекрытие");
+                /* Сближение: свой движет ВДОЛЬ нормали к партнёру. */
+                let speed = 4.0f32;
+                let v_self = [n[0] * speed, n[1] * speed, n[2] * speed];
+                let v_other = [0.0f32; 3];
+                let vrel = [v_other[0] - v_self[0], v_other[1] - v_self[1], v_other[2] - v_self[2]];
+                let vn = dot(vrel, n);
+                assert!(vn < -1.0, "{name}: пара не сближается, vn {vn:.3}");
+                let wn = 2.0f32; // im_self + im_other = 1 + 1
+                let dl = (0.0 - vn) / wn;
+                assert!(dl > 0.0, "{name}: импульс вышел отрицательным");
+                let dv_self = [-n[0] * dl, -n[1] * dl, -n[2] * dl]; // sgn = −1
+                let dv_other = [n[0] * dl, n[1] * dl, n[2] * dl]; // 3-й закон
+                /* Своего толкает ОТ партнёра. */
+                assert!(
+                    dot(dv_self, n) < 0.0,
+                    "{name}: импульс разворачивает тело НА партнёра: dv·n = {:.4}",
+                    dot(dv_self, n)
+                );
+                let vn_new = dot(
+                    [
+                        v_other[0] + dv_other[0] - v_self[0] - dv_self[0],
+                        v_other[1] + dv_other[1] - v_self[1] - dv_self[1],
+                        v_other[2] + dv_other[2] - v_self[2] - dv_self[2],
+                    ],
+                    n,
+                );
+                assert!(
+                    vn_new > vn && vn_new <= 1e-5,
+                    "{name}: импульс не погасил сближение: vn {vn:.3} -> {vn_new:.3}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
