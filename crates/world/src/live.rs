@@ -1355,7 +1355,55 @@ impl Live {
             boxes.push([p[0] + lo[0], p[1] + lo[1], p[2] + lo[2], p[0] + hi[0], p[1] + hi[1], p[2] + hi[2]]);
         }
 
-        /* ОСКОЛОК ПРОТИВ ТОГО, ЧТО УЖЕ ЛЕЖИТ. Цикл ниже расталкивает только
+        for _ in 0..8 {
+            let mut moved = false;
+            for a in 0..slots.len() {
+                for b in (a + 1)..slots.len() {
+                    let (ba, bb) = (boxes[a], boxes[b]);
+                    let mut ov = [0.0f64; 3];
+                    let mut ok = true;
+                    for k in 0..3 {
+                        ov[k] = ba[k + 3].min(bb[k + 3]) - ba[k].max(bb[k]);
+                        if ov[k] <= 0.0 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    // расталкиваем по оси наименьшего перекрытия;
+                    // NaN (тело без тетов/с NaN-позой) — пара пропускается
+                    let axis = (0..3)
+                        .filter(|k| ov[*k].is_finite())
+                        .min_by(|x, y| ov[*x].total_cmp(&ov[*y]));
+                    let Some(axis) = axis else { continue };
+                    let step = (0.5 * ov[axis]).min(0.02);
+                    let dir = if self.bodies[slots[a]].pos[axis] <= self.bodies[slots[b]].pos[axis] { -1.0 } else { 1.0 };
+                    for k in 0..2 {
+                        let s = slots[[a, b][k]];
+                        self.bodies[s].pos[axis] += dir * step * if k == 0 { 1.0 } else { -1.0 };
+                        let p = self.bodies[s].pos;
+                        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+                        for t in self.bodies[s].rotated_tets() {
+                            for v in t {
+                                for q in 0..3 {
+                                    lo[q] = lo[q].min(v[q] as f64);
+                                    hi[q] = hi[q].max(v[q] as f64);
+                                }
+                            }
+                        }
+                        boxes[[a, b][k]] = [p[0] + lo[0], p[1] + lo[1], p[2] + lo[2], p[0] + hi[0], p[1] + hi[1], p[2] + hi[2]];
+                    }
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+
+        /* ОСКОЛОК ПРОТИВ ТОГО, ЧТО УЖЕ ЛЕЖИТ. Цикл выше расталкивает только
          * братьев по расколу, но осколок рождается в теле СОСЕДА: плита бьётся
          * о кладку, и новые тела стартуют перекрытыми с теми, что остались на
          * месте. Солвер читает это как глубокий вход и выдаёт потолок
@@ -1366,7 +1414,12 @@ impl Live {
          * со ВСЕМИ живыми телами, а не только с братьями.
          *
          * Двигается ТОЛЬКО новорождённый: сосед уже в равновесии, а толкнуть
-         * его — расшевелить всю кладку, то есть собрать тот же каскад. */
+         * его — расшевелить всю кладку, то есть собрать тот же каскад.
+         *
+         * Порядок важен: этот проход идёт ПОСЛЕДНИМ (после расталкивания
+         * братьев и перед полом), иначе братья, разъезжаясь, возвращают
+         * осколок в соседа и в кладке остаётся перекрывание — замер: одна
+         * пара в 7.7 мм на пять прогонов pile50. */
         let mut cache: Vec<Option<[f64; 6]>> = vec![None; self.bodies.len()];
         for _ in 0..8 {
             let mut moved = false;
@@ -1455,54 +1508,6 @@ impl Live {
                         p[1] + hi[1],
                         p[2] + hi[2],
                     ];
-                    moved = true;
-                }
-            }
-            if !moved {
-                break;
-            }
-        }
-
-        for _ in 0..8 {
-            let mut moved = false;
-            for a in 0..slots.len() {
-                for b in (a + 1)..slots.len() {
-                    let (ba, bb) = (boxes[a], boxes[b]);
-                    let mut ov = [0.0f64; 3];
-                    let mut ok = true;
-                    for k in 0..3 {
-                        ov[k] = ba[k + 3].min(bb[k + 3]) - ba[k].max(bb[k]);
-                        if ov[k] <= 0.0 {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if !ok {
-                        continue;
-                    }
-                    // расталкиваем по оси наименьшего перекрытия;
-                    // NaN (тело без тетов/с NaN-позой) — пара пропускается
-                    let axis = (0..3)
-                        .filter(|k| ov[*k].is_finite())
-                        .min_by(|x, y| ov[*x].total_cmp(&ov[*y]));
-                    let Some(axis) = axis else { continue };
-                    let step = (0.5 * ov[axis]).min(0.02);
-                    let dir = if self.bodies[slots[a]].pos[axis] <= self.bodies[slots[b]].pos[axis] { -1.0 } else { 1.0 };
-                    for k in 0..2 {
-                        let s = slots[[a, b][k]];
-                        self.bodies[s].pos[axis] += dir * step * if k == 0 { 1.0 } else { -1.0 };
-                        let p = self.bodies[s].pos;
-                        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-                        for t in self.bodies[s].rotated_tets() {
-                            for v in t {
-                                for q in 0..3 {
-                                    lo[q] = lo[q].min(v[q] as f64);
-                                    hi[q] = hi[q].max(v[q] as f64);
-                                }
-                            }
-                        }
-                        boxes[[a, b][k]] = [p[0] + lo[0], p[1] + lo[1], p[2] + lo[2], p[0] + hi[0], p[1] + hi[1], p[2] + hi[2]];
-                    }
                     moved = true;
                 }
             }
