@@ -117,6 +117,16 @@
             '';
           };
 
+          # Показать действующие physics.conf/scene.conf и выйти. `--print-config`
+          # обрабатывается ДО создания устройства и окна, поэтому GPU, SPIR-V и
+          # дисплей не нужны.
+          config = pkgs.writeShellApplication {
+            name = "voxelforge-config";
+            text = ''
+              exec ${self.packages.${system}.live}/bin/voxelforge-live --print-config "$@"
+            '';
+          };
+
           # Снимок сцены в окне: nix run .#snapshot -- путь/файл.vfsnap [флаги].
           # Раппер live сам выставляет Wayland-бэкенд и шейдеры, поэтому здесь
           # только подстановка --load и проверка аргумента.
@@ -224,6 +234,7 @@
           viewer = { type = "app"; program = "${viewer}/bin/voxelforge-viewer"; };
           live = { type = "app"; program = "${live}/bin/voxelforge-live"; };
           snapshot = { type = "app"; program = "${snapshot}/bin/voxelforge-snapshot"; };
+          config = { type = "app"; program = "${config}/bin/voxelforge-config"; };
           validation = { type = "app"; program = "${validation}/bin/voxelforge-live-validation"; };
           headless = { type = "app"; program = "${headless}/bin/voxelforge-headless"; };
           probe = { type = "app"; program = "${probe}/bin/voxelforge-probe"; };
