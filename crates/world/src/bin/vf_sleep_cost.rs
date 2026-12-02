@@ -15,8 +15,9 @@
 //!   VF_SLEEP_BODIES=100 VF_SLEEP_TICKS=40 VF_SLEEP_LIMIT=400 \
 //!     ./target/release/vf-sleep-cost
 //!
-//! `VF_WARMUP=1` — прогреть стартовую сцену (`Live::warmup`) до замера, чтобы
-//! «до» и «после» снимались ОДНИМ бинаром на ОДНОЙ сцене.
+//! `VF_SHOT_WARMUP=1` — прогреть стартовую сцену (`Live::warmup`) до замера,
+//! чтобы «до» и «после» снимались ОДНИМ бинаром на ОДНОЙ сцене. Живое окно
+//! греет по умолчанию; `VF_WARMUP` не трогаем — там другая функция.
 //!
 //! Время такта — по стенным часам вокруг `Live::step`: шаг асинхронный, в него
 //! входит ожидание предыдущего submit'а, то есть это честная пропускная
@@ -141,7 +142,7 @@ fn main() {
     let idle_ticks: usize = env("VF_SLEEP_TICKS", 40);
     let settle_limit: u32 = env("VF_SLEEP_LIMIT", 400);
     let warm_ticks: usize = env("VF_START_TICKS", 10);
-    let warm = matches!(std::env::var("VF_WARMUP").as_deref(), Ok("1"));
+    let warm = matches!(std::env::var("VF_SHOT_WARMUP").as_deref(), Ok("1"));
     let dt: f32 = 1.0 / 20.0;
 
     let shaders = find_shaders(None).expect("нет SPIR-V: nix build .#spirv -o shaders/spv-out");
@@ -167,9 +168,9 @@ fn main() {
         live.step(dt, DEFAULT_SUBSTEPS, DEFAULT_ITERATIONS);
     }
     println!(
-        "[cost] старт: живых {}, тактов {}, бодр по статистике {}",
+        "[cost] старт: живых {}, прогревочных тактов {}, бодр по статистике {}",
         live.alive_count(),
-        live.ticks,
+        warm_ticks,
         live.last_awake
     );
     let (s1, t1) = shot_and_tick(&mut live, "ПЕРВЫЙ выстрел (стартовая сцена)");
