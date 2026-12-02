@@ -21,6 +21,7 @@ pub mod sdf_contact;
 pub mod slots;
 pub mod snapshot;
 pub mod collide;
+pub mod config;
 pub mod live;
 pub mod loadlog;
 pub mod memlog;

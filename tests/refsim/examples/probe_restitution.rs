@@ -35,7 +35,7 @@ fn main() {
     let e = std::env::var("VF_RESTITUTION")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.0);
+        .unwrap_or_else(|| voxelforge_world::config::physics().restitution as f64);
 
     let mut w = Live::new(&sh);
     w.set_sleep(false);

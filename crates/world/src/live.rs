@@ -12,13 +12,19 @@ use crate::vfw::Shape;
 /// Ёмкость с запасом: мир перестаёт принимать тела только по-настоящему
 /// (кончился пул тетов / SDF), и об этом он говорит в лог.
 pub const MAX_BODIES: usize = crate::sim::MAX_BODIES_CAP;
-pub const DENSITY: f64 = 420.0;
-pub const MIN_TETS: usize = 20;
+/// ВСТРОЕННЫЕ дефолты (см. `config.rs`): действующие значения приходят из
+/// `physics.conf` / `scene.conf`, а эти константы остаются точкой отсчёта для
+/// тестов и для кода, который собирает `Params` без мира. Менять числа здесь
+/// бессмысленно — мир их больше не читает; крутить надо файл.
+pub const DENSITY: f64 = crate::config::DEFAULT_DENSITY;
+pub const MIN_TETS: usize = crate::config::DEFAULT_MIN_TETS;
 /// Сколько снарядов живёт одновременно; дальше самый старый уходит из мира.
-pub const MAX_BULLETS: usize = 12;
+/// (Действующее число — `scene.conf: max_bullets`.)
+pub const MAX_BULLETS: usize = crate::config::DEFAULT_MAX_BULLETS;
 /// Срок жизни снаряда в тактах (8 с при 20 Гц). Снаряд, который не покинул
 /// ящик и не заснул, всё равно уходит по TTL — иначе слот занят навсегда.
-pub const BULLET_TTL_TICKS: u64 = 160;
+/// Срок — не «свойство мира», а защита от утечки слота, поэтому не в конфиге.
+pub const BULLET_TTL_TICKS: u64 = crate::config::DEFAULT_BULLET_TTL_TICKS;
 /// База ГПСЧ раскалывания (`Lcg`): смещение осколков = `SPLIT_SEED ⊕ cracks`.
 /// Константа вынесена из места вызова, потому что её везёт снимок сцены.
 pub const SPLIT_SEED: u64 = 0xB17E_5EED;
@@ -79,10 +85,12 @@ fn invalid_color() -> bool {
 /// и куча сходится заметно лучше, а широкий проход строится вдвое реже, чем
 /// восемь раз за такт. Поэтому дефолт сдвинут в сторону итераций, а не подшагов.
 /// 120 итераций владелец тоже пробовал: 50 оказалось не хуже и дешевле.
-pub const DEFAULT_SUBSTEPS: u32 = 2;
+/// (Действующие значения — `physics.conf: substeps` / `iterations`; мир берёт
+/// их из конфига, эта константа — встроенный дефолт для проб и тестов.)
+pub const DEFAULT_SUBSTEPS: u32 = crate::config::DEFAULT_SUBSTEPS;
 /// Итераций солвера на подшаг по умолчанию — та же причина: солвер идёт
 /// `substeps × iterations` раз за такт, и это второе слагаемое цены такта.
-pub const DEFAULT_ITERATIONS: u32 = 50;
+pub const DEFAULT_ITERATIONS: u32 = crate::config::DEFAULT_ITERATIONS;
 
 /// Фазы CCD-прохода, микросекунды. Сам CCD теперь считает `ccd.comp` (события
 /// приходят из кольца устройства), но оверлей и пробы (`vf_jitter`,
@@ -1034,29 +1042,44 @@ fn static_scene_for(params: &Params) -> crate::sim::StaticScene {
 /// тел. Нужна и конструктору, и сбросу (R), который раньше создавал новый Live:
 /// теперь девайс один на всё, поэтому сброс только пересобирает состояние.
 fn scene_plate() -> (Params, LiveBody, Vec<GpuBody>) {
-    // Плита сразу лежит на полу: центр на высоте полуразмера, иначе она
-    // падает с 1.2 м и к первому выстрелу оказывается не там, куда целятся.
-    let plate0 = TetBody::cube([0.0, 0.0, 0.0], 8, 1);
+    /* ВСЕ ЧИСЛА СЦЕНЫ — ИЗ `scene.conf`/`physics.conf` (см. `config.rs`):
+     * границы мира, трение, шаг сетки, размер и место плиты, плотность.
+     * Встроенные дефолты совпадают с прежними зашитыми значениями, поэтому
+     * запуск без файлов даёт ТУ ЖЕ сцену. */
+    let sc = crate::config::scene();
+    let ph = crate::config::physics();
+    /* Плита — куб `n` кубических ячеек BCC уровня 1: ребро ячейки 0.14 м,
+     * поэтому `plate_size = 1.12` м — это ровно прежние 8 ячеек. */
+    const PLATE_LEVEL: u8 = 1;
+    let cell_m = (crate::bcc::BASE / (1u32 << PLATE_LEVEL) as f32) as f64;
+    let plate_n = ((sc.plate_size / cell_m).round() as i32).max(2);
+    let plate0 = TetBody::cube([0.0, 0.0, 0.0], plate_n, PLATE_LEVEL);
     let (lo0, hi0) = plate0.bounds();
     let rest_y = 0.5 * (hi0[1] - lo0[1]) + 0.001;
-    let plate = TetBody::cube([0.0, rest_y, 0.0], 8, 1);
+    let (px, pz) = (sc.plate_pos[0] as f32, sc.plate_pos[2] as f32);
+    let plate = TetBody::cube([px, rest_y, pz], plate_n, PLATE_LEVEL);
     let params = Params {
-        lo: [-8.0, 0.0, -8.0],
-        hi: [8.0, 10.0, 8.0],
-        cell: 0.30,
-        friction: 0.45,
-        max_push: 0.55,
-        ..Params::default()
+        gravity: ph.gravity,
+        beta: ph.beta,
+        max_push: ph.max_push,
+        margin: ph.margin,
+        friction: ph.friction,
+        ang_damp: ph.ang_damp,
+        lo: sc.world_lo,
+        hi: sc.world_hi,
+        cell: sc.cell,
+        restitution: ph.restitution,
+        rest_static: ph.rest_static,
     };
 
     let mut body = LiveBody {
         id: 1,
         born: 0,
         crack_after: 0,
-        pos: [0.0, rest_y as f64, 0.0],
+        pos: [px as f64, rest_y as f64, pz as f64],
         quat: [1.0, 0.0, 0.0, 0.0],
         vel: [0.0; 3],
-        mass: DENSITY * plate.volume(),
+        mass: ph.density * plate.volume(),
         radius: 0.5,
         tets: plate.tets.clone(),
         origin: plate.origin,
@@ -1084,8 +1107,11 @@ fn scene_plate() -> (Params, LiveBody, Vec<GpuBody>) {
             lowest_local = lowest_local.min(v[1]);
         }
     }
-    if lowest_local.is_finite() {
+    if lowest_local.is_finite() && sc.plate_pos[1].is_nan() {
         body.pos[1] = (-lowest_local) as f64 + 0.001;
+    } else if sc.plate_pos[1].is_finite() {
+        /* Явная высота из `plate_pos`: ставим ровно туда, как просили. */
+        body.pos[1] = sc.plate_pos[1];
     }
 
     let mut gpu_bodies: Vec<GpuBody> = Vec::with_capacity(MAX_BODIES);
@@ -1143,7 +1169,9 @@ impl Live {
             _ => None,
         };
         let (mut params, mut body, mut gpu_bodies) = scene_plate();
-        /* ВОССТАНОВЛЕНИЕ (restitution) — ЯВНЫЙ параметр, а не следствие bias:
+        /* ЯВНЫЕ ПАРАМЕТРЫ ИЗ `physics.conf` пришли уже в `params` (scene_plate).
+         * Переменные окружения остаются ПОВЕРХ файла — ими удобно гонять A/B
+         * на одном конфиге:
          *   VF_RESTITUTION=0…0.9 — умолчание для тел (0 — неупругий удар);
          *   VF_REST_STATIC=0…0.9  — то же для статики (пол/стены), мимо тел.
          * Параметр кладётся В ПАРАМЕТРЫ ТАКТА; тела при спавне наследуют его,
@@ -1243,9 +1271,9 @@ impl Live {
             params,
             cracks: 0,
             rng_seed: SPLIT_SEED,
-            crack_energy: crate::sim::FRACTURE_ENERGY,
-            substeps: DEFAULT_SUBSTEPS,
-            iterations: DEFAULT_ITERATIONS,
+            crack_energy: crate::config::physics().fracture_energy,
+            substeps: crate::config::physics().substeps,
+            iterations: crate::config::physics().iterations,
             dt: 1.0 / 20.0,
             shards_made: 0,
             shots: 0,
@@ -2564,7 +2592,9 @@ impl Live {
                         }
                     }
                 };
-                if self.bodies[ti].tets.len() < MIN_TETS || self.bodies[ti].kind == Kind::Bullet {
+                if self.bodies[ti].tets.len() < crate::config::physics().min_tets
+                    || self.bodies[ti].kind == Kind::Bullet
+                {
                     continue;
                 }
                 if self.frames < self.bodies[ti].crack_after {
@@ -2619,7 +2649,9 @@ impl Live {
                 (true, true) => continue,
                 (false, false) => i,
             };
-            if self.bodies[ti].kind == Kind::Bullet || self.bodies[ti].tets.len() < MIN_TETS {
+            if self.bodies[ti].kind == Kind::Bullet
+                || self.bodies[ti].tets.len() < crate::config::physics().min_tets
+            {
                 continue;
             }
             if self.frames < self.bodies[ti].crack_after {
@@ -2675,7 +2707,10 @@ impl Live {
             }
             /* Свежий осколок: `crack_after` ставится при рождении, повторная
              * проверка здесь нужна потому, что заявки могли прийти пачкой. */
-            if self.frames < b.crack_after || b.kind == Kind::Bullet || b.tets.len() < MIN_TETS {
+            if self.frames < b.crack_after
+                || b.kind == Kind::Bullet
+                || b.tets.len() < crate::config::physics().min_tets
+            {
                 continue;
             }
             let free = self.free_slots();
@@ -2841,7 +2876,7 @@ impl Live {
                 &fr,
                 &lab,
                 crate::parts::DEFAULT_PAD,
-                MIN_TETS,
+                crate::config::physics().min_tets,
             );
             if seeds.len() < 2 {
                 out.push(fr);
@@ -2932,7 +2967,7 @@ impl Live {
                 pos: [off[0] + tpos[0], off[1] + tpos[1], off[2] + tpos[2]],
                 quat: tq,
                 vel: tvel,
-                mass: DENSITY * fr.volume(),
+                mass: crate::config::physics().density * fr.volume(),
                 radius: 0.2,
                 tets: fr.tets.clone(),
                 origin: fr.origin,
@@ -3041,6 +3076,8 @@ impl Live {
     }
 
     pub fn split(&mut self, ti: usize, point: [f32; 3], energy: f32, max_new: usize) {
+        let min_tets = crate::config::physics().min_tets;
+        let density = crate::config::physics().density;
         /* Поза цели нужна для точки удара и начального положения осколков:
          * берём одно тело с устройства, а не весь буфер. */
         self.sync_body(ti);
@@ -3134,22 +3171,22 @@ impl Live {
          * массой. */
         if std::env::var("VF_DEBUG").is_ok() {
             let n0 = bakes.iter().filter(|b| b.tets.is_empty()).count();
-            let small = bakes.iter().filter(|b| b.tets.len() < MIN_TETS).count();
+            let small = bakes.iter().filter(|b| b.tets.len() < min_tets).count();
             let v: f64 = bakes.iter().map(|b| b.volume as f64).sum();
             println!(
-                "  [bakes] {} частей: без тетов {n0}, < {MIN_TETS} тетов {small}; \
+                "  [bakes] {} частей: без тетов {n0}, < {min_tets} тетов {small}; \
                  Σобъём {v:.4} / родитель {:.4}",
                 bakes.len(),
                 tb.volume()
             );
         }
-        fold_overflow(tb.sdf(), &mut bakes, &mut from_parts, &mut own_label, max_new, MIN_TETS);
+        fold_overflow(tb.sdf(), &mut bakes, &mut from_parts, &mut own_label, max_new, min_tets);
         if std::env::var("VF_DEBUG").is_ok() {
             let n0 = bakes.iter().filter(|b| b.tets.is_empty()).count();
-            let small = bakes.iter().filter(|b| b.tets.len() < MIN_TETS).count();
+            let small = bakes.iter().filter(|b| b.tets.len() < min_tets).count();
             let v: f64 = bakes.iter().map(|b| b.volume as f64).sum();
             println!(
-                "  [bakes] после свёртки {} частей: без тетов {n0}, < {MIN_TETS} {small}; \
+                "  [bakes] после свёртки {} частей: без тетов {n0}, < {min_tets} {small}; \
                  Σобъём {v:.4} / родитель {:.4}",
                 bakes.len(),
                 tb.volume()
@@ -3164,10 +3201,10 @@ impl Live {
          * остаётся живым, объём мира сохраняется. Раньше здесь могло родиться
          * тело с volume = 0 (`mass = 0`): оно не падало, не сталкивалось и
          * висело точкой до деспавна. */
-        if bakes.iter().any(|b| b.tets.len() < MIN_TETS || b.volume <= 0.0) {
+        if bakes.iter().any(|b| b.tets.len() < min_tets || b.volume <= 0.0) {
             if std::env::var("VF_DEBUG").is_ok() {
                 let sz: Vec<usize> = bakes.iter().map(|b| b.tets.len()).collect();
-                println!("  [bakes] раскол отменён: части меньше MIN_TETS {MIN_TETS}: {sz:?}");
+                println!("  [bakes] раскол отменён: части меньше min_tets {min_tets}: {sz:?}");
             }
             return;
         }
@@ -3198,7 +3235,7 @@ impl Live {
         /* Журнал раскола: событие заводится ПОСЛЕ отказов по ёмкости — иначе
          * отменённый раскол считался бы событием. */
         let ev = self.split_log.begin();
-        let mass_total: f64 = bakes.iter().map(|b| DENSITY * b.volume as f64).sum();
+        let mass_total: f64 = bakes.iter().map(|b| density * b.volume as f64).sum();
         let v_rms = (2.0 * 0.20 * energy as f64 / mass_total.max(1e-6))
             .sqrt()
             .min(20.0);
@@ -3225,7 +3262,7 @@ impl Live {
             let w = [off[0] + tpos[0], off[1] + tpos[1], off[2] + tpos[2]];
             let d = [w[0] - point[0] as f64, w[1] - point[1] as f64, w[2] - point[2] as f64];
             let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
-            let m = DENSITY * b.volume as f64;
+            let m = density * b.volume as f64;
             for k in 0..3 {
                 net[k] += m * (d[k] / l) as f64;
             }
@@ -3309,7 +3346,7 @@ impl Live {
                     d[1] / len * speed + tvel[1] * 0.4 - drift[1],
                     d[2] / len * speed + tvel[2] * 0.4 - drift[2],
                 ],
-                mass: DENSITY * b.volume as f64,
+                mass: density * b.volume as f64,
                 radius: 0.2,
                 tets: b.tets.clone(),
                 origin: tb.origin,
@@ -3618,8 +3655,13 @@ impl Live {
 
     /// Выстрел из точки from в направлении dir.
     pub fn shoot(&mut self, from: [f64; 3], dir: [f64; 3], speed: f64) -> bool {
+        /* СНАРЯД — ИЗ `scene.conf`: масса, радиус и пул. Скорость приходит
+         * аргументом (у кнопки/скрипта своя), но её дефолт тоже в файле. */
+        let bs = crate::config::scene();
+        let (bullet_mass, bullet_radius, max_bullets) =
+            (bs.bullet_mass, bs.bullet_radius as f32, bs.max_bullets);
         // Пул снарядов: мёртвые записи выбрасываем, а когда живых набралось
-        // MAX_BULLETS — убираем самый старый из мира и забираем его слот.
+        // max_bullets — убираем самый старый из мира и забираем его слот.
         while let Some(&old) = self.bullets.front() {
             let stale = old >= self.bodies.len()
                 || !self.bodies[old].alive
@@ -3630,7 +3672,7 @@ impl Live {
                 break;
             }
         }
-        while self.bullets.len() >= MAX_BULLETS {
+        while self.bullets.len() >= max_bullets {
             match self.bullets.pop_front() {
                 Some(old) => self.despawn(old, Despawn::Evicted),
                 None => break,
@@ -3651,7 +3693,7 @@ impl Live {
         /* Пул тетов: если он исчерпан, тело не создаётся — но об этом честно
          * сообщается, а не «мир молча перестал стрелять». Сначала растим пул
          * под спрос (`tets_in_use + теты снаряда`), отказ — только на потолке. */
-        let ball_tets = TetBody::ball([0.0, 0.0, 0.0], 0.14, 0).tets.len();
+        let ball_tets = TetBody::ball([0.0, 0.0, 0.0], bullet_radius, 0).tets.len();
         let demand = self.tets_in_use() + ball_tets;
         let pool = self.gpu.reserve_pool_tets(demand);
         if !crate::capacity::fits(demand, pool) {
@@ -3668,7 +3710,7 @@ impl Live {
         /* Снаряд — ШАР, заданный SDF (аналитическая сфера, запечённая в узлы).
          * Раньше здесь стоял гранёный куб, и никакая правка ball() до снаряда
          * не доходила — снаружи это и выглядело как угловатый бок с шипом. */
-        let ball = TetBody::ball([0.0, 0.0, 0.0], 0.14, 0);
+        let ball = TetBody::ball([0.0, 0.0, 0.0], bullet_radius, 0);
         let id = self.new_id();
         let mut body = LiveBody {
             id,
@@ -3679,9 +3721,10 @@ impl Live {
             vel: [dir[0] * speed, dir[1] * speed, dir[2] * speed],
             // Снаряд-камень, а не ядро: 90 кг на 26 м/с давали 30 кДж и
             // прошивали плиту, разгоняя осколки до 20 м/с. 8 кг — попадание,
-            // от которого плита колется, но не улетает.
-            mass: 8.0,
-            radius: 0.14,
+            // от которого плита колется, но не улетает. (Число — `bullet_mass`
+            // в `scene.conf`.)
+            mass: bullet_mass,
+            radius: bullet_radius,
             tets: ball.tets.clone(),
             origin: ball.origin,
             level_cap: ball.level_cap,
@@ -3777,7 +3820,7 @@ impl Live {
             pos,
             quat: [1.0, 0.0, 0.0, 0.0],
             vel,
-            mass: DENSITY * tb.volume(),
+            mass: crate::config::physics().density * tb.volume(),
             radius: 0.5,
             tets: tb.tets.clone(),
             origin: tb.origin,
@@ -3841,9 +3884,9 @@ impl Live {
         self.next_id = 1 + (MAX_BODIES as u64);
         self.cracks = 0;
         self.rng_seed = SPLIT_SEED;
-        self.crack_energy = crate::sim::FRACTURE_ENERGY;
-        self.substeps = DEFAULT_SUBSTEPS;
-        self.iterations = DEFAULT_ITERATIONS;
+        self.crack_energy = crate::config::physics().fracture_energy;
+        self.substeps = crate::config::physics().substeps;
+        self.iterations = crate::config::physics().iterations;
         self.dt = 1.0 / 20.0;
         self.shards_made = 0;
         self.shots = 0;
@@ -4267,7 +4310,7 @@ fn solid_inertia_diag(b: &LiveBody) -> [f64; 3] {
         if !(vol > 0.0) {
             continue;
         }
-        let m = DENSITY * vol;
+        let m = crate::config::physics().density * vol;
         let cen = [
             0.25 * (a[0] + bb[0] + c[0] + d[0]),
             0.25 * (a[1] + bb[1] + c[1] + d[1]),
@@ -4306,7 +4349,7 @@ fn solid_inertia_diag(b: &LiveBody) -> [f64; 3] {
             p[0][1] + p[1][1] + p[2][1] + p[3][1],
             p[0][2] + p[1][2] + p[2][2] + p[3][2],
         ];
-        let k = DENSITY * vol / 20.0;
+        let k = crate::config::physics().density * vol / 20.0;
         for i in 0..3 {
             for j in 0..3 {
                 let mut acc = ss[i] * ss[j];

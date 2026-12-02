@@ -20,6 +20,11 @@ use voxelforge_world::live::Live;
 use voxelforge_world::sim::find_shaders;
 
 fn main() {
+    if voxelforge_world::config::print_config_requested() {
+        voxelforge_world::config::print_all();
+        return;
+    }
+    voxelforge_world::config::load();
     let ticks: u32 = std::env::var("VF_BENCH_TICKS")
         .ok()
         .and_then(|v| v.parse().ok())

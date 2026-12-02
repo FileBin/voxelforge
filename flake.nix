@@ -109,11 +109,29 @@
               # окружение), так что запуск никогда не зависит от того, что лежит
               # в репозитории или в чужом каталоге сборки.
               export VF_SHADERS=${self.packages.${system}.spirv}
+              # ДЕФОЛТЫ ИЗ РЕПОЗИТОРИЯ: файлы лежат рядом и попадают в замыкание,
+              # поэтому `nix run .#live` откуда угодно берёт physics.conf и
+              # scene.conf из сборки — это «значения для всех». Юзер перекрывает
+              # их файлом в текущей папке, в ~/.config/voxelforge/ или одной
+              # переменной VF_<КЛЮЧ> (например VF_BULLET_MASS=16).
+              export VF_PHYSICS_CONF_DEFAULT=${self.packages.${system}.config}/physics.conf
+              export VF_SCENE_CONF_DEFAULT=${self.packages.${system}.config}/scene.conf
               # Путь контактов НЕ фиксируем: по умолчанию SDF-поля (VF_COLLIDE=sdf),
               # старый тет-путь — VF_COLLIDE=gpu. Пусть решает код, а не обёртка.
               exec ${self.packages.${system}.live}/bin/voxelforge-live \
                 --shaders ${self.packages.${system}.spirv} "$@"
             '' + ''
+            '';
+          };
+
+          # Показать действующие physics.conf/scene.conf и выйти. `--print-config`
+          # обрабатывается ДО создания устройства и окна, поэтому GPU, SPIR-V и
+          # дисплей не нужны.
+          config = pkgs.writeShellApplication {
+            name = "voxelforge-config";
+            text = ''
+              # через раппер live: он подставляет репозиторные physics.conf/scene.conf
+              exec ${live}/bin/voxelforge-live --print-config "$@"
             '';
           };
 
@@ -224,6 +242,7 @@
           viewer = { type = "app"; program = "${viewer}/bin/voxelforge-viewer"; };
           live = { type = "app"; program = "${live}/bin/voxelforge-live"; };
           snapshot = { type = "app"; program = "${snapshot}/bin/voxelforge-snapshot"; };
+          config = { type = "app"; program = "${config}/bin/voxelforge-config"; };
           validation = { type = "app"; program = "${validation}/bin/voxelforge-live-validation"; };
           headless = { type = "app"; program = "${headless}/bin/voxelforge-headless"; };
           probe = { type = "app"; program = "${probe}/bin/voxelforge-probe"; };
@@ -281,7 +300,7 @@
             src = ./.;
             filter = path: type:
               let base = baseNameOf (toString path);
-              in !(builtins.elem base [ "target" "result" "demos" ".direnv" ]);
+              in !(builtins.elem base [ "target" "result" "demos" ".direnv" "config" ]);
           };
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [ pkgs.gcc ];
@@ -290,6 +309,15 @@
           buildInputs = [ pkgs.vulkan-headers pkgs.vulkan-loader ];
           meta.mainProgram = "voxelforge";
         };
+
+        /* КОНФИГИ — ОТДЕЛЬНАЯ ДЕРИВАЦИЯ. Правка config/*.conf не меняет
+         * исходники движка (каталог `config` исключён из src выше), поэтому
+         * Nix пересобирает только эту мелочь и раппер, а не весь Rust/C.
+         * Путь стабилен по содержимому: одинаковые файлы — тот же store-путь. */
+        config = pkgs.runCommandLocal "voxelforge-config" { } ''
+          mkdir -p $out
+          cp -r ${./config}/. $out/
+        '';
 
         # Живое окно: тот же движок плюс SDL3-слой и графические конвейеры.
         live = pkgs.rustPlatform.buildRustPackage {
@@ -302,7 +330,7 @@
             src = ./.; 
             filter = path: type:
               let base = baseNameOf (toString path);
-              in !(builtins.elem base [ "target" "result" "demos" ".direnv" ]);
+              in !(builtins.elem base [ "target" "result" "demos" ".direnv" "config" ]);
           };
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "--features" "live" ];
@@ -321,7 +349,7 @@
             src = ./.;
             filter = path: type:
               let base = baseNameOf (toString path);
-              in !(builtins.elem base [ "target" "result" "demos" ".direnv" ]);
+              in !(builtins.elem base [ "target" "result" "demos" ".direnv" "config" ]);
           };
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "voxelforge-refsim" "--examples" ];

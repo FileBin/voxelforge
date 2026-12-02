@@ -7,12 +7,14 @@
  * чуть выше порога, не засыпает никогда, и куча из 5000 шаров на GPU
  * «дышала» вместо того, чтобы встать. Смещение за 0.5 с — тот же критерий,
  * что у эталона, поэтому время сна совпадает с точностью до кадра.
+ *
+ * ПОРОГ И ОКНО — из `physics.conf` (`sleep_speed`, `sleep_time`): хост кладёт
+ * их в push-константы ОДНОГО этого прохода (`prm2.y`, `prm2.z`, см.
+ * `sleep_push` в sim.rs). Встроенные 0.05 м/с и 0.5 с дают прежнее поведение
+ * бит в бит: те же числа, то же произведение.
  */
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) buffer Bodies { Body b[]; };
-
-const float SLEEP_LINEAR = 0.05;   /* м/с — масштаб порога */
-const float SLEEP_TIME = 0.5;      /* с — окно покоя      */
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -20,13 +22,19 @@ void main() {
     Body x = b[i];
     if (x.misc.y > 0.5) return;
 
+    /* prm2.y — масштаб порога (м/с), prm2.z — окно покоя (с). Ноль в любом
+     * из них означал бы «спать сразу» — хост такого не присылает (в конфиге
+     * sleep_time > 0 проверяется), но страхуемся дефолтом. */
+    float lin = pc.prm2.y > 0.0 ? pc.prm2.y : 0.05;
+    float win = pc.prm2.z > 0.0 ? pc.prm2.z : 0.5;
+
     float moved = length(x.pos_r.xyz - x.anchor.xyz);
-    if (moved > SLEEP_LINEAR * SLEEP_TIME) {
+    if (moved > lin * win) {
         x.anchor = vec4(x.pos_r.xyz, 0.0);
         x.misc.x = 0.0;
     } else {
         x.misc.x += pc.prm0.x;
-        if (x.misc.x >= SLEEP_TIME) {
+        if (x.misc.x >= win) {
             x.misc.y = 1.0;
             x.misc.z = x.vel_m.w;
             x.misc.w = x.ang_i.w;

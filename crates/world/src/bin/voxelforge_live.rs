@@ -1548,6 +1548,15 @@ fn pairs_note(line: &str) {
 }
 
 fn main() {
+    /* КОНФИГ — ДО ВСЕГО ОСТАЛЬНОГО. `--print-config` печатает оба блока
+     * (значения с единицами и пути файлов) и выходит 0, НЕ создавая устройство
+     * и окно: смотреть конфиг можно без GPU и без SPIR-V. */
+    if std::env::args().any(|a| a == "--print-config") {
+        voxelforge_world::config::print_all();
+        return;
+    }
+    /* Две строки `[config] physics: …` / `[config] scene: …` — один раз. */
+    voxelforge_world::config::load();
     let mut explicit: Option<std::path::PathBuf> = None;
     let mut max_frames: u64 = 0; // 0 — без ограничения
     let mut tick_arg: Option<f32> = None;
@@ -1694,8 +1703,8 @@ fn main() {
             println!("{w}");
         }
     }
-    let substeps_n = substeps_arg.unwrap_or(voxelforge_world::live::DEFAULT_SUBSTEPS);
-    let iterations_n = iterations_arg.unwrap_or(voxelforge_world::live::DEFAULT_ITERATIONS);
+    let substeps_n = substeps_arg.unwrap_or(voxelforge_world::config::physics().substeps);
+    let iterations_n = iterations_arg.unwrap_or(voxelforge_world::config::physics().iterations);
     /* Снимок по номеру кадра для headless: `VF_SNAPSHOT_AT=30` — файл после
      * 30 завершённых тактов (кадр 30 в скриптовом прогоне = 30 тактов). */
     let snapshot_at: Option<u64> = std::env::var("VF_SNAPSHOT_AT")
@@ -1732,7 +1741,10 @@ fn main() {
         for i in 0..random_shots {
             let frame = 10 + (rnd() * (span - 30.0).max(1.0)) as u64;
             let aimed = i % 2 == 0; // ровно половина — в куб
-            let speed = 16.0 + 20.0 * rnd(); // 16…36 м/с
+            let speed = {
+                let sc = voxelforge_world::config::scene();
+                sc.random_speed_min + (sc.random_speed_max - sc.random_speed_min) * rnd()
+            }; // 16…36 м/с по умолчанию (scene.conf)
             let (from, dir) = if aimed {
                 /* точка на сфере вокруг цели: сверху чаще, снизу тоже бывает */
                 let th = rnd() * std::f64::consts::TAU;
@@ -2206,7 +2218,7 @@ fn main() {
                     )
                 }
             };
-            sim.shoot(from, dir, 26.0);
+            sim.shoot(from, dir, voxelforge_world::config::scene().bullet_speed);
         }
 
         // Кадр: физика к этому моменту уже посчитана в своём потоке
