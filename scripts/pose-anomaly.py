@@ -27,11 +27,16 @@
 и часть получает НОВЫЙ id вместе с новым ЦМ (это не телепорт).
 """
 import math
+import os
 import re
 import sys
 
 path = sys.argv[1] if len(sys.argv) > 1 else "/tmp/pose.log"
 dt = float(sys.argv[2]) if len(sys.argv) > 2 else 0.05
+
+# VF_ANOMALY_STRICT=1 — прежняя атрибуция удара (только по скорости самой
+# жертвы). Нужна, чтобы видеть сырые цифры и сверять старое поведение.
+STRICT = bool(os.environ.get("VF_ANOMALY_STRICT"))
 
 line_re = re.compile(
     r"^\s+(\d+) k(\d+) id(\d+) p\(([-+\d.e]+),([-+\d.e]+),([-+\d.e]+)\) "
@@ -46,6 +51,58 @@ line_re = re.compile(
 
 def norm(v):
     return math.sqrt(sum(x * x for x in v))
+
+
+def seg_point(a, b, p):
+    """Расстояние от точки p до отрезка ab (путь соседа за такт)."""
+    ab = [b[k] - a[k] for k in range(3)]
+    ap = [p[k] - a[k] for k in range(3)]
+    len2 = sum(x * x for x in ab)
+    t = 0.0 if len2 == 0 else max(0.0, min(1.0, sum(
+        ap[k] * ab[k] for k in range(3)) / len2))
+    return norm([ap[k] - t * ab[k] for k in range(3)])
+
+
+# Снаряд 15–35 м/с проходит за такт (dt = 0.05) от 0.75 до 1.75 м, поэтому
+# «быстрый сосед вплотную» — неверный признак: в обоих снимках он может быть в
+# полуметре. Признак удара — ПРОЛЁТ: быстрый сосед, чей путь за такт прошёл
+# рядом с жертвой. Медленный сосед так не умеет, поэтому «тряска на контакте»
+# от удара по-прежнему отличается.
+FAST_HIT = 5.0      # м/с
+HIT_R = 0.9         # м — дальше сосед не мог задеть жертву за один такт
+
+
+def swept_hitter(now, was, rid):
+    """id тела, пролетевшего за такт сквозь жертву (или родившегося рядом с
+    ней быстрым). None — быстрого свидетеля нет, раскрутка не ударная."""
+    tgt = now.get(rid)
+    if tgt is None:
+        return None
+    pts = [tgt["p"]]
+    if rid in was:
+        pts.append(was[rid]["p"])
+    for j, o in now.items():
+        if j == rid:
+            continue
+        sp_j = norm(o["v"])
+        pj = was.get(j)
+        if pj is not None:
+            sp_j = max(sp_j, norm(pj["v"]))
+        if sp_j < FAST_HIT:
+            continue
+        path_now = o["p"]
+        if pj is not None and seg_point(pj["p"], path_now,
+                                        pts[0]) < HIT_R:
+            return j
+        if pj is not None and seg_point(pj["p"], path_now,
+                                        pts[-1]) < HIT_R:
+            return j
+        # новорождённый осколок: пути нет, но он уже здесь и быстрый —
+        # это раскол у самой жертвы, её раскрутка честная
+        if pj is None and norm([path_now[k] - tgt["p"][k]
+                                for k in range(3)]) < HIT_R:
+            return j
+    return None
 
 
 ticks = []
@@ -110,6 +167,16 @@ for tick, bodies in ticks:
             va = [(b["v"][k] + pb["v"][k]) * 0.5 for k in range(3)]
             resid = [dp[k] - c[k] - va[k] * dt for k in range(3)]
             allowed = 2.0 * max(sp, sp0) * dt
+            if not STRICT:
+                # Модель ожидает «скорость постоянна весь такт». Это не так:
+                # за такт солвер разгоняет и тормозит тело, и при линейном
+                # изменении скорости ошибка средней оценки равна |Δv|·dt/2.
+                # На сжатом контакте (|c| десятки миллиметров) это 10–20 мм —
+                # ровно тот «resid 32 мм при |v| 0.18», который флагвался
+                # телепортом. Свободный от этой ошибки член остаётся: телепорт
+                # без изменения скорости (|Δv| = 0) ловится как раньше.
+                dv = norm([b["v"][k] - pb["v"][k] for k in range(3)])
+                allowed += dv * dt
             # Спящее тело проход сна обнуляет скорость В КОНЦЕ такта: по логу
             # его шаг не отличить от телепорта. Такие пары считаем PUSH-ом.
             asleep = b.get("sl", 0) or pb.get("sl", 0)
@@ -121,13 +188,24 @@ for tick, bodies in ticks:
             # удар 26–60 м/с честно раскручивает осколок и передаёт ему
             # энергию. Аномалия — когда это происходит у медленного тела
             # (дрожание/раскачка на контакте). Ударные случаи считаем отдельно.
+            #
+            # «Ударный» нельзя судить по скорости ЖЕРТВЫ. Краевой удар даёт
+            # большой момент при малом переносе: раскрутка 20–25 1/с при
+            # |v| 1–1.5 м/с (w·r/v = 2–3) — ровно то окно, которое правило
+            # `|v| < 2` считало дефектом. Замеры: сид 24757 — id 544 (8 кг,
+            # 35.5 м/с) по id 532; сид 16838 — id 527 (17.95 м/с, |w| 146) в
+            # 0.76 м от цели на такте 63 и в 0.28 м на такте 64, скорость
+            # снаряда упала вдвое. Поэтому удар ищем по ПРОЛЕТЯЩЕМУ СОСЕДУ.
+            # Строгость сохраняется: без быстрого соседа рядом раскрутка
+            # по-прежнему аномалия. VF_ANOMALY_STRICT=1 — прежняя версия.
             fast = max(sp, sp0) > 1.0
             if wm - wm0 > 20.0:
-                if max(sp, sp0) < 2.0:
+                if max(sp, sp0) >= 2.0 or (
+                        not STRICT and swept_hitter(bodies, prev, rid)):
+                    impact_w += 1
+                else:
                     jumps.append((wm - wm0, tick, rid, b["slot"], b["kind"],
                                   wm0, wm, sp0, sp))
-                else:
-                    impact_w += 1
             e1, e0 = energy(b), energy(pb)
             if e0 > 1.0 and e1 > e0 * 1.02 + 1e-3 and fast:
                 impact_e += 1
