@@ -924,7 +924,24 @@ vf_status vf_init_for_window(vf_ctx **out) {
         if (i == 0) surface = 1;
         ext[n++] = want[i];
     }
-    if (!surface) return ERR(-10, "vulkan: нет VK_KHR_surface — окно невозможно");
+    if (!surface) {
+        /* Диагноз вместо загадки: чаще всего виноват VK_ICD_FILENAMES —
+         * выставленный для проб программный ICD (lavapipe) не умеет окно,
+         * а битый путь даёт ноль драйверов и ноль расширений. */
+        uint32_t ne = 0;
+        vkEnumerateInstanceExtensionProperties(NULL, &ne, NULL);
+        const char *icd = getenv("VK_ICD_FILENAMES");
+        static char why[512]; /* vf_status.msg — указатель, живёт до конца программы */
+        snprintf(why, sizeof why,
+                 "vulkan: нет VK_KHR_surface — окно невозможно "
+                 "(расширений у загрузчика %u; VK_ICD_FILENAMES=%s; "
+                 "WAYLAND_DISPLAY=%s, DISPLAY=%s). Если переменная задана — "
+                 "уберите её: программный ICD окна не показывает",
+                 ne, icd ? icd : "(не задана)",
+                 getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "(нет)",
+                 getenv("DISPLAY") ? getenv("DISPLAY") : "(нет)");
+        return ERR(-10, why);
+    }
     return vf_init_ext(out, ext, n, 1);
 }
 

@@ -85,6 +85,14 @@
               # путь недоступен: в песочнице Hermes бывает DISPLAY=:0 без
               # X-сокета, и тогда SDL лезет в X11 вхолостую. Проверяем сокеты:
               # сначала Wayland (там окно настоящее), потом X11, иначе — как есть.
+              # ЖИВОЕ ОКНО НЕ МОЖЕТ РАБОТАТЬ НА ПРОГРАММНОМ ICD. Если в оболочке
+              # остался VK_ICD_FILENAMES из прогонов (lavapipe/lvp), драйвер
+              # выбирается программный — расширений поверхности нет, окна нет.
+              # Снимаем его здесь; вернуть можно через VF_KEEP_ICD=1.
+              if [ -n "''${VK_ICD_FILENAMES:-}" ] && [ "''${VF_KEEP_ICD:-0}" != 1 ]; then
+                echo "voxelforge: VK_ICD_FILENAMES=''${VK_ICD_FILENAMES} снят — окну нужен настоящий драйвер (вернуть: VF_KEEP_ICD=1)" >&2
+                unset VK_ICD_FILENAMES
+              fi
               if [ -z "''${SDL_VIDEODRIVER:-}" ]; then
                 wl="''${WAYLAND_DISPLAY:-}"
                 [ -n "$wl" ] && [ "''${wl#/}" = "$wl" ] && wl="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$wl"
