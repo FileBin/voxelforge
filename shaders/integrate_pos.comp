@@ -25,7 +25,6 @@ layout(std430, set = 0, binding = 2) buffer ListCount { uint lc[]; };
 layout(std430, set = 0, binding = 3) buffer Manif { vec4 manif[]; };
 
 const uint MPT = MANIF_PER_BODY;
-const float OTH_GROUND = 512.0;
 
 float fof(int i) { return intBitsToFloat(i); }
 
@@ -65,7 +64,7 @@ void main() {
                 vec3 P = nrm * fof(c.meta.y) + t1 * fof(c.meta.z) + t2 * fof(c.meta.w);
                 vec3 lp = qinv_rot(x.quat, c.point.xyz - x.pos_r.xyz);
                 vec3 jl = qinv_rot(x.quat, P);
-                float oth = (c.meta.x < 0) ? OTH_GROUND : float(c.meta.x);
+                float oth = float(c.meta.x);
                 manif[base + 2u * e] = vec4(lp, oth);
                 manif[base + 2u * e + 1u] = vec4(jl, 1.0);
             } else {
@@ -76,6 +75,8 @@ void main() {
     }
 
     if (x.misc.y > 0.5) return;
+    /* СТАТИК-ТЕЛО неподвижно: поза — данные, а не результат такта. */
+    if (body_is_static(x)) return;
     float dt = pc.prm0.x;
 
     /* ОСТАНОВКА ПОКОЯЩЕГОСЯ ТЕЛА: паразитная скорость меньше REST_STOP_V ГАСИТСЯ.

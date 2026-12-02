@@ -612,6 +612,7 @@ uint gather(Body me, uint i, uint nbody, float half_i, float th_i, out bool thre
     for (uint j = 0u; j < nbody; j++) {
         if (j == i) continue;
         SdfDesc dj = descs[j];
+        if (sdf_is_prims(dj)) continue;
         if (node_count(dj) == 0u) continue;
         float half_j = sdf_half_of(dj);
         float th_j = sdf_thick_of(dj);
@@ -749,6 +750,9 @@ void main() {
 
     if (!(pc.hi.w > 0.5)) return;                 /* VF_CCD=0 */
     SdfDesc di = descs[i];
+    /* СТАТИК — не участник CCD: он не движется, а удар в него ловит обычный
+     * спекулятивный контакт (окно `sdf_contact` включает путь за подшаг). */
+    if (sdf_is_prims(di)) return;
     uint ni = node_count(di);
     if (ni == 0u) return;
     Body me = b[i];

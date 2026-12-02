@@ -44,7 +44,6 @@ layout(std430, set = 0, binding = 2) buffer ListCount { uint lc[]; };
 layout(std430, set = 0, binding = 3) buffer Manif { vec4 manif[]; };
 
 const uint MPT = MANIF_PER_BODY;
-const float OTH_GROUND = 512.0;
 
 int fbits(float f) { return floatBitsToInt(f); }
 
@@ -89,6 +88,10 @@ void main() {
     if (i >= uint(pc.grid.w)) return;
     Body x = b[i];
     if (x.misc.y > 0.5) return;
+    /* СТАТИК-ТЕЛО (и любое тело без обратной массы) скорости не набирает:
+     * гравитация — сила, а делить её на бесконечную массу нечего. Это ЕДИНСТВЕННОЕ
+     * место, где статика отличается от обычного тела по коду. */
+    if (body_is_static(x)) return;
     x.vel_m.y -= pc.prm0.y * pc.prm0.x;
     if (x.ang_i.w > 0.0 && pc.prm0.z > 0.0) {
         x.ang_i.xyz *= max(1.0 - pc.prm0.z * pc.prm0.x, 0.0);
@@ -133,7 +136,7 @@ void main() {
     for (uint k = 0u; k < n; k++) {
         C c = list[i * uint(CAP) + k];
         int j = c.meta.x;
-        float oth = (j < 0) ? OTH_GROUND : float(j);
+        float oth = float(j);
         vec3 lp = qinv_rot(x.quat, c.point.xyz - x.pos_r.xyz);
         float best = MANIF_MATCH * MANIF_MATCH;
         int bi = -1;
@@ -165,13 +168,13 @@ void main() {
         if (match[k] >= 0) continue;
         C c = list[i * uint(CAP) + k];
         int j = c.meta.x;
-        float oth = (j < 0) ? OTH_GROUND : float(j);
+        float oth = float(j);
         /* сколько ещё точек без пары у этого же партнёра */
         uint nc = 0u;
         for (uint q = 0u; q < n; q++) {
             if (match[q] >= 0) continue;
             int jq = list[i * uint(CAP) + q].meta.x;
-            float oq = (jq < 0) ? OTH_GROUND : float(jq);
+            float oq = float(jq);
             if (abs(oq - oth) < 0.5) nc++;
         }
         vec3 sum = vec3(0.0);
@@ -210,13 +213,12 @@ void main() {
     /* ровная доля на точки одного партнёра */
     float LNeq[CAP];
     for (uint k = 0u; k < n; k++) {
-        float oth = (list[i * uint(CAP) + k].meta.x < 0) ? OTH_GROUND
-                                                        : float(list[i * uint(CAP) + k].meta.x);
+        float oth = float(list[i * uint(CAP) + k].meta.x);
         float sum = 0.0;
         uint cnt = 0u;
         for (uint q = 0u; q < n; q++) {
             int jq = list[i * uint(CAP) + q].meta.x;
-            float oq = (jq < 0) ? OTH_GROUND : float(jq);
+            float oq = float(jq);
             if (abs(oq - oth) > 0.5) continue;
             sum += LN[q];
             cnt++;

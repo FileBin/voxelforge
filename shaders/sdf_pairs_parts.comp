@@ -50,6 +50,11 @@ layout(std430, set = 0, binding = 3) readonly buffer PartsT { vec4 ptab[]; };
 layout(std430, set = 0, binding = 4) readonly buffer PartCnt { uint pcnts[]; };
 layout(std430, set = 0, binding = 5) buffer Pairs { uvec2 pairs[]; };
 layout(std430, set = 0, binding = 6) buffer PairCount { uint pcnt[]; };
+/* СТАТИК-ТЕЛО: список примитивов его поля (заголовок + `SdfPrim` подряд).
+ * Нужен ровно для ОДНОГО решения — «есть ли у пары статики узлы»: у поля
+ * статики узлов нет, значение есть в любой точке, поэтому минимум по габариту
+ * части считается аналитически (см. `pair_has_nodes`). */
+layout(std430, set = 0, binding = 7) readonly buffer Prims { uvec4 phdr; SdfPrim prims[]; };
 
 vec3 qrot(vec4 q, vec3 v) {
     vec3 u = q.yzw;
@@ -70,6 +75,14 @@ vec3 world_node(Body bd, SdfDesc d, vec3 w) {
 }
 
 /* ЕСТЬ ЛИ У ПАРЫ УЗЛЫ ВООБЩЕ — см. `pair_has_nodes` ниже (после `part_of`). */
+
+/* МИНИМУМ ПОЛЯ СТАТИК-ТЕЛА (объединение примитивов) в мировой точке. */
+float prims_min_value(vec3 w) {
+    float m = 1e30;
+    uint np = min(phdr.x, 64u);
+    for (uint k = 0u; k < np; k++) m = min(m, prim_value(prims[k], w));
+    return m;
+}
 
 /* Сколько частей у слота (0 в таблице — одна «вся» часть). */
 uint parts_of(uint slot) {
@@ -136,6 +149,33 @@ bool pair_has_nodes(uint i, uint j, uint ida, uint idb) {
     float marg = pc_marg_steps() * ds.step_pad.x
                + length(b[i].vel_m.xyz - b[j].vel_m.xyz) * pc.prm0.x
                + SLACK * ds.step_pad.x;
+
+    /* СТАТИК-СОСЕД: узлов у его поля НЕТ (значение есть в любой точке), поэтому
+     * «есть ли узлы» решается по АНАЛИТИЧЕСКОМУ полю: минимум по 8 углам
+     * габарита части-затравки с запасом на полудиагональ (поле 1-липшицево)
+     * против маржи. Тело, висящее в метре от пола и стен, пары не даёт вовсе —
+     * группа контакта на него не поднимается. */
+    if (sdf_is_prims(dt)) {
+        if (sdf_is_prims(ds)) return true;
+        vec3 wlo = vec3(1e30), whi = vec3(-1e30);
+        for (int k = 0; k < 8; k++) {
+            vec3 nn = vec3((k & 1) != 0 ? phi_s.x : plo_s.x,
+                           (k & 2) != 0 ? phi_s.y : plo_s.y,
+                           (k & 4) != 0 ? phi_s.z : plo_s.z);
+            vec3 w = node_world(Bs, ds, nn);
+            wlo = min(wlo, w);
+            whi = max(whi, w);
+        }
+        float mn = 1e30;
+        for (int k = 0; k < 8; k++) {
+            vec3 w = vec3((k & 1) != 0 ? whi.x : wlo.x,
+                          (k & 2) != 0 ? whi.y : wlo.y,
+                          (k & 4) != 0 ? whi.z : wlo.z);
+            mn = min(mn, prims_min_value(w));
+        }
+        mn -= 0.5 * length(whi - wlo);
+        return mn <= marg;
+    }
 
     /* бокс партнёра в мир — по 8 углам габарита его ЧАСТИ */
     vec3 tlo = vec3(1e30), thi = vec3(-1e30);

@@ -393,6 +393,18 @@ pub const PRIM_PLANE: i32 = 0;
 /// Повёрнутая коробка: центр, полуразмеры, кватернион.
 pub const PRIM_BOX: i32 = 1;
 
+/// ВИД ПОЛЯ СТАТИК-ТЕЛА: `dims2.z` дескриптора (у сеточных полей там флаг
+/// тонкости 0/1, см. `SdfDescGpu`). Значение совпадает с `SDF_KIND_PRIMS`
+/// в `common.glsl`.
+pub const SDF_KIND_PRIMS: i32 = -1;
+
+/// Метка статик-тела в `misc.z`. Настоящая обратная масса там же лежит у
+/// спящего тела (сон её туда копирует), а у статика она нулевая, поэтому
+/// отрицательное число не путается ни с чем. По метке шейдеры отличают
+/// статик ТАМ, ГДЕ НУЛЕВОЙ МАССЫ МАЛО: сон (статик не засыпает) и выброс
+/// контакта в чужой список (сила к статику не прилагается).
+const STATIC_MISC_MARK: f32 = -1.0;
+
 /// ПРИМИТИВ СТАТИЧЕСКОЙ ГЕОМЕТРИИ (мир, метры).
 ///
 /// Статика — такие же тела мира, только неподвижные: у них нет ни массы, ни
@@ -420,13 +432,13 @@ pub struct StaticBody {
 }
 
 /// СТАТИЧЕСКАЯ ГЕОМЕТРИЯ МИРА: список статических тел (у каждого — свой
-/// список примитивов). Контакт с ней считает `static_emit.comp`: каналов
-/// столько, сколько примитивов, а не пять захардкоженных.
+/// список примитивов).
 ///
-/// Почему отдельный список, а не записи в буфере тел: динамическое тело в
-/// шейдерах — это масса, теты, запечённое поле и место в широкой фазе пар.
-/// Статике из этого не нужно ничего, кроме поля, а лишний слот в буфере тел
-/// тянул бы за собой пары, меши, сон и статистику.
+/// ЭТО ОПИСАНИЕ ПОЛЯ СТАТИК-ТЕЛА, а не отдельный список контактов: при заливке
+/// (`upload_statics`) сцена становится ОДНИМ обычным телом в буфере тел —
+/// с нулевыми обратными массой и моментом и полем вида `SDF_KIND_PRIMS`
+/// (минимум по примитивам). Контакты с ним считает тот же `sdf_contact`, что
+/// и пары динамических тел; отдельной стадии статики больше нет.
 #[derive(Clone, Debug, Default)]
 pub struct StaticScene {
     pub bodies: Vec<StaticBody>,
@@ -434,7 +446,7 @@ pub struct StaticScene {
 
 impl StaticScene {
     /// ЯЩИК МИРА: пол и четыре стенки — ровно та геометрия, которую раньше
-    /// держали захардкоженные каналы `static_emit` (`pc.lo`/`pc.hi`).
+    /// держали захардкоженные плоскости `pc.lo`/`pc.hi`.
     ///
     /// Потолка нет намеренно: тело, улетевшее вверх, уходит за границу мира и
     /// выбраковывается хостом (`Despawn::Bounds`), а не отбивается потолком.
@@ -556,11 +568,10 @@ const P_CLEAR: usize = 1;
 const P_COUNT: usize = 2;
 const P_SCAN: usize = 3;
 const P_FILL: usize = 4;
-const P_STATIC: usize = 5;
-const P_BROAD: usize = 6;
-const P_SOLVE: usize = 7;
-const P_SLEEP: usize = 8;
-const P_POS: usize = 9;
+const P_BROAD: usize = 5;
+const P_SOLVE: usize = 6;
+const P_SLEEP: usize = 7;
+const P_POS: usize = 8;
 /// Потолок тетраэдров в пуле. Плотный шар (шаг radius/12) занимает несколько
 /// тысяч тетов, плита сцены — 6144, осколок — ~168. Пул ОБЩИЙ: 1024 тета на
 /// слот ёмкости — это 512 × 1024 = 500 К тетов, т.е. ~80 целых плит или
@@ -568,91 +579,86 @@ const P_POS: usize = 9;
 /// (`Live::tets_in_use`), и при исчерпании спавн честно отказывает в лог.
 /// Память: 512 К × 64 Б = 32 МБ.
 pub const MAX_POOL_TETS: usize = MAX_BODIES_CAP * 1024;
-const P_SOLVE_CONTACTS: usize = 10;
-const P_SOLVE_APPLY: usize = 11;
-const P_SAT: usize = 12;
-const P_DEP: usize = 13;
-const P_SELECT: usize = 14;
-const P_TETKEY: usize = 15;
-const P_TETSCAN: usize = 16;
-const P_TETFILL: usize = 17;
-const P_TETPAIRS: usize = 18;
-const P_IMPACT: usize = 19;
-const P_BODYAABB: usize = 20;
-const P_SNAPSHOT: usize = 21;
-const P_STATS: usize = 22;
-const P_BODYINIT: usize = 23;
-const P_TETBLOCKSUM: usize = 24;
-const P_TETBLOCKPREF: usize = 25;
-const P_TETSCANP: usize = 26;
-const P_TETPAIRSFLAT: usize = 27;
+const P_SOLVE_CONTACTS: usize = 9;
+const P_SOLVE_APPLY: usize = 10;
+const P_SAT: usize = 11;
+const P_DEP: usize = 12;
+const P_SELECT: usize = 13;
+const P_TETKEY: usize = 14;
+const P_TETSCAN: usize = 15;
+const P_TETFILL: usize = 16;
+const P_TETPAIRS: usize = 17;
+const P_IMPACT: usize = 18;
+const P_BODYAABB: usize = 19;
+const P_SNAPSHOT: usize = 20;
+const P_STATS: usize = 21;
+const P_BODYINIT: usize = 22;
+const P_TETBLOCKSUM: usize = 23;
+const P_TETBLOCKPREF: usize = 24;
+const P_TETSCANP: usize = 25;
+const P_TETPAIRSFLAT: usize = 26;
 /// Заполнение сетки SDF аналитическим примитивом на устройстве.
-const P_SDFFILL: usize = 28;
-/// Контакты SDF↔SDF (шаг 2 плана docs/sdf-collisions.md).
-const P_SDFCONTACT: usize = 29;
+const P_SDFFILL: usize = 27;
+/// Контакты SDF↔SDF (шаг 2 плана docs/sdf-collisions.md). Сюда же приходят
+/// контакты со СТАТИКОЙ: она — обычное тело с нулевой обратной массой, и её
+/// поле (`SDF_KIND_PRIMS`) читается тем же проходом. Отдельной стадии статики
+/// больше нет: четыре прохода статики и все ветки «партнёр — пол» удалены
+/// вместе с отделённой от тел статикой.
+const P_SDFCONTACT: usize = 28;
 /// Широкий проход SDF: пары ТЕЛ (не тетов).
-const P_SDFPAIRS: usize = 30;
-/// Контакты со статикой, нарезанные по тетам: свёртка, выбор победителя и
-/// выброс контактов (сброс свёрток — это сам `static_contacts`, проход 0).
-/// Все четыре шага идут под номером стадии `P_STATIC`, поэтому таблица
-/// F3/VF_PERF=1 показывает их одной строкой `static_contacts` — так же, как
-/// в старой схеме с одним диспатчем на тело.
-const P_STATWORK: usize = 31;
-const P_STATTIE: usize = 32;
-const P_STATEMIT: usize = 33;
+const P_SDFPAIRS: usize = 29;
 /// Публикация состояния такта в банк кадра (двойная буферизация).
-const P_PUBLISH: usize = 34;
+const P_PUBLISH: usize = 30;
 /// Кадровый проход по банку: интерполяция позы на тело (аналог вершинной
 /// выборки в окне, но headless — с результатом в буфер).
-const P_FRAMEREAD: usize = 35;
+const P_FRAMEREAD: usize = 31;
 /// Разметка компонент связности поля (`components.comp`): несвязные тела.
-const P_COMPONENTS: usize = 36;
+const P_COMPONENTS: usize = 32;
 /// CCD по SDF на устройстве: зазор вдоль пути, сферный трейсинг, бисекция и
 /// событие касания в кольцо. Позы не покидают GPU.
-const P_CCD: usize = 37;
+const P_CCD: usize = 33;
 /// Запекание поля осколка на устройстве: узел = max(f_родителя, плоскости).
-const P_SHARDFIELD: usize = 38;
+const P_SHARDFIELD: usize = 34;
 /// Марчинг по тетам на устройстве: вершины и индексы сразу в буферы рендера.
-const P_MESH: usize = 39;
+const P_MESH: usize = 35;
 /// ВЫПУКЛОЕ разложение поля (`convex.comp`): части, их центры и габариты.
-const P_CONVEX: usize = 40;
+const P_CONVEX: usize = 36;
 /// Широкий проход SDF по ПАРАМ ЧАСТЕЙ (`sdf_pairs_parts.comp`): отсев по
 /// габаритам частей вместо габаритов тел. VF_CONTACT_PARTS=0 — по телам.
-const P_SDFPAIRSP: usize = 41;
+const P_SDFPAIRSP: usize = 37;
 /// Команда ИНДИРЕКТНОГО диспатча контактов (`sdf_contact_cmd.comp`): пишет
 /// `VkDispatchIndirectCommand` с РЕАЛЬНЫМ числом пар из `sdf_paircnt`.
 /// VF_INDIRECT=0 — откат на прямой диспатч по n·(n−1)/2 групп.
-const P_SDFCMD: usize = 42;
+const P_SDFCMD: usize = 38;
 /// Сборка indirect-команд мешей НА УСТРОЙСТВЕ (`mesh_cmd.comp`): CPU больше не
 /// обходит тела и не заливает 5 слов команды (см. `build_meshes`).
-const P_MESHCMD: usize = 43;
+const P_MESHCMD: usize = 39;
 /// Второй источник пар (`sdf_ccd_pairs.comp`): кандидаты CCD по коридору
 /// ПОДШАГА дописываются в тот же буфер, где лежит результат AABB.
-const P_SDFCCDP: usize = 44;
+const P_SDFCCDP: usize = 40;
 /// Сверка выборки поля (аппаратная линейная фильтрация против ручной): тест
 /// `sdf_tex_parity` — 10 000 точек на форму, max/средняя ошибка.
-const P_TEXPROBE: usize = 45;
+const P_TEXPROBE: usize = 41;
 /// Карта минимумов по блокам 4³ (`sdf_blockmin.comp`): слово на блок поля —
 /// по ней контакт пропускает блоки перебора БЕЗ запаса маржи (точное условие).
-const P_SDFBLOCK: usize = 46;
+const P_SDFBLOCK: usize = 42;
 /// ДЕТЕКТОР НЕЧИСЕЛ (`VF_NAN_TRACE=1`, `nan_scan.comp`): читает буфер тел и
 /// складывает в отчёт первый случай, когда поле позы/скорости стало NaN/inf.
 /// Ставится хостом ПОСЛЕ КАЖДОЙ стадии подшага — так видно, на какой именно
 /// стадии поле впервые испортилось, а не только «испортилось». В обычном
 /// прогоне шагов с этим пайплайном в очереди нет вовсе.
-const P_NANSCAN: usize = 47;
+const P_NANSCAN: usize = 43;
 
 /// Имена пайплайнов в порядке `pipes` — ТОТ ЖЕ порядок, что у `P_*` выше и у
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
 /// стадии в диагностике производительности, поэтому список — единственный
 /// источник правды и для загрузки, и для таблицы.
-pub const PIPE_NAMES: [&str; 48] = [
+pub const PIPE_NAMES: [&str; 44] = [
     "integrate",
     "clear",
     "count",
     "scan",
     "fill",
-    "static_contacts",
     "broad",
     "solve",
     "sleep",
@@ -678,9 +684,6 @@ pub const PIPE_NAMES: [&str; 48] = [
     "sdf_fill",
     "sdf_contact",
     "sdf_pairs",
-    "static_work",
-    "static_tie",
-    "static_emit",
     "publish",
     "frame_read",
     "components",
@@ -697,23 +700,27 @@ pub const PIPE_NAMES: [&str; 48] = [
     "nan_scan",
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
-const PIPE_BUFNS: [u32; 48] = [
+const PIPE_BUFNS: [u32; 44] = [
     /* integrate: + list/lcount/manif — прогрев импульсов контактов */
-    4, 3, 2, 3, 4, 2, 5, 4, 1,
+    4, 3, 2, 3, 4, 5, 4, 1,
     /* integrate_pos: + те же list/lcount/manif (запись итоговых λ в кэш) */
     4, 4, 4,
     7,
     /* depenetrate: + поля тел + буфер сдвига коррекции (binding 4) */
     5, 2, 4, 3, 8, 8, 6, 5, 2, 2, 3,
     2, 2, 4, 9, 1,
-    /* sdf_contact: + таблица областей (sdf_regs) и карта минимумов (sdf_blocks) */
-    11,
-    5, 6, 5,
-    /* static_emit: + sdf_desc/sdf_vals (глубина — с изоповерхности поля) */
-    8, 2, 2,
+    /* sdf_contact: + таблица областей (sdf_regs), карта минимумов (sdf_blocks)
+     * и СПИСОК ПРИМИТИВОВ СТАТИКИ (prims) */
+    12,
+    5,
+    /* publish, frame_read */
+    2, 2,
     /* ccd: + таблица областей текстуры + буфер сдвига депенетрации (binding 8);
      * marching_tets: + таблица областей */
-    12, 9, 5, 6, 8, 7, 2, 1, 4,
+    12, 9, 5, 6,
+    /* convex 8; sdf_pairs_parts: + список примитивов статики (prims) 8 */
+    8, 8,
+    2, 1, 4,
     /* sdf_tex_probe — проба режимов текстуры */
     5, 3,
     /* nan_scan: тела + список контактов + счётчики + отчёт */
@@ -902,13 +909,12 @@ pub const CCD_TRACE_WORDS: usize = 1 + CCD_TRACE_RECS * CCD_TRACE_W;
 /// Номер — это `pc.prm2.y` в `nan_scan.comp`; имена печатает хост. Порядок —
 /// порядок подшага: контакты → коррекция → интеграция скоростей → солвер →
 /// интеграция поз. Именно поэтому отчёт отвечает «где впервые», а не «где-то».
-pub const NAN_STAGES: [&str; 6] = [
-    "static_emit",   /* 1: контакты со статикой */
-    "sdf_contact",   /* 2: контакты пар по полям */
-    "depenetrate",   /* 3: позиционная коррекция */
-    "integrate",     /* 4: гравитация + прогрев (скорости) */
-    "solve_apply",   /* 5: последняя итерация решателя (скорости) */
-    "integrate_pos", /* 6: поза из скорости */
+pub const NAN_STAGES: [&str; 5] = [
+    "sdf_contact",   /* 1: контакты пар по полям — СТАТИКА ИДЁТ ЗДЕСЬ ЖЕ */
+    "depenetrate",   /* 2: позиционная коррекция */
+    "integrate",     /* 3: гравитация + прогрев (скорости) */
+    "solve_apply",   /* 4: последняя итерация решателя (скорости) */
+    "integrate_pos", /* 5: поза из скорости */
 ];
 /// Слов в отчёте детектора нечисел — зеркало раскладки в `nan_scan.comp`.
 /// 40 слов: счётчик, стадия, тело, маска, 6×vec4 тела, такт, захват, контакт.
@@ -1657,31 +1663,36 @@ pub struct GpuSim {
     tets: *mut c_void,
     /// На тело: смещение в пуле и число тетраэдров.
     span: *mut c_void,
-    /// Нарезка контактов со статикой по РАБОТЕ: на каждый элемент — пара
-    /// (тело << 16 | локальный тет), хвост добит `WORK_TAIL`. Строится при
-    /// заливке геометрии, поэтому на такт её не пересобираем.
+    /// НЕ ИСПОЛЬЗУЕТСЯ: нарезка старого пути статики по работе (пара
+    /// «тело << 16 | локальный тет»). Память под неё всё ещё выделяется —
+    /// убрать вместе с буферами `cand`/`static_score`/`static_win`.
     work: *mut c_void,
-    /// Свёртки по каналам: на (тет, канал) — максимум в монотонных битах float
-    /// (0 — кандидата нет). Пишется `static_work`, читается `static_tie`.
-    /// ДИСПАТЧИ СНЯТЫ (см. `push_static`): каналы статики теперь по числу
-    /// примитивов, а не 8 фиксированных. Буферы оставлены — память мелочь, а
-    /// PIPE_BUFNS/диагностика не меняются.
+    /// НЕ ИСПОЛЬЗУЕТСЯ: свёртки каналов старого пути статики (максимум в
+    /// монотонных битах float). Оставлены от снятого пути; контакты со статикой
+    /// теперь считает `sdf_contact` по списку примитивов.
     cand: *mut c_void,
-    /// Победитель по каналу (тела × каналы): максимум в монотонных битах float.
+    /// НЕ ИСПОЛЬЗУЕТСЯ: победитель по каналу старого пути статики.
     static_score: *mut c_void,
-    /// Победитель по каналу: индекс тета в пуле (0xFFFFFFFF — пусто).
+    /// НЕ ИСПОЛЬЗУЕТСЯ: индекс тета-победителя старого пути статики.
     static_win: *mut c_void,
-    /// Слотов свёртки в буферах (тело × канал, кратно рабочей группе).
+    /// НЕ ИСПОЛЬЗУЕТСЯ: слотов свёртки старого пути статики.
     static_slots: usize,
-    /// Сколько рабочих групп шлёт static_work/static_tie (0 — работы нет).
+    /// НЕ ИСПОЛЬЗУЕТСЯ: число групп старого пути статики.
     work_groups: u32,
     /// СТАТИЧЕСКАЯ ГЕОМЕТРИЯ (`StaticScene`): примитивы всех статических тел
     /// подряд, host-visible, фиксированного размера (`MAX_STATIC_PRIMS`).
-    /// Читает `static_emit.comp` (binding 7), число — `pc.prm3.x`.
+    /// Заголовок uvec4 (x — сколько примитивов), дальше `SdfPrim`.
+    /// Читают `sdf_contact` и `sdf_pairs_parts` — только для поля вида
+    /// `SDF_KIND_PRIMS` (так помечено статик-тело).
     static_prims: *mut c_void,
     /// Сколько примитивов и статических тел залито (`pc.prm3`).
     static_nprim: u32,
     static_nbody: u32,
+    /// ЖИВЫХ ДИНАМИЧЕСКИХ тел такта. Статик-тело занимает слот `n_dyn`
+    /// (сразу за живыми), поэтому `n` (pc.grid.w) = n_dyn + 1, когда статика
+    /// залита. Статик существует ровно один: несколько тел со списком
+    /// примитивов пока не поддерживаются (см. `upload_statics`).
+    n_dyn: usize,
     /// Счётчики сетки тетов (host-visible, для раскладки и сверки).
     tetcnt: *mut c_void,
     /// Префиксные суммы и курсоры раскладки по ячейкам.
@@ -2229,11 +2240,18 @@ impl GpuSim {
     /// растёт: старые буферы освобождаются, состояние переезжает в новые (см.
     /// `grow_capacity`). Потолок `MAX_BODIES_CAP` не меняется.
     pub fn set_active(&mut self, n: usize) {
-        let n = n.min(MAX_BODIES_CAP);
-        if n > self.cap {
-            self.grow_capacity(n);
+        /* Один слот ёмкости держим под статик-тело: оно живёт ЗА живыми и
+         * участвует в такте как обычное тело (нулевые обратные масса/момент). */
+        let n = n.min(MAX_BODIES_CAP - 1);
+        self.n_dyn = n;
+        let total = n + usize::from(self.static_nprim > 0);
+        if total > self.cap {
+            self.grow_capacity(total);
         }
-        self.n = n.clamp(1, self.cap);
+        self.n = total.clamp(1, self.cap);
+        /* Слот статика — ЗА живыми: при смене числа тел (и после роста ёмкости)
+         * тело и его поле переписываются на новый слот. */
+        self.write_static();
     }
 
     /// Вырастить ёмкость до `want` (потолок `MAX_BODIES_CAP` не меняется).
@@ -3242,6 +3260,7 @@ impl GpuSim {
              * сборки мира (см. `create` ниже). */
             static_nprim: 0,
             static_nbody: 0,
+            n_dyn: n,
             tetcnt,
             tetstart,
             tetcursor,
@@ -3400,11 +3419,19 @@ impl GpuSim {
             frame_t0: std::time::Instant::now(),
         };
         /* СТАТИКА СЦЕНЫ: пол и стенки — примитивы, залитые ДО первого кадра.
-         * Раньше эту геометрию держали константы `pc.lo`/`pc.hi` в
-         * `static_emit.comp`; теперь это данные, и `Live::set_statics`
-         * может их заменить (коробка, второе тело). */
+         * Раньше эту геометрию держали константы `pc.lo`/`pc.hi`; теперь это
+         * данные, и `Live::set_statics` может их заменить (коробка, второе
+         * тело). Ими же строится статик-тело в буфере тел. */
         let mut me = me;
+        me.n_dyn = me.n;
         me.upload_statics(&StaticScene::world_box(params.lo, params.hi, 0.0));
+        /* Статик-тело встаёт на слот `n_dyn` уже здесь: расчёт выше строил
+         * буферы по живым телам, а `set_active` доводит `n` (число инстансов
+         * такта) и переписывает статик на актуальный слот. */
+        {
+            let live = me.n_dyn;
+            me.set_active(live);
+        }
         /* Начальная публикация — ДО первого кадра: иначе кадру нечего читать
          * (см. `publish_initial`). VF_BANK_OLD=1 — прежнее поведение целиком,
          * вместе с холодным стартом: флаг остаётся для сверки «до/после». */
@@ -3552,43 +3579,6 @@ impl GpuSim {
         self.perf.maybe_print(std::time::Instant::now());
     }
 
-    /// КОНТАКТЫ СО СТАТИКОЙ — ОДИН ДИСПАТЧ НА ТЕЛО.
-    ///
-    /// Раньше их было четыре: сброс свёрток (`static_contacts`), свёртка по
-    /// тетам (`static_work`), выбор победителя по 8 фиксированным каналам
-    /// (`static_tie`) и выброс (`static_emit`). Каналов больше нет: их число
-    /// задаёт СПИСОК ПРИМИТИВОВ статики (`pc.prm3.x`), а опора ищется по телу
-    /// целиком (`body_low` в `static_emit.comp`) — в том числе по вершинам
-    /// тетов, поэтому свёртка по тетам больше ничего не добавляет.
-    ///
-    /// Числа: раньше стадия читала ВЕСЬ тетовый пул дважды (work + tie) и
-    /// стоила тем дороже, чем крупнее тела; теперь — одна инвокация на тело,
-    /// и теты читаются только у тел, чей габарит дотягивается до примитива.
-    fn push_static(&self, steps: &mut Vec<Step>, a: *mut c_void, push: Push, g_body: u32) {
-        if self.static_nprim == 0 {
-            return; /* статики нет — и контактов с ней нет */
-        }
-        steps.push(Step {
-            indirect: None,
-            pipe: P_STATEMIT,
-            bufs: vec![
-                a,
-                self.tets,
-                self.span,
-                self.list,
-                self.lcount,
-                /* Поле тела: по нему считается ГЛУБИНА контакта (теты —
-                 * для опоры по вершинам, поле — для проекции на поверхность). */
-                self.sdf_desc,
-                self.sdf_vals,
-                /* Статика: пол, стенки, коробки — примитивами (`SdfPrim`). */
-                self.static_prims,
-            ],
-            push,
-            groups: [g_body, 1, 1],
-        });
-    }
-
     /// ЗАЛИТЬ СТАТИЧЕСКУЮ ГЕОМЕТРИЮ (`StaticScene`: пол, стенки, коробки).
     ///
     /// Пол и стенки мира ставит сам `create` из `Params` (`world_box`), поэтому
@@ -3640,11 +3630,144 @@ impl GpuSim {
         self.bytes_up += blob.len() as u64;
         self.static_nprim = n as u32;
         self.static_nbody = scene.bodies.len() as u32;
+        if self.static_nbody > 1 {
+            /* Пока поддерживается РОВНО одно статик-тело: слот один, а поле —
+             * общий минимум по всем примитивам (он и так объединяется по
+             * минимуму, так что несколько тел слились бы в одно). */
+            eprintln!(
+                "статика: тел {}, а поддерживается одно — примитивы объединены в одно тело",
+                self.static_nbody
+            );
+        }
+        /* Тело и поле статика переписываются сразу за живыми: без них
+         * статика не существует для такта. */
+        if self.static_nprim > 0 {
+            let keep = self.n_dyn;
+            self.set_active(keep);
+        }
         if std::env::var("VF_STATIC_DEBUG").is_ok() {
             eprintln!("[static] залито примитивов {n} · тел {}", self.static_nbody);
             for g in prims.iter().take(8) {
                 eprintln!("[static]   ids {:?} n_off {:?} aabb {:?}..{:?}", g.ids, g.n_off, g.aabb_lo, g.aabb_hi);
             }
+        }
+    }
+
+    /// ЗАПИСАТЬ СТАТИК-ТЕЛО В ОБЩИЙ БУФЕР (`n_dyn`-й слот).
+    ///
+    /// Статика — ОБЫЧНОЕ ТЕЛО: те же 176 байт, тот же буфер, те же проходы.
+    /// Отличие только в дескрипторе поля и в трёх числах:
+    ///
+    ///   * `vel_m.w = ang_i.w = 0` — обратные масса и момент; импульс к телу
+    ///     выходит нулевым сам, без единой ветки в солвере;
+    ///   * `inv_i_body = 0` — тензор не нужен;
+    ///   * `misc.z = STATIC_MISC_MARK` — «это статик» для сна и для выброса
+    ///     контактов (его список остаётся пустым).
+    ///
+    /// ПОЛЕ — СПИСОК ПРИМИТИВОВ (`SDF_KIND_PRIMS`): сетка дескриптора описывает
+    /// ГАБАРИТ МИРА в метрах с шагом 1 м, поэтому координата узла совпадает с
+    /// мировой точкой (`node_value`/`sample_node` не делают преобразования), а
+    /// `sdf_half_of`/`part_box`/широкий проход работают без веток. Полуразмеры
+    /// тела (`half_shape`) — тот же габарит: по ним депенетрация берёт потолок
+    /// сдвига, и он не должен ограничивать тело снизу.
+    fn write_static(&mut self) {
+        if self.static_nprim == 0 {
+            return;
+        }
+        let slot = self.n_dyn;
+        if slot >= self.cap {
+            return;
+        }
+        let lo = self.params.lo;
+        let hi = self.params.hi;
+        /* ГАБАРИТ МИРА + запас в 1 м с каждой стороны: узел поля — мировая
+         * точка, а запас нужен, чтобы тело, чуть просевшее в пол, всё равно
+         * имело узлы по обе стороны поверхности. */
+        let lo_i = [
+            lo[0].floor() as i32 - 1,
+            lo[1].floor() as i32 - 1,
+            lo[2].floor() as i32 - 1,
+        ];
+        let mut dims = [2i32; 3];
+        let mut half = [0.0f32; 3];
+        for k in 0..3 {
+            let ext = ((hi[k] - lo[k]).ceil() as i32 + 2).max(2);
+            dims[k] = ext + 1;               /* узлов на единицу больше ячеек */
+            half[k] = 0.5 * ext as f32;
+        }
+        let body = GpuBody {
+            pos_r: [0.0, 0.0, 0.0, 0.0],
+            vel_m: [0.0, 0.0, 0.0, 0.0],
+            ang_i: [0.0, 0.0, 0.0, 0.0],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            misc: [0.0, 0.0, STATIC_MISC_MARK, 0.0],
+            anchor: [0.0, 0.0, 0.0, 0.0],
+            /* Код формы — коробка: по `half_shape` берётся полуразмер тела. */
+            half_shape: [half[0], half[1], half[2], 1.0],
+            prev_pos_r: [0.0, 0.0, 0.0, 0.0],
+            prev_quat: [1.0, 0.0, 0.0, 0.0],
+            inv_i_body: [0.0, 0.0, 0.0, 0.0],
+            /* Восстановление статики — её параметр (`Params::rest_static`):
+             * в солвере `e = max(свой, партнёра)`, и это ровно тот «пол». */
+            rest_pad: [self.params.rest_static, 0.0, 0.0, 0.0],
+        };
+        let desc: [u8; 64] = {
+            let mut w = Vec::with_capacity(64);
+            for v in [
+                lo_i[0], lo_i[1], lo_i[2], dims[0],          /* lo_dims */
+                dims[1], dims[2], SDF_KIND_PRIMS, 0,         /* dims2 */
+            ] {
+                w.extend_from_slice(&v.to_le_bytes());
+            }
+            /* шаг 1 м: узел = метры; shift = 0 (поле в мировых координатах) */
+            for v in [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+                w.extend_from_slice(&v.to_le_bytes());
+            }
+            let mut a = [0u8; 64];
+            a.copy_from_slice(&w);
+            a
+        };
+        unsafe {
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.bodies[0],
+                    slot * BODY_BYTES,
+                    &body as *const GpuBody as *const c_void,
+                    BODY_BYTES,
+                ),
+                "write_static/body",
+            );
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.sdf_desc,
+                    slot * 64,
+                    desc.as_ptr() as *const c_void,
+                    desc.len(),
+                ),
+                "write_static/desc",
+            );
+            /* ТЕТОВ У СТАТИКА НЕТ: span слота обнуляется, иначе он унаследует
+             * чужой кусок пула, если слот раньше занимало динамическое тело. */
+            let zero = [0u8; 8];
+            check_status(
+                vf_buffer_write(self.ctx, self.span, slot * 8, zero.as_ptr() as *const c_void, 8),
+                "write_static/span",
+            );
+            /* И ЧАСТЕЙ НЕТ: счётчик частей слота — ноль, иначе `part_box`
+             * прочитал бы чужую строку таблицы частей. */
+            let zero4 = [0u8; 4];
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.part_cnt,
+                    slot * 4,
+                    zero4.as_ptr() as *const c_void,
+                    4,
+                ),
+                "write_static/part_cnt",
+            );
         }
     }
 
@@ -3764,7 +3887,7 @@ impl GpuSim {
     }
 
     /// Кадр с контактами, посчитанными на CPU по тетраэдрам: проходы
-    /// `static_contacts` и `broad` пропускаются, список контактов уже залит
+    /// `clear` и `broad` пропускаются, список контактов уже залит
     /// через `write_contacts`.
     pub fn frame_with_contacts(&mut self, dt: f32, substeps: u32, iterations: u32) {
         self.frame_ex(dt, substeps, iterations, true)
@@ -4333,6 +4456,9 @@ impl GpuSim {
                                 self.part_cnt,
                                 self.sdf_pairs,
                                 self.sdf_paircnt,
+                                /* примитивы статики — для «есть ли узлы» у пары со
+                                 * статик-телом (см. `pair_has_nodes`) */
+                                self.static_prims,
                             ]
                         } else {
                             vec![a, self.baabb, self.sdf_pairs, self.sdf_paircnt, self.sdf_desc]
@@ -4368,14 +4494,11 @@ impl GpuSim {
                         });
                     }
                 }
-                /* 3. Статика и пары полей — в ТОТ ЖЕ список контактов. */
-                self.push_static(&mut steps, a, push, g_body);
-                /* ДЕТЕКТОР НЕЧИСЕЛ: после контактов со статикой. Именно здесь
-                 * рождается `C.n_pen`/`C.point`, и нечисло в НИХ ещё не поза,
-                 * но уже приговор (солвер умножит на массу). */
-                if self.nan_trace {
-                    steps.push(self.nan_step(a, push, 1));
-                }
+                /* 3. КОНТАКТЫ ПОЛЕЙ — ОДНА СТАДИЯ НА ВСЁ: пары динамических тел
+                 * уже лежат в буфере, а статика приходит сюда же обычной парой
+                 * (`sdf_pairs_parts` пишет её как пару тел, а поле статики —
+                 * список примитивов, `SDF_KIND_PRIMS`). Отдельного прохода
+                 * статики больше нет. */
                 if self.sdf_collide {
                     /* Контакты по полям: пары уже лежат в буфере, число пар
                      * шейдер читает сам — CPU его не знает и не ждёт.
@@ -4405,6 +4528,9 @@ impl GpuSim {
                              * вторая пропускает блоки перебора. */
                             self.sdf_regs,
                             self.sdf_blocks,
+                            /* Поле статик-тела: список примитивов (`SdfPrim`).
+                             * Читается только для поля вида PRIMS. */
+                            self.static_prims,
                         ],
                         push,
                         groups: [g_sdf.max(1), 1, 1],
@@ -4428,7 +4554,7 @@ impl GpuSim {
                 /* ДЕТЕКТОР НЕЧИСЕЛ: список контактов собран целиком — статика,
                  * пары полей и отбор. Отсюда начинается всё, что меняет тела. */
                 if self.nan_trace {
-                    steps.push(self.nan_step(a, push, 2));
+                    steps.push(self.nan_step(a, push, 1));
                 }
                 /* Энергия удара — по снимку скоростей ПОДШАГА; проход идёт на
                  * каждом подшаге и копит максимум (снаряд долетает не сразу). */
@@ -4454,7 +4580,7 @@ impl GpuSim {
                  * первый раз ДВИГАЕТСЯ в этом подшаге, и именно здесь формула
                  * `θ = M⁻¹·Σ r×n·excess` может выдать мусор. */
                 if self.nan_trace {
-                    steps.push(self.nan_step(a, push, 3));
+                    steps.push(self.nan_step(a, push, 2));
                 }
                 /* 4. Подшаг: интеграция → итерации → позиции. */
                 steps.push(Step {
@@ -4471,7 +4597,7 @@ impl GpuSim {
                 /* ДЕТЕКТОР НЕЧИСЕЛ: после интеграции скоростей (гравитация,
                  * демпфирование, прогрев импульсов). */
                 if self.nan_trace {
-                    steps.push(self.nan_step(a, push, 4));
+                    steps.push(self.nan_step(a, push, 3));
                 }
                 /* ВОССТАНОВЛЕНИЕ (restitution) — ОДИН проход на подшаг, ДО
                  * итераций: цель по нормали `v_n' = −e·v_n` считается от
@@ -4513,7 +4639,7 @@ impl GpuSim {
                      * на каждой из 50 итераций это стоило бы 50 диспатчей
                      * ради того же ответа. */
                     if self.nan_trace && it + 1 == iterations {
-                        steps.push(self.nan_step(dst, push, 5));
+                        steps.push(self.nan_step(dst, push, 4));
                     }
                 }
                 steps.push(Step {
@@ -4530,7 +4656,7 @@ impl GpuSim {
                  * здесь, виновато интегрирование позы (или мусор в скорости,
                  * принесённый предыдущими стадиями). */
                 if self.nan_trace {
-                    steps.push(self.nan_step(a, push, 6));
+                    steps.push(self.nan_step(a, push, 5));
                 }
             }
         }
@@ -4615,17 +4741,10 @@ impl GpuSim {
                 push: &push_keep[k] as *const Push as *const c_void,
                 push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: s.groups,
-                /* Три прохода контактов со статикой (work/tie/emit) помечаем
-                 * стадией `static_contacts`, чтобы таблица F3/VF_PERF=1
-                 * показывала стадию ОДНОЙ суммой, как при одном диспатче. */
-                /* Четыре шага статики идут под одним номером `static_contacts`;
-                 * всё остальное (включая `components`=36 и новые
-                 * ccd/shard_field/marching_tets/convex=37..40) — своим. */
-                stage: if (P_STATWORK..=P_STATEMIT).contains(&s.pipe) {
-                    P_STATIC as u32
-                } else {
-                    s.pipe as u32
-                },
+                /* Номер стадии = номер пайплайна: таблица F3/VF_PERF=1 берёт
+                 * имя из `PIPE_NAMES`, и переназначений больше нет — стадии
+                 * статики как отдельного номера не существует. */
+                stage: s.pipe as u32,
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
                 /* Индирект: число групп читает ГПУ по Step::indirect (стадия
@@ -4766,9 +4885,9 @@ impl GpuSim {
                 groups: [g_body, 1, 1],
             });
             }
-            if !external_contacts {
-                self.push_static(&mut steps, a, push, g_body);
-            }
+            /* СТАТИКА В ТЕТ-ПУТИ НЕ УЧАСТВУЕТ: он оставлен ТОЛЬКО для сверки
+             * (VF_COLLIDE=gpu) и по умолчанию выключен; контакты со статикой
+             * считает `sdf_contact` (см. SDF-ветку выше). */
             if !external_contacts {
                 steps.push(Step {
                     indirect: None,
@@ -4861,17 +4980,10 @@ impl GpuSim {
                 push: &push_keep[i] as *const Push as *const c_void,
                 push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: s.groups,
-                /* Три прохода контактов со статикой (work/tie/emit) помечаем
-                 * стадией `static_contacts`, чтобы таблица F3/VF_PERF=1
-                 * показывала стадию ОДНОЙ суммой, как при одном диспатче. */
-                /* Четыре шага статики идут под одним номером `static_contacts`;
-                 * всё остальное (включая `components`=36 и новые
-                 * ccd/shard_field/marching_tets/convex=37..40) — своим. */
-                stage: if (P_STATWORK..=P_STATEMIT).contains(&s.pipe) {
-                    P_STATIC as u32
-                } else {
-                    s.pipe as u32
-                },
+                /* Номер стадии = номер пайплайна: таблица F3/VF_PERF=1 берёт
+                 * имя из `PIPE_NAMES`, и переназначений больше нет — стадии
+                 * статики как отдельного номера не существует. */
+                stage: s.pipe as u32,
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
                 /* Индирект: число групп читает ГПУ по Step::indirect (стадия
@@ -5556,6 +5668,12 @@ impl GpuSim {
          * читает и то, и другое. Это смена геометрии (спавн/раскол/сброс), а не
          * такт: диспатч по всем слотам, пустые выходят первой проверкой. */
         self.build_block_maps();
+        /* ДЕСКРИПТОР СТАТИКА ПЕРЕЖИВАЕТ ЗАЛИВКУ. Таблица дескрипторов пишется
+         * ЦЕЛИКОМ (`descs` выше обнуляет все слоты), а слот статика в неё не
+         * попадает: его поля нет в `fields` (оно не сетка). Без перезаписи
+         * статика стала бы «телом без поля» и контакты с полом пропали бы на
+         * первой же смене геометрии. */
+        self.write_static();
     }
 
     /// Пересчитать карты минимумов по блокам 4³ для ВСЕХ слотов таблицы SDF.
@@ -7441,17 +7559,10 @@ impl GpuSim {
                 push: &push_keep[k] as *const Push as *const c_void,
                 push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: s.groups,
-                /* Три прохода контактов со статикой (work/tie/emit) помечаем
-                 * стадией `static_contacts`, чтобы таблица F3/VF_PERF=1
-                 * показывала стадию ОДНОЙ суммой, как при одном диспатче. */
-                /* Четыре шага статики идут под одним номером `static_contacts`;
-                 * всё остальное (включая `components`=36 и новые
-                 * ccd/shard_field/marching_tets/convex=37..40) — своим. */
-                stage: if (P_STATWORK..=P_STATEMIT).contains(&s.pipe) {
-                    P_STATIC as u32
-                } else {
-                    s.pipe as u32
-                },
+                /* Номер стадии = номер пайплайна: таблица F3/VF_PERF=1 берёт
+                 * имя из `PIPE_NAMES`, и переназначений больше нет — стадии
+                 * статики как отдельного номера не существует. */
+                stage: s.pipe as u32,
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
                 /* Индирект: число групп читает ГПУ по Step::indirect (стадия
@@ -7544,17 +7655,10 @@ impl GpuSim {
                 push: &push_keep[k] as *const Push as *const c_void,
                 push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: s.groups,
-                /* Три прохода контактов со статикой (work/tie/emit) помечаем
-                 * стадией `static_contacts`, чтобы таблица F3/VF_PERF=1
-                 * показывала стадию ОДНОЙ суммой, как при одном диспатче. */
-                /* Четыре шага статики идут под одним номером `static_contacts`;
-                 * всё остальное (включая `components`=36 и новые
-                 * ccd/shard_field/marching_tets/convex=37..40) — своим. */
-                stage: if (P_STATWORK..=P_STATEMIT).contains(&s.pipe) {
-                    P_STATIC as u32
-                } else {
-                    s.pipe as u32
-                },
+                /* Номер стадии = номер пайплайна: таблица F3/VF_PERF=1 берёт
+                 * имя из `PIPE_NAMES`, и переназначений больше нет — стадии
+                 * статики как отдельного номера не существует. */
+                stage: s.pipe as u32,
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
                 /* Индирект: число групп читает ГПУ по Step::indirect (стадия
@@ -7788,14 +7892,9 @@ impl GpuSim {
                 push: &push_keep[k] as *const Push as *const c_void,
                 push_bytes: std::mem::size_of::<Push>() as u32,
                 groups: s.groups,
-                /* Четыре шага статики идут под одним номером `static_contacts`;
-                 * всё остальное (включая `components`=36 и новые
-                 * ccd/shard_field/marching_tets/convex=37..40) — своим. */
-                stage: if (P_STATWORK..=P_STATEMIT).contains(&s.pipe) {
-                    P_STATIC as u32
-                } else {
-                    s.pipe as u32
-                },
+                /* Номер стадии — номер пайплайна;
+                 * отдельного номера у статики больше нет. */
+                stage: s.pipe as u32,
                             buf_off: std::ptr::null(),
                 buf_range: std::ptr::null(),
                 /* Индирект: число групп читает ГПУ по Step::indirect (стадия

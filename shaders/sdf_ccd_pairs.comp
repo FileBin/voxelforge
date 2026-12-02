@@ -50,6 +50,8 @@ void main() {
 
     SdfDesc di = descs[i];
     if (!sdf_has_field(di)) return;
+    /* Статик пар CCD не заводит (см. `ccd.comp`): он не движется. */
+    if (sdf_is_prims(di)) return;
     float th_i = sdf_thick_of(di);
     float half_i = sdf_half_of(di);
     if (th_i <= 0.0 || half_i <= 0.0) return;

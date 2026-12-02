@@ -42,7 +42,6 @@ void main() {
         for (uint k = 0u; k < n; k++) {
             C c = list[i * uint(CAP) + k];
             int j = c.meta.x;
-            if (j < 0) continue;
             Body o = bin[j];
             float oim = o.vel_m.w;
             /* статик (пол/стена) — масса бесконечна: mu = 1/im */

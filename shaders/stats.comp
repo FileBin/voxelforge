@@ -16,5 +16,7 @@ void main() {
     /* Скорость неотрицательна — порядок IEEE-битов совпадает с порядком чисел,
      * поэтому atomicMax по uint даёт максимум честно. */
     atomicMax(st[0].x, floatBitsToUint(v));
-    if (x.misc.y <= 0.5) atomicAdd(st[0].y, 1u);
+    /* Статик не «бодрствующее тело»: он не считается в числе, по которому
+     * решают, шагать ли такт. */
+    if (x.misc.y <= 0.5 && !body_is_static(x)) atomicAdd(st[0].y, 1u);
 }
