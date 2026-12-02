@@ -1021,6 +1021,14 @@ impl Sim {
                         let prev: Vec<([f64; 3], [f64; 4])> =
                             live.bodies.iter().map(|b| (b.pos, b.quat)).collect();
                         live.step(tick, substeps, iterations);
+                        /* ЗЕРКАЛО ПОЗ ДЛЯ БОКСОВ — КАЖДЫЙ ТАКТ. Бокс рисуется из
+                         * хостовой позы, а она обновляется `sync_all` только на
+                         * событиях: без этого боксы отставали от мешей на
+                         * секунды. Цена — одно чтение 64 тел, и только когда
+                         * режим F3+B включён. */
+                        if live.boxes_on {
+                            live.refresh_poses();
+                        }
                         // геометрия новых тел — сразу, чтобы главный поток успел
                         for i in 0..live.bodies.len() {
                             if !live.bodies[i].alive || live.bodies[i].mesh >= 0 {
@@ -1334,6 +1342,11 @@ impl Sim {
             Sim::Direct(l, held) => {
                 if scripted {
                     l.step(tick, substeps, iterations);
+                    /* То же в скриптовом режиме: боксы берут позы с устройства
+                     * каждый такт, иначе они отстают от тел. */
+                    if l.boxes_on {
+                        l.refresh_poses();
+                    }
                 }
                 let prev: Vec<([f64; 3], [f64; 4])> = l.bodies.iter().map(|b| (b.pos, b.quat)).collect();
                 let mut pending = Vec::new();
