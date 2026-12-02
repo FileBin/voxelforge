@@ -1,0 +1,14 @@
+{
+  "workbench.iconTheme": "vscode-icons",
+  "editor.tabCompletion": "on",
+  "C_Cpp.formatting": "disabled",
+  "C_Cpp.intelliSenseEngine": "disabled",
+  "clangd.onConfigChanged": "restart",
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.rustSource.path": "${env:VF_RUST_SRC}",
+  "files.associations": {
+    "*.comp": "glsl",
+    "*.vert": "glsl",
+    "*.frag": "glsl"
+  }
+}

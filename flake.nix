@@ -9,7 +9,19 @@
   outputs = { self, nixpkgs }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
-      forAll = f: nixpkgs.lib.genAttrs systems (system: f system (import nixpkgs { inherit system; }));
+
+      # VS Code в nixpkgs — проприетарная бинарная сборка, и часть расширений
+      # (pylance, cpptools; vscode-icons — свободная) помечены unfree.
+      # Разрешаем ровно это и только для редакторской оболочки .#vscode;
+      # на пакеты и проверки флаг никак не влияет.
+      pkgsFor = system: import nixpkgs {
+        inherit system;
+        config.allowUnfreePredicate = pkg:
+          let name = nixpkgs.lib.getName pkg;
+          in name == "vscode" || nixpkgs.lib.hasPrefix "vscode-extension" name;
+      };
+
+      forAll = f: nixpkgs.lib.genAttrs systems (system: f system (pkgsFor system));
 
       toolchain = pkgs: with pkgs; [
         cargo
@@ -469,7 +481,75 @@
         '';
       });
 
-      devShells = forAll (system: pkgs: {
+      devShells = forAll (system: pkgs:
+        let
+          # Хук общий у default и vscode: редактор не должен терять lavapipe
+          # и подсказки по командам.
+          devShellHook = ''
+            # lavapipe: полностью программный Vulkan. Прогоны по умолчанию идут
+            # на нём — он не трогает видеокарту и не может её подвесить.
+            if [ -z "''${VK_ICD_FILENAMES:-}" ]; then
+              lvp="$(ls ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.*.json 2>/dev/null | head -n1)"
+              if [ -n "$lvp" ]; then export VK_ICD_FILENAMES="$lvp"; fi
+            fi
+            echo "voxelforge · rustc $(rustc --version | cut -d' ' -f2) · nixpkgs ${builtins.substring 0 7 nixpkgs.rev}"
+            [ -n "''${VK_ICD_FILENAMES:-}" ] && echo "  lavapipe: $VK_ICD_FILENAMES"
+            echo "  шейдеры: nix build .#spirv -o shaders/spv-out"
+            echo "  тесты:   cargo test --locked"
+            echo "  мир:     nix run .#world   (или ./target/release/voxelforge --help)"
+          '';
+
+          # Редакторская оболочка — та же схема, что devShells.vscode в
+          # RiceEngine: VS Code с набором расширений пинится flake'ом, вместе
+          # с темой иконок. Здесь — весь RiceEngine-набор плюс расширения
+          # под все языки voxelforge: Rust (crates/), C (c/, tools/),
+          # GLSL (shaders/), Python (scripts/, tools/), Shell (scripts/),
+          # TOML (Cargo.toml), Nix (flake) и vanilla JS (viewer/ — встроенная
+          # поддержка, расширение не нужен).
+          vscodeWithExtensions = pkgs.vscode-with-extensions.override {
+            vscodeExtensions = (with pkgs.vscode-extensions; [
+              # C/C++: ядро и отладка через gdb (cppdbg)
+              llvm-vs-code-extensions.vscode-clangd
+              ms-vscode.cpptools
+              ms-vscode.cmake-tools
+              ms-vscode.hexeditor
+              # Rust: хост-крейты
+              rust-lang.rust-analyzer
+              # Python: замерные скрипты scripts/*.py, tools/preview.py
+              ms-python.python
+              ms-python.vscode-pylance
+              ms-python.debugpy
+              # Shell: прогоны scripts/*.sh
+              timonwong.shellcheck
+              # TOML: Cargo.toml
+              tamasfe.even-better-toml
+              # Nix: сам flake
+              jnoortheen.nix-ide
+              # Тема и утилиты — как в RiceEngine
+              vscode-icons-team.vscode-icons
+              wmaurer.change-case
+              oderwat.indent-rainbow
+              ibm.output-colorizer
+              usernamehw.errorlens
+            ]) ++ pkgs.vscode-utils.extensionsFromVscodeMarketplace [
+              # GLSL: проверки glslangValidator и подсветка — те же версии
+              # и хеши, что в RiceEngine (в nixpkgs их нет).
+              {
+                name = "vscode-glsllint";
+                publisher = "dtoplak";
+                version = "1.9.1";
+                sha256 = "sha256-59RNmILdshkAYjpeNz+gjq+WuDKZ/IMNVdzVl8HLFaA=";
+              }
+              {
+                name = "shader";
+                publisher = "slevesque";
+                version = "1.1.5";
+                sha256 = "sha256-Pf37FeQMNlv74f7LMz9+CKscF6UjTZ7ZpcaZFKtX2ZM=";
+              }
+            ];
+          };
+        in
+        {
         # Инструменты виртуального композитора — только там, где реально
         # запускается scripts/headless-run.sh: они тянут GTK и sway, а в CI
         # это лишние сотни мегабайт.
@@ -486,18 +566,29 @@
           packages = toolchain pkgs;
           nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
           RUST_BACKTRACE = "1";
-          shellHook = ''
-            # lavapipe: полностью программный Vulkan. Прогоны по умолчанию идут
-            # на нём — он не трогает видеокарту и не может её подвесить.
-            if [ -z "''${VK_ICD_FILENAMES:-}" ]; then
-              lvp="$(ls ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.*.json 2>/dev/null | head -n1)"
-              if [ -n "$lvp" ]; then export VK_ICD_FILENAMES="$lvp"; fi
-            fi
-            echo "voxelforge · rustc $(rustc --version | cut -d' ' -f2) · nixpkgs ${builtins.substring 0 7 nixpkgs.rev}"
-            [ -n "''${VK_ICD_FILENAMES:-}" ] && echo "  lavapipe: $VK_ICD_FILENAMES"
-            echo "  шейдеры: nix build .#spirv -o shaders/spv-out"
-            echo "  тесты:   cargo test --locked"
-            echo "  мир:     nix run .#world   (или ./target/release/voxelforge --help)"
+          shellHook = devShellHook;
+        };
+
+        # `nix develop .#vscode` (или ./develop.sh) — редактор + полный
+        # тулчейн. clang-tools даёт бинарь clangd для расширения, rust-src —
+        # исходники std для rust-analyzer, python3 — интерпретатор для
+        # расширений и вьюера, shellcheck — анализатор для scripts/*.sh,
+        # gdb — отладку cppdbg по C-ядру.
+        vscode = pkgs.mkShell {
+          name = "voxelforge-vscode";
+          packages = (toolchain pkgs) ++ [
+            pkgs.clang-tools
+            pkgs.python3
+            pkgs.shellcheck
+            pkgs.gdb
+            vscodeWithExtensions
+          ];
+          nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
+          RUST_BACKTRACE = "1";
+          # rust-src в свежем nixpkgs — это rustPlatform.rustLibSrc; путь к
+          # исходникам std отдаём расширению rust-analyzer через переменную
+          # окружения (.vscode/settings.json читает её как ${env:VF_RUST_SRC}).
+          shellHook = ''export VF_RUST_SRC="${pkgs.rustPlatform.rustLibSrc}"
           '';
         };
       });
