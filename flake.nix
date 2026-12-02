@@ -114,8 +114,8 @@
               # scene.conf из сборки — это «значения для всех». Юзер перекрывает
               # их файлом в текущей папке, в ~/.config/voxelforge/ или одной
               # переменной VF_<КЛЮЧ> (например VF_BULLET_MASS=16).
-              export VF_PHYSICS_CONF_DEFAULT=${./physics.conf}
-              export VF_SCENE_CONF_DEFAULT=${./scene.conf}
+              export VF_PHYSICS_CONF_DEFAULT=${./config/physics.conf}
+              export VF_SCENE_CONF_DEFAULT=${./config/scene.conf}
               # Путь контактов НЕ фиксируем: по умолчанию SDF-поля (VF_COLLIDE=sdf),
               # старый тет-путь — VF_COLLIDE=gpu. Пусть решает код, а не обёртка.
               exec ${self.packages.${system}.live}/bin/voxelforge-live \

@@ -133,13 +133,13 @@ nix run .#live
 продолжения и честный предел — движок сам не воспроизводит себя побитово
 после первого плотного контакта.
 
-## Настройки без пересборки: physics.conf и scene.conf
+## Настройки без пересборки: config/physics.conf и config/scene.conf
 
 Все числа мира живут в двух файлах в репозитории:
 
-- **`physics.conf`** — свойства мира: плотность, гравитация, трение, `restitution`,
+- **`config/physics.conf`** — свойства мира: плотность, гравитация, трение, `restitution`,
   `fracture_energy`, `min_tets`, подшаги/итерации, пороги сна.
-- **`scene.conf`** — что ставим в мир: `bullet_mass`, `bullet_radius`,
+- **`config/scene.conf`** — что ставим в мир: `bullet_mass`, `bullet_radius`,
   `bullet_speed`, `max_bullets`, границы мира, размер и место плиты.
 
 Это **дефолты для всех**: `nix run .#live` забирает файлы из сборки, так что
