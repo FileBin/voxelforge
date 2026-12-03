@@ -22,6 +22,7 @@ pub mod slots;
 pub mod snapshot;
 pub mod collide;
 pub mod config;
+pub mod dbg;
 pub mod live;
 pub mod loadlog;
 pub mod memlog;

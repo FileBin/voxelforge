@@ -894,6 +894,10 @@ pub struct Live {
     /// ЦМ (у куска плиты смещение достигает 0.8 м). Без `id` это выглядит
     /// скачком одного тела; по `id` видно, что тело сменилось.
     pose_log: Option<std::io::BufWriter<std::fs::File>>,
+    /// Дебаггер физических кадров (F3+D): кольцо трейса + управление шагом.
+    /// Общая ссылка с кадром: такт пишет, кадр читает. Выключенный дебаггер
+    /// не стоит такту ни одного чтения с устройства.
+    pub dbg: std::sync::Arc<crate::dbg::DbgShared>,
     pub bodies: Vec<LiveBody>,
     pub gpu: GpuSim,
     /// Зеркало поз на CPU. Нужно ТОЛЬКО CPU-солверу (эталон в тестах): на
@@ -1249,6 +1253,11 @@ impl Live {
 
         let mut live = Live {
             pose_log,
+            dbg: crate::dbg::DbgShared::new(
+                crate::config::physics().trace_ticks,
+                crate::config::physics().trace_max_pairs,
+                crate::config::physics().trace_max_contacts,
+            ),
             next_id: 1 + (MAX_BODIES as u64),
             ticks: 0,
             free_list: Vec::new(),
@@ -1327,6 +1336,11 @@ impl Live {
             if n > 0 {
                 println!("VF_SPLIT_INIT: разложено {n} новых тел");
             }
+        }
+        /* Дебаггер с самого старта (`VF_DBG=1`): удобно для разбора сцены,
+         * которая живёт меньше секунды. */
+        if std::env::var("VF_DBG").is_ok() {
+            live.dbg_set(true);
         }
         live
     }
@@ -1876,6 +1890,13 @@ impl Live {
             }
             t.elapsed().as_secs_f32() * 1000.0
         };
+        /* Пауза дебаггера по стадиям: такт заморожен посередине. Номер
+         * такта не двигаем, поз/статистик не читаем, такт в кольцо не
+         * пишется — при разморозке всё это сделает один полный такт, и
+         * `VF_POSE_LOG` не увидит разорванного такта. */
+        if self.gpu.dbg_frozen() {
+            return;
+        }
         /* Фазы такта по требованию: «отправка» — настоящий submit, а не
          * остаток времени до него (раньше печаталось ДО отправки). */
         if prof {
@@ -2071,6 +2092,15 @@ impl Live {
             }
         }
 
+        /* Дебаггер кадров (F3+D): запись такта в кольцо трейса. Такт уже
+         * закрыт `wait_idle` выше (когда был `VF_POSE_LOG`) или закрывается
+         * здесь — поза, сдвиг и контакты читаются из одного состояния. С
+         * выключенным дебаггером — один load атомика и ни одного чтения. */
+        if self.dbg.ctl.on() {
+            self.gpu.wait_idle();
+            self.record_trace_tick();
+        }
+
         /* F3+B: сон и NaN по КАЖДОМУ телу — из снимка устройства, раз в такт.
          * Только при включённом режиме: вне его здесь ни чтения буфера, ни
          * карты, поэтому обычный такт не меняется вовсе. Состояние нужно
@@ -2233,6 +2263,164 @@ impl Live {
         if !on {
             self.dbg_state.clear();
         }
+    }
+
+    /// Включить/выключить дебаггер кадров (F3+D). Флаг живёт в двух местах:
+    /// у такта (`GpuSim` — паузы между стадиями, таблица стадий, гистограмма
+    /// пар) и в общем управлении (`DbgCtl` — читает кадр). Выключение гасит
+    /// паузу, чтобы поток такта не остался ждать навсегда.
+    pub fn dbg_set(&mut self, on: bool) -> bool {
+        self.gpu.dbg_bind(self.dbg.clone());
+        let s = self.gpu.dbg_set(on);
+        self.dbg.ctl.on.store(s, std::sync::atomic::Ordering::Relaxed);
+        if !s {
+            self.dbg.ctl.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.dbg.ctl.view_back.store(0, std::sync::atomic::Ordering::Relaxed);
+            self.dbg.ctl.view_stage.store(-1, std::sync::atomic::Ordering::Relaxed);
+        }
+        s
+    }
+
+    /// Пробел в паузе дебаггера: конвейер встаёт/идёт (шаг стадией — →).
+    pub fn dbg_pause(&mut self, on: bool) -> bool {
+        self.gpu.dbg_pause(on)
+    }
+
+    /// Таблица стадий последнего такта (пусто при выключенном дебаггере).
+    pub fn dbg_stages(&self) -> &[crate::sim::StageInfo] {
+        self.gpu.dbg_stages()
+    }
+
+    /// Общая ссылка на состояние дебаггера (кадр забирает её себе).
+    pub fn dbg_handle(&self) -> std::sync::Arc<crate::dbg::DbgShared> {
+        self.dbg.clone()
+    }
+
+    /// Дебаггер кадров: записать такт в кольцо трейса. Зовётся ТОЛЬКО при
+    /// включённом дебаггере и только после `wait_idle` — поза, сдвиг и
+    /// контакты читаются из ОДНОГО состояния устройства, как в `VF_POSE_LOG`,
+    /// поэтому шаг назад по кольцу показывает ровно те числа, что печатает
+    /// лог поз. Обычный путь сюда не заходит вообще.
+    fn record_trace_tick(&mut self) {
+        use crate::dbg::{DbgContact, DbgPose, TraceTick};
+        let snap = self.gpu.read_bodies();
+        let dep = self.gpu.read_dep_shift();
+        let cnt = self.gpu.read_sdf_dbg_counters();
+        let pairs = self.gpu.read_sdf_pairs_dbg(self.dbg.trace_max_pairs);
+        let cons = self.gpu.read_contacts();
+        let mut contacts: Vec<DbgContact> = Vec::new();
+        for (b, cs) in cons.iter().enumerate() {
+            for c in cs {
+                if self.dbg.trace_max_contacts != 0
+                    && contacts.len() >= self.dbg.trace_max_contacts
+                {
+                    break;
+                }
+                contacts.push(DbgContact {
+                    a: b as u32,
+                    other: c.other,
+                    n: c.n,
+                    pen: c.pen,
+                    p: c.p,
+                });
+            }
+        }
+        let impulses_all = self.gpu.read_impulses_dbg();
+        /* Занятых слотов с ненулевым импульсом — в разы меньше `n·CAP`:
+         * отбором по телам контактов занимается кадр, здесь только счёт. */
+        let impulses: Vec<(u32, [f32; 3], [f32; 3])> = impulses_all
+            .iter()
+            .enumerate()
+            .filter(|(_, im)| im[0].iter().any(|v| v.abs() > 0.0) || im[1].iter().any(|v| v.abs() > 0.0))
+            .map(|(k, im)| (k as u32, im[0], im[1]))
+            .collect();
+        let ccd = self.gpu.read_impact_events();
+        let mut poses: Vec<DbgPose> = Vec::with_capacity(self.bodies.len());
+        for (i, b) in self.bodies.iter().enumerate() {
+            if !b.alive {
+                continue;
+            }
+            let g = snap.get(i);
+            let (pos, quat, vel, ang, sleep) = match g {
+                Some(g) => (
+                    [g.pos_r[0], g.pos_r[1], g.pos_r[2]],
+                    g.quat,
+                    [g.vel_m[0], g.vel_m[1], g.vel_m[2]],
+                    [g.ang_i[0], g.ang_i[1], g.ang_i[2]],
+                    g.misc[1] > 0.5,
+                ),
+                None => {
+                    (
+                        [b.pos[0] as f32, b.pos[1] as f32, b.pos[2] as f32],
+                        [
+                            b.quat[0] as f32,
+                            b.quat[1] as f32,
+                            b.quat[2] as f32,
+                            b.quat[3] as f32,
+                        ],
+                        [b.vel[0] as f32, b.vel[1] as f32, b.vel[2] as f32],
+                        [0.0f32; 3],
+                        false,
+                    )
+                }
+            };
+            let nan = !pos.iter().all(|v| v.is_finite())
+                || !vel.iter().all(|v| v.is_finite())
+                || !quat.iter().all(|v| v.is_finite());
+            let lb = b.local_box();
+            poses.push(DbgPose {
+                slot: i as u32,
+                id: b.id,
+                pos,
+                quat,
+                vel,
+                ang,
+                sleep,
+                nan,
+                alive: true,
+                box_c: lb.center,
+                box_h: lb.half,
+            });
+        }
+        let n_alive = poses.len() as u32;
+        let n_sleep = poses.iter().filter(|p| p.sleep).count() as u32;
+        let n_dep = dep.iter().filter(|d| d[3] > 0.5 && d[..3].iter().any(|v| v.abs() > 0.0)).count();
+        let t = TraceTick {
+            tick: self.ticks,
+            tick_ms: self.tick_wall_ms,
+            substeps: self.substeps,
+            iterations: self.iterations,
+            poses,
+            pairs,
+            pairs_empty: cnt[3],
+            pairs_dropped: cnt[1] + cnt[2],
+            blocks_visited: cnt[4],
+            blocks_skipped: cnt[5],
+            contacts,
+            impulses: impulses_all,
+            dep,
+            ccd,
+            stages: Vec::new(),
+        };
+        /* [dbg]-строка: число объектов по КАЖДОМУ слою 1–10 — по ней
+         * приёмка сверяет слои без скриншотов (в jail grim даёт чёрный кадр). */
+        println!(
+            "[dbg] tick {}: 1/боксы {n_alive} · 2/широкая пар {} дроп {} · 3/пар {} (без узлов {}) · 4/блоки {}·пропуск {} · 5/контакты {} · 6/импульсы {} · 7/депенетр {} · 8/CCD {} · 9/интеграция {n_alive} · 10/сон {} · {:.2} мс",
+            t.tick,
+            cnt[0],
+            t.pairs_dropped,
+            t.pairs.len(),
+            t.pairs_empty,
+            t.blocks_visited,
+            t.blocks_skipped,
+            t.contacts.len(),
+            impulses.len(),
+            n_dep,
+            t.ccd.len(),
+            n_sleep,
+            t.tick_ms
+        );
+        self.dbg.push(t);
     }
 
     /// Сон и нечисло тела для боксов: `None` — режим выключен и состояние не

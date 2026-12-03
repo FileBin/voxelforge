@@ -739,12 +739,15 @@ const P_STATICCLAMP: usize = 44;
 /// стадии поле впервые испортилось, а не только «испортилось». В обычном
 /// прогоне шагов с этим пайплайном в очереди нет вовсе.
 const P_NANSCAN: usize = 43;
+/// Дебаггер кадров: линейная копия `imp` в host-visible тень (`dbg_copy.comp`).
+/// Ставится в конец такта ТОЛЬКО при включённом отладчике.
+const P_DBG_COPY: usize = 44;
 
 /// Имена пайплайнов в порядке `pipes` — ТОТ ЖЕ порядок, что у `P_*` выше и у
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
 /// стадии в диагностике производительности, поэтому список — единственный
 /// источник правды и для загрузки, и для таблицы.
-pub const PIPE_NAMES: [&str; 45] = [
+pub const PIPE_NAMES: [&str; 46] = [
     "integrate",
     "clear",
     "count",
@@ -790,9 +793,12 @@ pub const PIPE_NAMES: [&str; 45] = [
     "sdf_blockmin",
     "nan_scan",
     "static_clamp",
+    /* дебаггер кадров: линейная копия импульсов в host-visible тень;
+     * шаг с ней появляется в такте только при включённом отладчике */
+    "dbg_copy",
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
-const PIPE_BUFNS: [u32; 45] = [
+const PIPE_BUFNS: [u32; 46] = [
     /* integrate: + list/lcount/manif — прогрев импульсов контактов;
      * sleep: + список примитивов статики (пробуждение по опоре, binding 1) */
     4, 3, 2, 3, 4, 5, 4, 2,
@@ -821,6 +827,8 @@ const PIPE_BUFNS: [u32; 45] = [
     /* static_clamp: тела + примитивы статики + сдвиг коррекции +
      * дескрипторы поля + значения поля */
     5,
+    /* dbg_copy: тень + источник */
+    2,
 ];
 /// Пайплайны, которые читают поле через `sampler3D` (`set = 1`): массив
 /// образов по числу слотов. У остальных набора 1 нет вовсе, поэтому их SPIR-V
@@ -1809,6 +1817,11 @@ pub struct GpuSim {
     bodies: [*mut c_void; 2],
     list: *mut c_void,
     imp: *mut c_void,
+    /// Host-visible тень `imp` для дебаггера (слой 6): `imp` лежит в
+    /// device-local памяти, читать его с CPU нельзя, а делать host-visible
+    /// — значит замедлить солвер на реальной карте. Копию в такт ставит
+    /// только включённый отладчик.
+    dbg_imp: *mut c_void,
     /// Геометрия тел НА УСТРОЙСТВЕ: локальные тетраэдры в пуле, поза берётся
     /// из текущего тела. Заливается один раз при спавне/расколе, а не каждый
     /// кадр — иначе коллизия на GPU не избавит от копий.
@@ -2151,6 +2164,17 @@ pub struct GpuSim {
     pub dbg_on: bool,
     /// Таблица стадий последнего такта (строится только при `dbg_on`).
     pub stage_table: Vec<StageInfo>,
+    /// Как стояла гистограмма пар до включения дебаггера (вернуть при выключении).
+    dbg_hist_saved: bool,
+    /// Управление/кольцо дебаггера (ставит Live при `dbg_set`): None —
+    /// дебаггера нет вовсе, такт не читает ни одного атома.
+    dbg_shared: Option<std::sync::Arc<crate::dbg::DbgShared>>,
+    /// Стадия, до которой ОТПРАВЛЕНО в замороженном паузой такте; 0 — такт
+    /// не начинался. Сбрасляется по завершении такта (см. gated-блок).
+    dbg_done: usize,
+    /// Длина шагов того же замороженного такта: если хост перестроил
+    /// список (геометрия поменялась под паузой), шаг не продолжается.
+    dbg_n_all: usize,
     /// Переиспользуемые буферы под чтение таймстемпов (не аллоцируем каждый
     /// такт; размер с запасом над VF_PERF_MAX ядра).
     perf_ms: Vec<f32>,
@@ -2505,6 +2529,7 @@ impl GpuSim {
         self.mesh_retired.push(self.bodies[0]);
         free(self.list, old_cap * CAP * 48);
         free(self.imp, old_cap * CAP * 32);
+        free(self.dbg_imp, old_cap * CAP * 32);
         free(self.tets, old_pool * 64);
         free(self.span, old_cap * 8);
         free(self.work, (old_pool + WG as usize) * 4);
@@ -2580,6 +2605,9 @@ impl GpuSim {
         let bodies = [mk(new_cap * BODY_BYTES, true), mk(new_cap * BODY_BYTES, true)];
         let list = mk(new_cap * CAP * 48, true);
         let imp = mk(new_cap * CAP * 32, false);
+        // Тень импульсов для дебаггера: host-visible, копия ставится в такт
+        // только при включённом отладчике (см. P_DBG_COPY).
+        let dbg_imp = mk(new_cap * CAP * 32, true);
         let tets = mk(new_pool_tets * 64, true);
         let span = mk(new_cap * 8, true);
         let work = mk((new_pool_tets + WG as usize) * 4, true);
@@ -2673,6 +2701,7 @@ impl GpuSim {
         self.bodies = bodies;
         self.list = list;
         self.imp = imp;
+        self.dbg_imp = dbg_imp;
         self.tets = tets;
         self.span = span;
         self.work = work;
@@ -2970,6 +2999,8 @@ impl GpuSim {
         let list = mk(cap * CAP * 48, true);
         // Две vec4 на точку контакта: приращение скорости и угловое.
         let imp = mk(cap * CAP * 32, false);
+        // Тень импульсов для дебаггера (host-visible, см. P_DBG_COPY).
+        let dbg_imp = mk(cap * CAP * 32, true);
         // Пул геометрии: 4 vec4 на тетраэдр (a, b, c, d). Ёмкость — на слоты
         // ЭТОГО запуска (cap · 1024), а не на потолок 512.
         let tets = mk(pool_tets * 64, true);
@@ -3410,6 +3441,7 @@ impl GpuSim {
             bodies: [bodies_a, bodies_b],
             list,
             imp,
+            dbg_imp,
             tets,
             span,
             work,
@@ -3544,6 +3576,10 @@ impl GpuSim {
             ccd_trace: std::env::var("VF_CCD_TRACE").is_ok(),
             dbg_on: false,
             stage_table: Vec::new(),
+            dbg_hist_saved: false,
+            dbg_shared: None,
+            dbg_done: 0,
+            dbg_n_all: 0,
             ccd_claim,
             ccd_dbg,
             nan_rep,
@@ -3634,9 +3670,19 @@ impl GpuSim {
     }
 
     /// Включить/выключить дебаггер кадров (F3+D). Возвращает новое состояние.
+    /// Включение берёт на себя гистограмму работы по парам: счётчики блоков
+    /// (слой 4) пишутся только с ней. Выключение возвращает как было.
     pub fn dbg_set(&mut self, on: bool) -> bool {
+        if on == self.dbg_on {
+            return self.dbg_on;
+        }
         self.dbg_on = on;
-        if !on {
+        if on {
+            self.dbg_hist_saved = self.pair_hist;
+            self.pair_hist = true;
+            self.stage_table.clear();
+        } else {
+            self.pair_hist = self.dbg_hist_saved;
             self.stage_table.clear();
         }
         println!("[dbg] дебаггер {}", if on { "включён" } else { "выключен" });
@@ -3646,6 +3692,186 @@ impl GpuSim {
     /// Таблица стадий последнего такта (пусто при выключенном дебаггере).
     pub fn dbg_stages(&self) -> &[StageInfo] {
         &self.stage_table
+    }
+
+    /// Хвост такта для дебаггера кадров — общий у обоих путей submit
+    /// (`frame_gpu_contacts_impl` и `frame_ex`), чтобы не было второй копии
+    /// списка стадий. Делает ровно две вещи и только при `dbg_on`:
+    ///  * добавляет последним шагом линейную копию `imp` в host-visible
+    ///    тень (сам `imp` device-local: читать его с CPU нельзя, а делать
+    ///    host-visible — замедлить солвер на реальной карте);
+    ///  * строит таблицу стадий из того же `steps`, что уходит в submit.
+    /// С выключенным дебаггером — один флаг: список шагов и submit не
+    /// меняются вовсе, обычный такт бит-в-бит тот же.
+    fn dbg_finalize(&mut self, steps: &mut Vec<Step>) {
+        if !self.dbg_on {
+            self.stage_table.clear();
+            return;
+        }
+        let step = self.dbg_copy_step();
+        steps.push(step);
+        self.stage_table = stage_infos(steps);
+    }
+
+    /// Шаг-копию `imp` в host-visible тень (тот же `Step`, что дописывает
+    /// `dbg_finalize` — одно определение на оба пути).
+    fn dbg_copy_step(&self) -> Step {
+        let words = (self.n * CAP * 2) as u32;
+        let mut p = self.push(0.0, 0);
+        p.prm0[0] = words as f32;
+        Step {
+            pipe: P_DBG_COPY,
+            bufs: vec![self.dbg_imp, self.imp],
+            push: p,
+            groups: [words.div_ceil(256).max(1), 1, 1],
+            indirect: None,
+        }
+    }
+
+    /// Один dispatch (тот же VfDispatch-путь, что у шагов такта).
+    fn dbg_run_one(&mut self, step: &Step) {
+        let mut keep: Vec<*mut c_void> = step.bufs.clone();
+        let push = step.push;
+        let d = VfDispatch {
+            pipeline: self.pipes[step.pipe],
+            buffers: keep.as_mut_ptr(),
+            n_buffers: step.bufs.len() as u32,
+            push: &push as *const Push as *const c_void,
+            push_bytes: std::mem::size_of::<Push>() as u32,
+            groups: step.groups,
+            stage: step.pipe as u32,
+            buf_off: std::ptr::null(),
+            buf_range: std::ptr::null(),
+            indirect: std::ptr::null_mut(),
+            indirect_off: 0,
+        };
+        let mut d = d;
+        unsafe {
+            let st = if self.split {
+                vf_run_stream(
+                    self.ctx,
+                    &mut d,
+                    1,
+                    VF_STREAM_TICK,
+                    std::ptr::null(),
+                    0,
+                    1,
+                )
+            } else {
+                vf_run(self.ctx, &mut d, 1)
+            };
+            check_status(st, "dbg step");
+        }
+    }
+
+    /// Снимок стадии после того, как шаг `k` из `ds` отправлен (только в
+    /// паузе шага). Читает ровно то, что нужно СЛОЮ этой стадии: слой 0 —
+    /// ни одного чтения. Дебаггер включён — значит чтение уже разрешено
+    /// ценой: обычный такт сюда не заходит.
+    fn dbg_snap_stage(&mut self, k: usize, ms: f32) {
+        let Some(shared) = self.dbg_shared.clone() else { return };
+        let Some(info) = self.stage_table.get(k).cloned() else { return };
+        let mut s = crate::dbg::StageSnap {
+            stage: k,
+            name: info.name,
+            substep: info.substep,
+            layer: info.layer,
+            ms,
+            ..Default::default()
+        };
+        if info.layer == 0 {
+            // Служебная стадия: только карточка в списке ←/→, данных нет.
+            shared.stages.lock().unwrap().push(s);
+            return;
+        }
+        match info.layer {
+            1 => s.aabb = self.read_aabbs_dbg(),
+            2 | 4 => s.counters = self.read_sdf_dbg_counters(),
+            3 => {
+                s.pairs = self.read_sdf_pairs_dbg(0);
+                s.n_pairs = s.pairs.len() as u32;
+                s.counters = self.read_sdf_dbg_counters();
+            }
+            5 => {
+                for (b, cs) in self.read_contacts().iter().enumerate() {
+                    for c in cs {
+                        s.contacts.push(crate::dbg::DbgContact {
+                            a: b as u32,
+                            other: c.other,
+                            n: c.n,
+                            pen: c.pen,
+                            p: c.p,
+                        });
+                    }
+                }
+                s.n_contacts = s.contacts.len() as u32;
+            }
+            6 => {
+                /* Солвер: `imp` device-local, тень обновляется тем же
+                 * шагом dbg_copy, что дописывает dbg_finalize. */
+                let step = self.dbg_copy_step();
+                self.dbg_run_one(&step);
+                s.impulses = self.read_impulses_dbg();
+            }
+            7 => s.dep = self.read_dep_shift(),
+            8 => s.ccd = self.read_impact_events(),
+            9 | 10 => {
+                s.poses = self
+                    .read_bodies()
+                    .iter()
+                    .map(|g| crate::dbg::DbgPose {
+                        pos: [g.pos_r[0], g.pos_r[1], g.pos_r[2]],
+                        quat: g.quat,
+                        vel: [g.vel_m[0], g.vel_m[1], g.vel_m[2]],
+                        ang: [g.ang_i[0], g.ang_i[1], g.ang_i[2]],
+                        sleep: g.misc[1] > 0.5,
+                        nan: !(g.pos_r[..3].iter().all(|v| v.is_finite())
+                            && g.quat.iter().all(|v| v.is_finite())
+                            && g.vel_m[..3].iter().all(|v| v.is_finite())),
+                        box_h: [g.half_shape[0], g.half_shape[1], g.half_shape[2]],
+                        ..Default::default()
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
+        shared.stages.lock().unwrap().push(s);
+    }
+
+    /// Такт заморожен паузой дебаггера посередине: хост не должен двигать
+    /// номер такта, писать `VF_POSE_LOG` и читать статистику — всё это
+    /// будет при разморозке одним полным тактом.
+    pub fn dbg_frozen(&self) -> bool {
+        self.dbg_done != 0
+    }
+
+    /// Пауза вкл/выкл из кадра. При входе в паузу снимки прошлых стадий
+    /// сбрасываются (кольцо стадий = текущий замороженный такт).
+    pub fn dbg_pause(&mut self, on: bool) -> bool {
+        let Some(shared) = self.dbg_shared.as_ref() else {
+            return false;
+        };
+        shared.ctl.paused.store(on, std::sync::atomic::Ordering::Release);
+        if on {
+            shared.stages.lock().unwrap().clear();
+            shared.ctl.step_stage.store(0, std::sync::atomic::Ordering::Release);
+            shared.ctl.view_stage.store(-1, std::sync::atomic::Ordering::Release);
+        } else {
+            shared.ctl.step_stage.store(0, std::sync::atomic::Ordering::Release);
+            // Снятая пауза: снимки стадий больше не актуальны — кадр их не рисует.
+            shared.stages.lock().unwrap().clear();
+        }
+        println!(
+            "[dbg] конвейер {}: такт из {} стадий",
+            if on { "на паузе" } else { "продолжен" },
+            if on { self.stage_table.len() } else { 0 }
+        );
+        on
+    }
+
+    /// Связать управление дебаггера (Arc из Live). Вызывается при `dbg_set`.
+    pub fn dbg_bind(&mut self, shared: std::sync::Arc<crate::dbg::DbgShared>) {
+        self.dbg_shared = Some(shared);
     }
 
     /// Строки последнего закрытого окна — для оверлея в окне.
@@ -4977,6 +5203,10 @@ impl GpuSim {
             unsafe { vf_note_bank_publish(self.ctx, bank as u32, read_by) };
         }
 
+        /* Дебаггер кадров (F3+D): тень импульсов + таблица стадий — общий
+         * хвост для обоих путей такта (см. `dbg_finalize`). */
+        self.dbg_finalize(&mut steps);
+
         let mut keep: Vec<Vec<*mut c_void>> = steps.iter().map(|s| s.bufs.clone()).collect();
         let push_keep: Vec<Push> = steps.iter().map(|s| s.push).collect();
         let pipes = self.pipes.clone();
@@ -5011,6 +5241,72 @@ impl GpuSim {
             .collect();
         let wait_ptr = if waits.is_empty() { std::ptr::null() } else { waits.as_ptr() };
         let wait_n = waits.len() as u32;
+        /* Пауза по стадиям (дебаггер кадров, ←/→): ОТСЮДА и до самого конца
+         * такт идёт тем же списком dispatch'ей — тот же `ds`, собранный из
+         * тех же `steps`, ничего не дублируется. В паузе наружу уходит
+         * один шаг за вызов и поток НЕ блокируется: окно продолжает
+         * рисовать, а хост не двигает такт (см. `dbg_frozen`).
+         * `dbg_done > 0` без паузы — сняли паузу посреди такта: дочитаем
+         * остаток и допустим обычный хвост. С нулём и без паузы — ветка
+         * ложна, submit ниже бит-в-бит прежний. */
+        let n_all = ds.len();
+        let from = self.dbg_done.min(n_all);
+        let gated = self.dbg_on && self.dbg_shared.as_ref().map_or(false, |s| s.ctl.paused());
+        if self.dbg_done > 0 && self.dbg_n_all != n_all && gated {
+            /* Геометрия перестроилась под паузой — список шагов другой,
+             * шаг с прежнего индекса продолжаться не может. Хост увидит
+             * это по unfreeze. */
+            return;
+        }
+        let run_to = if gated {
+            let req = self.dbg_shared.as_ref().unwrap().ctl.take_step_stage().max(0) as usize;
+            (from + req).min(n_all)
+        } else {
+            n_all
+        };
+        let mut submitted = false;
+        if from > 0 || gated {
+            for k in from..run_to {
+                let t0 = std::time::Instant::now();
+                /* Ожидания (чтение банка кадром) — на первом чанке: дальше
+                 * очередь такта уже упорядочена. Синхронно: снимок стадии
+                 * читает хостом сразу после шага. */
+                let first = k == 0;
+                unsafe {
+                    let st = if self.split {
+                        vf_run_stream(
+                            self.ctx,
+                            ds[k..k + 1].as_mut_ptr(),
+                            1,
+                            VF_STREAM_TICK,
+                            if first { wait_ptr } else { std::ptr::null() },
+                            if first { wait_n } else { 0 },
+                            1,
+                        )
+                    } else {
+                        vf_run(self.ctx, ds[k..k + 1].as_mut_ptr(), 1)
+                    };
+                    check_status(st, "frame_gpu_contacts dbg step");
+                }
+                if gated {
+                    self.dbg_snap_stage(k, t0.elapsed().as_secs_f64() as f32 * 1000.0);
+                }
+            }
+            self.dbg_done = run_to;
+            self.dbg_n_all = n_all;
+            if let Some(s) = self.dbg_shared.as_ref() {
+                s.ctl.set_cur(self.dbg_done.saturating_sub(1));
+            }
+            if self.dbg_done < n_all {
+                /* Такт заморожен на стадии: ни публикации, ни счёта тактов,
+                 * ни чтения статистики — всё это придёт при разморозке. */
+                return;
+            }
+            self.dbg_done = 0;
+            self.dbg_n_all = 0;
+            submitted = true; // remainder/whole tick already dispatched above
+        }
+        if !submitted {
         unsafe {
             let st = if self.split {
                 /* Такт — на compute-очереди с приоритетом 0.0. Кадр на graphics
@@ -5030,6 +5326,7 @@ impl GpuSim {
                 vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32)
             };
             check_status(st, if async_submit { "vf_run_async" } else { "frame_gpu_contacts" });
+        }
         }
         if self.split {
             /* Значение таймлайна, которым ЭТОТ submit сигналит такт, — по нему
@@ -5220,7 +5517,7 @@ impl GpuSim {
         /* Таблица стадий — ТОЛЬКО дебаггеру: с выключенным отладчиком такт
          * не платит ни за аллокацию, ни за проход по списку — обычный путь
          * остаётся бит-в-бит тем же submit'ом того же `steps`. */
-        self.stage_table = if self.dbg_on { stage_infos(&steps) } else { Vec::new() };
+        self.dbg_finalize(&mut steps);
 
         let mut bufs_keep: Vec<Vec<*mut c_void>> =
             steps.iter().map(|s| s.bufs.clone()).collect();
@@ -7105,6 +7402,113 @@ impl GpuSim {
             );
         }
         w[0]
+    }
+
+    /// Дебаггер кадров: счётчики широкого прохода SDF — [пар текущего
+    /// подшага, дроп по буферу, вне покрытия диспатча, пар без узлов,
+    /// блоков посещено, блоков пропущено]. Два последних — только когда
+    /// гистограмма включена (дебаггер включает её сам, см. `dbg_set`).
+    /// Зовётся ТОЛЬКО при включённом дебаггере.
+    pub fn read_sdf_dbg_counters(&self) -> [u32; 6] {
+        let mut w = [0u32; SDF_CNT_WORDS];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_paircnt,
+                    0,
+                    w.as_mut_ptr() as *mut c_void,
+                    SDF_CNT_WORDS * 4,
+                ),
+                "read_sdf_dbg_counters",
+            );
+        }
+        [
+            w[SDF_PAIRS],
+            w[SDF_PAIR_DROP],
+            w[SDF_PAIR_DISP],
+            w[SDF_PAIR_EMPTY],
+            w[SDF_HIST_BLOCKS],
+            w[SDF_HIST_SKIP],
+        ]
+    }
+
+    /// Дебаггер кадров: список пар последнего подшага (у списка жизнь —
+    /// один подшаг, см. комментарий в `frame_gpu_contacts_impl`). Не более
+    /// `limit` записей; 0 — без лимита. Зовётся только при включённом
+    /// дебаггере: вне его буфер пар с устройства не читается.
+    pub fn read_sdf_pairs_dbg(&self, limit: usize) -> Vec<[u32; 2]> {
+        let cnt = self.read_sdf_dbg_counters()[0] as usize;
+        let n = cnt.min(self.sdf_pair_slots).min(if limit == 0 { usize::MAX } else { limit });
+        let mut out = vec![[0u32; 2]; n];
+        if n == 0 {
+            return out;
+        }
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_pairs,
+                    0,
+                    out.as_mut_ptr() as *mut c_void,
+                    n * 8,
+                ),
+                "read_sdf_pairs_dbg",
+            );
+        }
+        out
+    }
+
+    /// Дебаггер кадров: габариты тел из `baabb` (мин/макс на тело), как их
+    /// видит широкая фаза. Только при включённом дебаггере.
+    pub fn read_aabbs_dbg(&self) -> Vec<([f32; 3], [f32; 3])> {
+        let mut raw = vec![0f32; self.n * 8];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.baabb,
+                    0,
+                    raw.as_mut_ptr() as *mut c_void,
+                    raw.len() * 4,
+                ),
+                "read_aabbs_dbg",
+            );
+        }
+        (0..self.n)
+            .map(|i| {
+                ([raw[i * 8], raw[i * 8 + 1], raw[i * 8 + 2]], [raw[i * 8 + 4], raw[i * 8 + 5], raw[i * 8 + 6]])
+            })
+            .collect()
+    }
+
+    /// Дебаггер кадров: импульсы солвера по слотам контактов — приращения
+    /// скоростей тела A и партнёра B (`imp[2·slot]`, `imp[2·slot+1]` в
+    /// `solve_apply.comp`), ровно в той раскладке, что лежала в буфере на
+    /// конец такта. Только при включённом дебаггере.
+    pub fn read_impulses_dbg(&self) -> Vec<[[f32; 3]; 2]> {
+        let mut raw = vec![0f32; self.n * CAP * 16];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.dbg_imp,
+                    0,
+                    raw.as_mut_ptr() as *mut c_void,
+                    raw.len() * 4,
+                ),
+                "read_impulses_dbg",
+            );
+        }
+        let out: Vec<[[f32; 3]; 2]> = (0..self.n * CAP)
+            .map(|k| {
+                [
+                    [raw[k * 16], raw[k * 16 + 1], raw[k * 16 + 2]],
+                    [raw[k * 16 + 4], raw[k * 16 + 5], raw[k * 16 + 6]],
+                ]
+            })
+            .collect();
+        out
     }
 
     /* ---------------- ГИСТОГРАММА РАБОТЫ ПО ПАРАМ (VF_PAIR_HIST) ----------------
