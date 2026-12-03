@@ -1,0 +1,33 @@
+#version 450
+// Копия слов импульсов солвера для дебаггера кадров (F3+D).
+//
+// Буфер `imp` живёт в device-local памяти: читать его с CPU нельзя, а делать
+// его host-visible ради отладчика — значит замедлить солвер на реальной карте.
+// Поэтому дебаггер при включении добавляет в такт ЭТУ стадию: линейная копия
+// в host-visible тень, ровно тем же списком стадий, что и остальное (см.
+// `stage_infos` в sim.rs). С выключенным дебаггером шага в списке нет.
+//
+// Блоки: 256 на измерение; слово (vec4) i копируется, когда i < prm0.x.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Dst { vec4 dst[]; };
+layout(std430, set = 0, binding = 1) buffer Src { readonly vec4 src[]; };
+
+layout(push_constant) uniform Push
+{
+    vec4 prm0;   // x — число слов
+    vec4 prm1;
+    ivec4 grid;
+    vec4 lo;
+    vec4 hi;
+    vec4 prm2;
+} pc;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i < uint(pc.prm0.x)) {
+        dst[i] = src[i];
+    }
+}

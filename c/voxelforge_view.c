@@ -55,6 +55,9 @@ typedef struct gpu_shape {
     VkDeviceMemory vmem, imem;
     uint32_t n_idx;
     int is_lines;
+    /* Линия RGB: вершина 7 float (pos3 + RGBA4) вместо 3; ёмкость vbuf. */
+    int rgb;
+    VkDeviceSize vcap;
 } gpu_shape;
 
 struct vf_view {
@@ -112,6 +115,8 @@ struct vf_view {
     VkPipeline pipe_mesh, pipe_line;
     /* Линии БЕЗ проверки глубины — габариты тел (F3+B): бокс виден сквозь меш. */
     VkPipeline pipe_line_xray;
+    /* Линии с цветом на вершину (дебаггер кадров): альфа-смешивание включено. */
+    VkPipeline pipe_line_rgb, pipe_line_rgb_xray;
     VkPipelineLayout lay_mesh, lay_line;
     /* Оверлей диагностики: треугольники в NDC с цветом на вершине, без
      * дескрипторов и push-констант. Вершины собираются на CPU каждый кадр. */
@@ -154,6 +159,10 @@ struct vf_view {
     uint32_t box_n;
     int boxes_ok;
     char boxes_line[128];
+    /* Строка HUD дебаггера кадров (такт/стадия/слои/трейс): живёт, пока
+     * дебаггер включён, рисуется в панели F3 строкой ниже [boxes]. */
+    int dbg_ok;
+    char dbg_line[240];
     /* Строка-объявление (F5: путь снимка) и момент, до которого её рисовать.
      * Время — SDL_GetTicks (мс с запуска), поэтому срок не зависит от частоты
      * кадров. Только оверлей F3: диагностическая строка, а не HUD. */
@@ -305,6 +314,9 @@ struct vf_view {
      * опрос состояния — только «зажата», поэтому переключение ловим по фронту
      * 0→1, а не по самому факту удержания. */
     int f3_prev;
+    /* Фронты клавиш дебаггера кадров (стрелки/Tab/D) — тот же принцип, что
+     * у f3_prev: событие считается один раз на нажатие, автоповтор мимо. */
+    int tab_prev, up_prev, down_prev, left_prev, right_prev, d_prev;
 
     float vp[16];
     float eye[4];
@@ -563,13 +575,19 @@ static VkPipeline make_pipeline(vf_view *v, VkPipelineLayout lay, VkShaderModule
     st[1].module = fs;
     st[1].pName = "main";
 
-    VkVertexInputBindingDescription bind = {0, sizeof(float) * (lines ? 3 : 6), VK_VERTEX_INPUT_RATE_VERTEX};
+    /* lines: 0 — меш (pos+nrm), 1 — линии (pos), 2 — линии с цветом на
+     * вершину (pos+RGBA) для дебаггера кадров; у них и смешивание включено. */
+    VkVertexInputBindingDescription bind = {0, sizeof(float) * (lines == 2 ? 7 : lines ? 3 : 6),
+                                            VK_VERTEX_INPUT_RATE_VERTEX};
     VkVertexInputAttributeDescription attr[2] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
-                                                 {1, 0, VK_FORMAT_R32G32B32_SFLOAT, sizeof(float) * 3}};
+                                                 {1, 0,
+                                                  lines == 2 ? VK_FORMAT_R32G32B32A32_SFLOAT
+                                                             : VK_FORMAT_R32G32B32_SFLOAT,
+                                                  sizeof(float) * 3}};
     VkPipelineVertexInputStateCreateInfo vin = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vin.vertexBindingDescriptionCount = 1;
     vin.pVertexBindingDescriptions = &bind;
-    vin.vertexAttributeDescriptionCount = lines ? 1 : 2;
+    vin.vertexAttributeDescriptionCount = lines ? (lines == 2 ? 2 : 1) : 2;
     vin.pVertexAttributeDescriptions = attr;
 
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -595,6 +613,14 @@ static VkPipeline make_pipeline(vf_view *v, VkPipelineLayout lay, VkShaderModule
 
     VkPipelineColorBlendAttachmentState cba = {0};
     cba.colorWriteMask = 0xF;
+    if (lines == 2) {
+        /* Цветные линии дебаггера: альфа из вершины (полупрозрачные концы пар). */
+        cba.blendEnable = VK_TRUE;
+        cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    }
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = 1;
     cb.pAttachments = &cba;
@@ -1285,6 +1311,18 @@ static int make_swapchain_shaders(vf_view *v) {
     vkDestroyShaderModule(v->dev, lfs, NULL);
     if (!v->pipe_mesh || !v->pipe_line) return 0;
 
+    /* Цветные линии дебаггера — необязательны: без них окно поднимается,
+     * слои трейса просто не рисуются (числа остаются в консоли/HUD). */
+    VkShaderModule rvs = load_shader(v->dev, v->shader_dir, "view_line_rgb.vert.spv");
+    VkShaderModule rfs = load_shader(v->dev, v->shader_dir, "view_line_rgb.frag.spv");
+    if (rvs && rfs) {
+        v->pipe_line_rgb = make_pipeline(v, v->lay_line, rvs, rfs, 2, 0);
+        v->pipe_line_rgb_xray = make_pipeline(v, v->lay_line, rvs, rfs, 2, 1);
+    }
+    if (rvs) vkDestroyShaderModule(v->dev, rvs, NULL);
+    if (rfs) vkDestroyShaderModule(v->dev, rfs, NULL);
+    if (!v->pipe_line_rgb) fprintf(stderr, "[view] линии дебаггера недоступны (нет view_line_rgb SPIR-V)\n");
+
     /* Оверлей диагностики — необязателен: если SPIR-V для него нет, окно
      * обязано подняться, а оверлей просто не рисуется (числа остаются в
      * консоли). Поэтому ошибки здесь не валят инициализацию. */
@@ -1476,6 +1514,31 @@ int vf_view_poll(vf_view *v, vf_input *in) {
             case SDLK_F5:
                 if (!e.key.repeat) in->key_f5 = 1;
                 break;
+            case SDLK_TAB:
+            case SDLK_UP:
+            case SDLK_DOWN:
+            case SDLK_LEFT:
+            case SDLK_RIGHT:
+                /* Дебаггер кадров: шаг по тактам/стадиям и слои. Автоповтор
+                 * не в счёт (как F3): с ним одно нажатие улетает в конец. */
+                if (!e.key.repeat) {
+                    switch (e.key.scancode) {
+                    case SDL_SCANCODE_TAB:   in->key_tab = 1; break;
+                    case SDL_SCANCODE_UP:    in->key_up = 1; break;
+                    case SDL_SCANCODE_DOWN:  in->key_down = 1; break;
+                    case SDL_SCANCODE_LEFT:  in->key_left = 1; break;
+                    case SDL_SCANCODE_RIGHT: in->key_right = 1; break;
+                    default: break;
+                    }
+                }
+                break;
+            case SDLK_D:
+                /* F3+D: D при активном F3 — вкл/выкл дебаггера кадров.
+                 * Отдельный флаг: key_d — движение камеры, F3 — панель;
+                 * спорить с ними нельзя, поэтому комбинация своей меткой. */
+                if (!e.key.repeat && SDL_GetKeyboardState(NULL)[SDL_SCANCODE_F3])
+                    in->key_f3d = 1;
+                break;
             case SDLK_ESCAPE: in->alive = 0; break;
             default: break;
             }
@@ -1504,6 +1567,20 @@ int vf_view_poll(vf_view *v, vf_input *in) {
         int f3 = ks[SDL_SCANCODE_F3] ? 1 : 0;
         if (f3 && !v->f3_prev) in->key_f3 = 1;
         v->f3_prev = f3;
+        /* Клавиши дебаггера кадров: тот же фронт без автоповтора. Событийная
+         * ветка их может не донести (KMS без текстового ввода) — берём и тут. */
+        int tab = ks[SDL_SCANCODE_TAB] ? 1 : 0;
+        int up = ks[SDL_SCANCODE_UP] ? 1 : 0, dn = ks[SDL_SCANCODE_DOWN] ? 1 : 0;
+        int lf = ks[SDL_SCANCODE_LEFT] ? 1 : 0, rt = ks[SDL_SCANCODE_RIGHT] ? 1 : 0;
+        if (tab && !v->tab_prev) in->key_tab = 1;
+        if (up && !v->up_prev) in->key_up = 1;
+        if (dn && !v->down_prev) in->key_down = 1;
+        if (lf && !v->left_prev) in->key_left = 1;
+        if (rt && !v->right_prev) in->key_right = 1;
+        v->tab_prev = tab; v->up_prev = up; v->down_prev = dn;
+        v->left_prev = lf; v->right_prev = rt;
+        if (in->key_d && !v->d_prev && f3) in->key_f3d = 1;
+        v->d_prev = in->key_d;
     }
     SDL_MouseButtonFlags flags = SDL_GetMouseState(&in->mx, &in->my);
     in->lmb = (flags & SDL_BUTTON_LMASK) != 0;
@@ -1571,8 +1648,10 @@ static int32_t add_shape(vf_view *v, const void *verts, VkDeviceSize vsize,
         vkUnmapMemory(v->dev, g->imem);
         g->n_idx = ni;
     } else {
-        g->n_idx = (uint32_t)(vsize / (sizeof(float) * 3));
+        g->rgb = (lines == 2);
+        g->n_idx = (uint32_t)(vsize / (sizeof(float) * (lines == 2 ? 7 : 3)));
     }
+    g->vcap = vsize;
     return v->n_shapes++;
 }
 
@@ -1598,6 +1677,61 @@ int32_t vf_view_add_mesh(vf_view *v, const float *pos, const float *nrm, uint32_
 
 int32_t vf_view_add_lines(vf_view *v, const float *pts, uint32_t n_lines) {
     return add_shape(v, pts, sizeof(float) * 3 * n_lines * 2, NULL, 0, 1);
+}
+
+/* Линии с цветом на вершину: pos3+RGBA (7 float) — дебаггер кадров.
+ * Ёмкость shape задаётся первым вызовом: перерисовка идёт через
+ * vf_view_update_lines_rgb, без нового буфера на кадр. */
+int32_t vf_view_add_lines_rgb(vf_view *v, const float *pts, const float *cols,
+                              uint32_t n_lines) {
+    if (!pts || !cols || n_lines == 0) return -1;
+    size_t nv = (size_t)n_lines * 2;
+    float *buf = malloc(nv * 7 * sizeof(float));
+    if (!buf) return -1;
+    for (size_t i = 0; i < nv; i++) {
+        memcpy(buf + i * 7, pts + i * 3, 3 * sizeof(float));
+        memcpy(buf + i * 7 + 3, cols + i * 4, 4 * sizeof(float));
+    }
+    int32_t id = add_shape(v, buf, (VkDeviceSize)nv * 7 * sizeof(float), NULL, 0, 2);
+    free(buf);
+    return id;
+}
+
+/* Перезалить вершины линейной формы поверх прежнего буфера. Емкость — от
+ * создания; просили больше — рисуем сколько влезло (обрезка, не UB). */
+static int update_lines_impl(vf_view *v, int32_t lines, const float *pts,
+                             const float *cols, uint32_t n_verts) {
+    if (!v->recording || lines < 0 || lines >= v->n_shapes) return 0;
+    gpu_shape *g = &v->shapes[lines];
+    if (!g->is_lines) return 0;
+    size_t vbytes = sizeof(float) * (g->rgb ? 7 : 3);
+    VkDeviceSize bytes = (VkDeviceSize)n_verts * vbytes;
+    if (bytes > g->vcap) bytes = g->vcap;
+    uint32_t fit = (uint32_t)(bytes / vbytes);
+    void *p = NULL;
+    if (vkMapMemory(v->dev, g->vmem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) return 0;
+    if (!g->rgb) {
+        memcpy(p, pts, (size_t)bytes);
+    } else {
+        float *dst = (float *)p;
+        for (uint32_t i = 0; i < fit; i++) {
+            memcpy(dst + i * 7, pts + (size_t)i * 3, 3 * sizeof(float));
+            memcpy(dst + i * 7 + 3, cols + (size_t)i * 4, 4 * sizeof(float));
+        }
+    }
+    vkUnmapMemory(v->dev, g->vmem);
+    g->n_idx = fit;
+    return 1;
+}
+
+int vf_view_update_lines(vf_view *v, int32_t lines, const float *pts, uint32_t n_verts) {
+    return update_lines_impl(v, lines, pts, NULL, n_verts);
+}
+
+int vf_view_update_lines_rgb(vf_view *v, int32_t lines, const float *pts,
+                             const float *cols, uint32_t n_verts) {
+    if (!pts || !cols) return 0;
+    return update_lines_impl(v, lines, pts, cols, n_verts);
 }
 
 // ---------------------------------------------------------------- кадр
@@ -2070,7 +2204,14 @@ static void draw_lines_impl(vf_view *v, int32_t lines, const float *model, const
     if (!v->recording || lines < 0 || lines >= v->n_shapes) return;
     gpu_shape *g = &v->shapes[lines];
     if (!g->is_lines) return;
-    VkPipeline pipe = xray && v->pipe_line_xray ? v->pipe_line_xray : v->pipe_line;
+    /* Пайплайн выбирается по разметке вершины: RGB-буфер в обычный линейный
+     * пайплайн bindить нельзя (stride 28 против 12), наоборот — тем более. */
+    VkPipeline pipe;
+    if (g->rgb)
+        pipe = xray && v->pipe_line_rgb_xray ? v->pipe_line_rgb_xray : v->pipe_line_rgb;
+    else
+        pipe = xray && v->pipe_line_xray ? v->pipe_line_xray : v->pipe_line;
+    if (!pipe) return;
     vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdBindDescriptorSets(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->lay_line, 0, 1, &v->dset, 0, NULL);
     vkCmdPushConstants(v->cmd, v->lay_line, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -2090,6 +2231,13 @@ void vf_view_draw_lines(vf_view *v, int32_t lines, const float *model, const flo
  * меш (иначе дальняя грань спрятана за телом и «коробка» читается половиной). */
 void vf_view_draw_lines_xray(vf_view *v, int32_t lines, const float *model, const float *tint) {
     draw_lines_impl(v, lines, model, tint, 1);
+}
+
+/* Линии дебаггера (RGB shape): пайплайн выбирается по разметке вершины
+ * внутри draw_lines_impl; xray — сквозь меш (концы пар видно из-за тел). */
+void vf_view_draw_lines_rgb(vf_view *v, int32_t lines, const float *model,
+                            const float *tint, int xray) {
+    draw_lines_impl(v, lines, model, tint, xray);
 }
 
 // ---------------------------------------------------------------- оверлей стадий
@@ -2246,6 +2394,7 @@ static void draw_perf_overlay(vf_view *v) {
             + lh * (float)(nrows ? nrows + 2 + (v->perf_scene_ok ? 1 : 0)
                                       + (v->perf_mesh_ok ? 1 : 0)
                                       + (v->boxes_ok ? 1 : 0)
+                                      + (v->dbg_ok ? 1 : 0)
                                       + (v->ccd_ok ? 1 : 0)
                                       + (v->pairs_ok ? 1 : 0)
                             : 2)
@@ -2420,6 +2569,13 @@ static void draw_perf_overlay(vf_view *v) {
         char bl[128];
         snprintf(bl, sizeof bl, "%.110s", v->boxes_line);
         ui_text(v, x0 + 12, y_after_body + 4, sc, head, bl);
+        y_after_body += lh;
+    }
+    /* Дебаггер кадров: такт/стадия/слои/трейс — сразу под [boxes]. */
+    if (v->dbg_ok) {
+        char dl[240];
+        snprintf(dl, sizeof dl, "%.160s", v->dbg_line);
+        ui_text(v, x0 + 12, y_after_body + 4, sc, head, dl);
         y_after_body += lh;
     }
     if (v->ccd_ok) {
@@ -2627,6 +2783,16 @@ void vf_view_boxes_line(vf_view *v, const char *line) {
         return;
     }
     snprintf(v->boxes_line, sizeof(v->boxes_line), "%s", line);
+}
+
+void vf_view_dbg_line(vf_view *v, const char *line) {
+    if (!v) return;
+    v->dbg_ok = line != NULL;
+    if (!line) {
+        v->dbg_line[0] = '\0';
+        return;
+    }
+    snprintf(v->dbg_line, sizeof(v->dbg_line), "%s", line);
 }
 
 /* Подписи боксов: экранные координаты уже посчитал хост (он один знает

@@ -20,6 +20,10 @@ typedef struct vf_input {
     int lmb_pressed;    // нажатие в этом кадре
     int key_space, key_r, key_t, key_f, key_f3, key_b, key_f5;
     int key_w, key_a, key_s, key_d, key_q, key_e;
+    /* Дебаггер физических кадров (docs/plan-physics-debugger.md):
+     * key_f3d — D при зажжённом F3 (вкл/выкл); стрелки и Tab — шаг и слои.
+     * Фронт нажатия, автоповтор не считается (как F3). */
+    int key_f3d, key_tab, key_up, key_down, key_left, key_right;
     int shift, ctrl;
 } vf_input;
 
@@ -151,6 +155,26 @@ void vf_view_camera(vf_view *v, const float *vp, const float *eye, float near_m,
 int32_t vf_view_add_mesh(vf_view *v, const float *pos, const float *nrm, uint32_t nv,
                          const uint32_t *idx, uint32_t ni);
 int32_t vf_view_add_lines(vf_view *v, const float *pts, uint32_t n_lines);
+
+/* Линии с цветом на вершину (RGBA): дебаггер кадров — «свой цвет у пары».
+ * pts — 6 float на линию (конец, начало), cols — 8 float (RGBA ×2).
+ * Рисуется vf_view_draw_lines_rgb с альфа-смешиванием. */
+int32_t vf_view_add_lines_rgb(vf_view *v, const float *pts, const float *cols,
+                              uint32_t n_lines);
+/* Перезалить вершины ЛинейНОЙ формы (её id от add_lines/add_lines_rgb):
+ * геометрия дебаггера перестраивается каждый кадр, а новый add_shape
+ * значил бы новый VkBuffer на кадр. ёмкость формы — та, что была при
+ * создании; больше ёмкости — вершины обрезаются, возвращается 0. */
+int vf_view_update_lines(vf_view *v, int32_t lines, const float *pts, uint32_t n_verts);
+int vf_view_update_lines_rgb(vf_view *v, int32_t lines, const float *pts,
+                             const float *cols, uint32_t n_lines);
+/* Линии RGB: tint перемножается с цветом вершины; xray — без проверки глубины
+ * (полупрозрачные концы пар видны сквозь меш, как боксы F3+B). */
+void vf_view_draw_lines_rgb(vf_view *v, int32_t lines, const float *model,
+                            const float *tint, int xray);
+
+/* Строка HUD дебаггера в панели F3 (такт/стадия/слои/трейс). NULL — убрать. */
+void vf_view_dbg_line(vf_view *v, const char *line);
 
 /* Меш целиком лежит в буферах ядра (вершины и индексы пишет compute на том же
  * девайсе): рисуется vkCmdDrawIndexedIndirect, счётчик индексов приходит из
