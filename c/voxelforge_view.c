@@ -314,6 +314,9 @@ struct vf_view {
      * опрос состояния — только «зажата», поэтому переключение ловим по фронту
      * 0→1, а не по самому факту удержания. */
     int f3_prev;
+    /* F7 — одиночный переключатель дебаггера кадров: аккорд F3+D неудобен,
+     * а Tab без включённого дебаггера молчит и выглядит как «не работает». */
+    int f7_prev;
     /* Фронты клавиш дебаггера кадров (стрелки/Tab/D) — тот же принцип, что
      * у f3_prev: событие считается один раз на нажатие, автоповтор мимо. */
     int tab_prev, up_prev, down_prev, left_prev, right_prev, d_prev;
@@ -1519,6 +1522,12 @@ int vf_view_poll(vf_view *v, vf_input *in) {
             case SDLK_F5:
                 if (!e.key.repeat) in->key_f5 = 1;
                 break;
+            /* F7 — дебаггер физических кадров (одиночная клавиша; F3+D остаётся
+             * как альтернатива). Автоповтор не считаем: иначе удержание мигало
+             * бы режимом каждый кадр. */
+            case SDLK_F7:
+                if (!e.key.repeat) in->key_f7 = 1;
+                break;
             case SDLK_TAB:
             case SDLK_UP:
             case SDLK_DOWN:
@@ -1550,6 +1559,8 @@ int vf_view_poll(vf_view *v, vf_input *in) {
             /* Раскладка может дать другой keycode на той же физической клавише —
              * F3 ловим ещё и по scancode. */
             if (e.key.scancode == SDL_SCANCODE_F3 && !e.key.repeat) in->key_f3 = 1;
+            /* Раскладка может дать другой keycode на F7 — ловим и по scancode. */
+            if (e.key.scancode == SDL_SCANCODE_F7 && !e.key.repeat) in->key_f7 = 1;
             break;
         default:
             break;
@@ -1572,6 +1583,9 @@ int vf_view_poll(vf_view *v, vf_input *in) {
         int f3 = ks[SDL_SCANCODE_F3] ? 1 : 0;
         if (f3 && !v->f3_prev) in->key_f3 = 1;
         v->f3_prev = f3;
+        int f7 = ks[SDL_SCANCODE_F7] ? 1 : 0;
+        if (f7 && !v->f7_prev) in->key_f7 = 1;
+        v->f7_prev = f7;
         /* Клавиши дебаггера кадров: тот же фронт без автоповтора. Событийная
          * ветка их может не донести (KMS без текстового ввода) — берём и тут. */
         int tab = ks[SDL_SCANCODE_TAB] ? 1 : 0;

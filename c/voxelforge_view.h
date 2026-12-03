@@ -23,7 +23,7 @@ typedef struct vf_input {
     /* Дебаггер физических кадров (docs/plan-physics-debugger.md):
      * key_f3d — D при зажжённом F3 (вкл/выкл); стрелки и Tab — шаг и слои.
      * Фронт нажатия, автоповтор не считается (как F3). */
-    int key_f3d, key_tab, key_up, key_down, key_left, key_right;
+    int key_f3d, key_f7, key_tab, key_up, key_down, key_left, key_right;
     int shift, ctrl;
 } vf_input;
 
