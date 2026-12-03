@@ -728,6 +728,11 @@ const P_TEXPROBE: usize = 41;
 /// Карта минимумов по блокам 4³ (`sdf_blockmin.comp`): слово на блок поля —
 /// по ней контакт пропускает блоки перебора БЕЗ запаса маржи (точное условие).
 const P_SDFBLOCK: usize = 42;
+/// СТРАХОВКА ОТ ПРОСКОКА ЧЕРЕЗ СТАТИКУ (`static_clamp.comp`): опора тела
+/// вдоль нормали плоскости — из ЕГО СОБСТВЕННОГО ПОЛЯ (бисекция до смены
+/// знака f), без ветки «это шар». Идёт последним шагом подшага (после
+/// интегрирования позы). `VF_STATIC_CLAMP=0` — выключить для A/B.
+const P_STATICCLAMP: usize = 44;
 /// ДЕТЕКТОР НЕЧИСЕЛ (`VF_NAN_TRACE=1`, `nan_scan.comp`): читает буфер тел и
 /// складывает в отчёт первый случай, когда поле позы/скорости стало NaN/inf.
 /// Ставится хостом ПОСЛЕ КАЖДОЙ стадии подшага — так видно, на какой именно
@@ -739,7 +744,7 @@ const P_NANSCAN: usize = 43;
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
 /// стадии в диагностике производительности, поэтому список — единственный
 /// источник правды и для загрузки, и для таблицы.
-pub const PIPE_NAMES: [&str; 44] = [
+pub const PIPE_NAMES: [&str; 45] = [
     "integrate",
     "clear",
     "count",
@@ -784,9 +789,10 @@ pub const PIPE_NAMES: [&str; 44] = [
     "sdf_tex_probe",
     "sdf_blockmin",
     "nan_scan",
+    "static_clamp",
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
-const PIPE_BUFNS: [u32; 44] = [
+const PIPE_BUFNS: [u32; 45] = [
     /* integrate: + list/lcount/manif — прогрев импульсов контактов;
      * sleep: + список примитивов статики (пробуждение по опоре, binding 1) */
     4, 3, 2, 3, 4, 5, 4, 2,
@@ -812,6 +818,9 @@ const PIPE_BUFNS: [u32; 44] = [
     5, 3,
     /* nan_scan: тела + список контактов + счётчики + отчёт */
     4,
+    /* static_clamp: тела + примитивы статики + сдвиг коррекции +
+     * дескрипторы поля + значения поля */
+    5,
 ];
 /// Пайплайны, которые читают поле через `sampler3D` (`set = 1`): массив
 /// образов по числу слотов. У остальных набора 1 нет вовсе, поэтому их SPIR-V
@@ -1730,6 +1739,10 @@ pub struct GpuSim {
     /// числами, а не догадками; по умолчанию обе включены.
     pub dep_rot: bool,
     pub dep_move: bool,
+    /// СТРАХОВКА ОТ ПРОСКОКА ЧЕРЕЗ СТАТИКУ (`static_clamp.comp`): опора тела
+    /// вдоль нормали плоскости — бисекцией по ЕГО СОБСТВЕННОМУ ПОЛЮ, без
+    /// ветки «это шар». По умолчанию включена; `VF_STATIC_CLAMP=0` — A/B-откат.
+    pub static_clamp: bool,
     /// A/B bias глубины в солвере: `VF_BIAS=0` выключает (`solve_contacts.comp`,
     /// бит 128 в `pc.hi.w`).
     pub bias_on: bool,
@@ -3331,6 +3344,8 @@ impl GpuSim {
             warm_start: !matches!(std::env::var("VF_WARM").as_deref(), Ok("0")),
             dep_rot: !matches!(std::env::var("VF_DEP_ROT").as_deref(), Ok("0")),
             dep_move: !matches!(std::env::var("VF_DEP_MOVE").as_deref(), Ok("0")),
+            /* Страховка статики — по умолчанию включена; см. `static_clamp`. */
+            static_clamp: !matches!(std::env::var("VF_STATIC_CLAMP").as_deref(), Ok("0")),
             bias_on: !matches!(std::env::var("VF_BIAS").as_deref(), Ok("0")),
             rot_gate: !matches!(std::env::var("VF_ROTGATE").as_deref(), Ok("0")),
             substeps: 1,
@@ -4781,6 +4796,26 @@ impl GpuSim {
                  * принесённый предыдущими стадиями). */
                 if self.nan_trace {
                     steps.push(self.nan_step(a, push, 5));
+                }
+                /* СТРАХОВКА ОТ ПРОСКОКА ЧЕРЕЗ СТАТИКУ — ПОСЛЕДНИЙ шаг подшага:
+                 * тело не имеет права окончить подшаг поверхностью внутри
+                 * статики. Опора — из собственного поля тела (бисекция), без
+                 * ветки «это шар»; при e = 0 гасится входящая нормальная
+                 * скорость. См. `static_clamp.comp`. */
+                if self.static_clamp {
+                    steps.push(Step {
+                        indirect: None,
+                        pipe: P_STATICCLAMP,
+                        bufs: vec![
+                            a,
+                            self.static_prims,
+                            self.dep_shift,
+                            self.sdf_desc,
+                            self.sdf_vals,
+                        ],
+                        push,
+                        groups: [g_body, 1, 1],
+                    });
                 }
             }
         }
@@ -10194,6 +10229,7 @@ mod shader_caps {
             ("tet_fill.comp", "MAX_ENTRIES", MAX_CELL_TETS),
             ("tet_pairs_flat.comp", "MAX_CELL_TETS", MAX_CELL_TETS),
             ("sdf_contact.comp", "SDF_STRIDE", SDF_STRIDE),
+            ("static_clamp.comp", "SDF_STRIDE", SDF_STRIDE),
             ("sdf_blockmin.comp", "SDF_STRIDE", SDF_STRIDE),
             ("ccd.comp", "SDF_STRIDE", SDF_STRIDE),
             ("shard_field.comp", "SDF_STRIDE", SDF_STRIDE),

@@ -89,11 +89,9 @@ layout(std430, set = 0, binding = 10) readonly buffer BlockMin { float bmin[]; }
  * ТОЛЬКО для поля вида `SDF_KIND_PRIMS` (см. `sdf_is_prims`): у сеточных тел
  * этой ветки нет вовсе — она уходит в `sample_node`/`tex_node`. */
 layout(std430, set = 0, binding = 11) readonly buffer Prims { uvec4 phdr; SdfPrim prims[]; };
-#ifdef VF_FIELD_TEX
-/* Одна текстура (set = 1) на весь мир: дескриптор заводится один раз, поэтому
- * диспатч контакта не переписывает дескрипторы и не платит за это. */
-layout(set = 1, binding = 0) uniform sampler3D field;
-#endif
+/* Сэмплер и функции выборки поля — в `common_field_sample.glsl` (include
+ * ниже, после буферов и местных `qrot`/`qinv_rot`): тот же код нужен
+ * страховке `static_clamp`. */
 
 /* Общая память пары: кандидат каждого потока + признак «контакт есть».
  * Дальше пара живёт МАНИФЕСТОМ: одна нормаль, одна глубина, до 4 точек. */
@@ -279,113 +277,18 @@ ivec3 cand_local(uint key, SdfDesc d) {
     return local;
 }
 
-/* мир → узел (дробный, для трилинейной выборки) */
-vec3 world_to_node(Body bd, SdfDesc d, vec3 w) {
-    return (qinv_rot(bd.quat, w - bd.pos_r.xyz) - d.shift.xyz) / d.step_pad.x;
-}
-
-/* значение в узле: индексы локальные (n - lo), край — зажим, как в
- * NodeField::at на CPU */
-float at_node(SdfDesc d, uint slot, ivec3 n) {
-    ivec3 dm = dims_of(d);
-    ivec3 c = clamp(n, ivec3(0), dm - 1);
-    uint i = (uint(c.z) * uint(dm.y) + uint(c.y)) * uint(dm.x) + uint(c.x);
-    return vals[slot * SDF_STRIDE + i];
-}
-
-#ifdef VF_FIELD_TEX
-/* ---------- АППАРАТНАЯ ВЫБОРКА (sampler3D, VK_FILTER_LINEAR) ----------
+/* ---------- ВЫБОРКА ПОЛЯ: ОБЩИЙ КОД ----------
  *
- * `field[slot]` — тот же массив значений, что лежит в SSBO, но в 3D-образе:
- * узел поля = тексель. Выборка в координатах узлов — это uv = (p + 0.5)/dims:
- * центр узла p лежит в центре текселя p. Край зажимается в
- * [0.5/dims, 1 − 0.5/dims] — ровно та же семантика, что у зажима ИНДЕКСА в
- * `at_node` (крайний тексель повторяется), поэтому выборка за сеткой даёт то
- * же значение, что и раньше.
- *
- * Почему это дешевле: ручная трилинейная выборка — 8 чтений SSBO и 7
- * смешиваний на КАЖДЫЙ узел контакта (миллионы узлов на такт); здесь то же
- * делает блок фильтрации одним обращением.
+ * `world_to_node`, `at_node`, `in_grid`, `trilinear_node` и (при
+ * `VF_FIELD_TEX`) `tex_node`/`texel_node`/`tex_grad` + `sampler3D field` —
+ * в `common_field_sample.glsl`: тот же код теперь нужен и страховке
+ * `static_clamp`, а glslc не передаёт массивы SSBO и сэмплер параметрами,
+ * поэтому общий заголовок подключается ЗДЕСЬ — после буферов (`b`, `vals`,
+ * `regs`) и местных `qrot`/`qinv_rot`, читая их по имени. Арифметика —
+ * посимвольно прежняя, контакт остаётся бит-в-бит собой.
  */
-float tex_node(uint slot, SdfDesc d, vec3 n) {
-    vec4 a = regs[1u + slot * 2u];     /* texel origin области + признак */
-    vec4 b = regs[2u + slot * 2u];     /* dims области в узлах + шаг       */
-    vec3 td = regs[0].xyz;             /* размеры текстуры в текселях      */
-    if (a.w < 0.5) {
-        /* Области НЕТ (слот не влез в раскладку — хост уже сказал об этом
-         * вслух). Читаем SSBO: молча вернуть тексель (0,0,0) — значит отдать
-         * чужое поле и потерять контакт без единого сообщения. */
-        vec3 p = n - vec3(d.lo_dims.xyz);
-        vec3 f = floor(p);
-        vec3 t = p - f;
-        ivec3 i = ivec3(f);
-        float v000 = at_node(d, slot, i + ivec3(0, 0, 0));
-        float v100 = at_node(d, slot, i + ivec3(1, 0, 0));
-        float v010 = at_node(d, slot, i + ivec3(0, 1, 0));
-        float v110 = at_node(d, slot, i + ivec3(1, 1, 0));
-        float v001 = at_node(d, slot, i + ivec3(0, 0, 1));
-        float v101 = at_node(d, slot, i + ivec3(1, 0, 1));
-        float v011 = at_node(d, slot, i + ivec3(0, 1, 1));
-        float v111 = at_node(d, slot, i + ivec3(1, 1, 1));
-        float lo = mix(mix(v000, v100, t.x), mix(v010, v110, t.x), t.y);
-        float hi = mix(mix(v001, v101, t.x), mix(v011, v111, t.x), t.y);
-        return mix(lo, hi, t.z);
-    }
-    /* Тексель = origin + (узел − lo). Зажим В ШЕЙДЕРЕ, а не железом: крайний
-     * тексель области свой, соседняя область не подмешивается. */
-    vec3 t = clamp(a.xyz + (n - vec3(d.lo_dims.xyz)), a.xyz, a.xyz + b.xyz - vec3(1.0));
-    return textureLod(field, (t + 0.5) / td, 0.0).r;
-}
-
-/* ЗНАЧЕНИЕ РОВНО В УЗЛЕ — `texelFetch`, без фильтра: одно чтение вместо
- * восьми тапов.
- *
- * Отсев узлов читает поле партнёра в БЛИЖАЙШЕМ узле (`ivec3(round(nb0))`), а
- * это ровно тот тексель, который залит из SSBO. Линейный фильтр там не нужен и
- * не бесплатен: `texture()` ВСЕГДА тянет 8 тапов, даже когда веса 0/1. После
- * карты минимумов блоков ранний отсев оставляет меньшинство узлов, а платят
- * за него все — замер на RADV: 14.3 мс против 10.9 у SSBO при равных узлах.
- *
- * Координаты — ЦЕЛЫЕ (индекс узла + origin области), поэтому зажим делается
- * арифметикой над индексами, а не нормализованными координатами: тот же зажим,
- * что у `at_node`, и никакой арифметики `(t+0.5)/td`. `dims области` (b.xyz), а
- * не ширина тексельной полосы: выравнивание до 4 не должно давать доступ к
- * чужим текселям.
- *
- * Паритет с чтением того же узла из SSBO — БИТ В БИТ (это тот же тексель без
- * интерполяции); проверяет `sdf_tex_probe.comp` (вид пробы 1) на 10 000 точках
- * (тест `sdf_texel_fetch_is_bit_exact`). */
-float texel_node(uint slot, SdfDesc d, ivec3 n) {
-    vec4 a = regs[1u + slot * 2u];
-    vec4 b = regs[2u + slot * 2u];
-    if (a.w < 0.5) {
-        /* Области нет — тот же SSBO, что и у полного значения. */
-        return at_node(d, slot, n - d.lo_dims.xyz);
-    }
-    ivec3 i = clamp(n - d.lo_dims.xyz, ivec3(0), ivec3(b.xyz) - ivec3(1));
-    return texelFetch(field, ivec3(a.xyz) + i, 0).r;
-}
-
-/* ГРАДИЕНТ ТРИЛИНЕЙНОЙ ИНТЕРПОЛЯЦИИ — ТОЧНЫЙ, а не через полшага.
- *
- * Внутри ячейки V линейна по каждой оси, поэтому dV/dx — это РАЗНОСТЬ значений
- * на двух ГРАНЯХ ячейки вдоль x (обе точки остаются в той же ячейке при ЛЮБОМ
- * t, тогда как центр разности p±0.5 у края ячейки выходит в соседнюю, где
- * наклон другой). Это ровно тот же градиент, что старый `sample_grad` считал
- * из восьми углов, — но углы берутся не чтением SSBO, а двумя обращениями к
- * сэмплеру (по обращению на грань). */
-vec3 tex_grad(uint slot, SdfDesc d, vec3 n) {
-    vec3 p = n - vec3(d.lo_dims.xyz);
-    vec3 t = p - floor(p);
-    float gx = tex_node(slot, d, n + vec3(1.0 - t.x, 0.0, 0.0))
-             - tex_node(slot, d, n - vec3(t.x, 0.0, 0.0));
-    float gy = tex_node(slot, d, n + vec3(0.0, 1.0 - t.y, 0.0))
-             - tex_node(slot, d, n - vec3(0.0, t.y, 0.0));
-    float gz = tex_node(slot, d, n + vec3(0.0, 0.0, 1.0 - t.z))
-             - tex_node(slot, d, n - vec3(0.0, 0.0, t.z));
-    return vec3(gx, gy, gz);
-}
-#endif
+#define VF_WANT_FIELD_TEX
+#include "common_field_sample.glsl"
 
 /* трилинейная выборка в координатах узлов (абсолютных, с lo) */
 float sample_node(SdfDesc d, uint slot, vec3 n) {
@@ -395,21 +298,7 @@ float sample_node(SdfDesc d, uint slot, vec3 n) {
 #ifdef VF_FIELD_TEX
     return tex_node(slot, d, n);
 #else
-    vec3 p = n - vec3(d.lo_dims.xyz);
-    vec3 f = floor(p);
-    vec3 t = p - f;
-    ivec3 i = ivec3(f);
-    float v000 = at_node(d, slot, i + ivec3(0, 0, 0));
-    float v100 = at_node(d, slot, i + ivec3(1, 0, 0));
-    float v010 = at_node(d, slot, i + ivec3(0, 1, 0));
-    float v110 = at_node(d, slot, i + ivec3(1, 1, 0));
-    float v001 = at_node(d, slot, i + ivec3(0, 0, 1));
-    float v101 = at_node(d, slot, i + ivec3(1, 0, 1));
-    float v011 = at_node(d, slot, i + ivec3(0, 1, 1));
-    float v111 = at_node(d, slot, i + ivec3(1, 1, 1));
-    float a = mix(mix(v000, v100, t.x), mix(v010, v110, t.x), t.y);
-    float c = mix(mix(v001, v101, t.x), mix(v011, v111, t.x), t.y);
-    return mix(a, c, t.z);
+    return trilinear_node(d, slot, n);
 #endif
 }
 
@@ -540,19 +429,8 @@ float field_m(SdfDesc d, uint slot, Body bd, vec3 w) {
     return sample_node(d, slot, world_to_node(bd, d, w)) * d.step_pad.x;
 }
 
-/* Точка внутри сетки поля (с запасом в 1e-3 узла)?
- *
- * ВАЖНО: `sample_node` за краем ЗАЖИМАЕТ индексы (так же, как `NodeField::at`
- * на CPU). У поля без толстого паддинга крайние узлы лежат НА поверхности, то
- * есть их значения около нуля и легко отрицательны; тогда проба в метре от
- * тела «внутри» него, и перекрытие мерещится там, где тел рядом нет (куб,
- * провисевший 10 см над плитой, давал «проникновение» 0.12 по точкам в 30 см
- * сбоку). Поэтому выборки за сеткой отбрасываем, а не зажимаем. */
-bool in_grid(SdfDesc d, vec3 n) {
-    vec3 lo = vec3(d.lo_dims.xyz) - vec3(1e-3);
-    vec3 hi = vec3(d.lo_dims.xyz + dims_of(d) - ivec3(1)) + vec3(1e-3);
-    return all(greaterThanEqual(n, lo)) && all(lessThanEqual(n, hi));
-}
+/* «точка внутри сетки поля» — `in_grid` из common.glsl (тот же код нужен
+ * страховке `static_clamp`); смысл зажима индексов описан там же. */
 
 /* Градиент поля в мировой точке — нормаль изоповерхности в мире.
  * За сеткой градиент не считается: там выборка зажата и направление врёт. */
