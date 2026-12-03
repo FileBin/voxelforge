@@ -122,6 +122,9 @@ void main() {
     vec3 rother = c.point.xyz - opos;
     vec3 vrel = (ov + cross(ow, rother)) - (v + cross(w, rself));
     float vn = dot(vrel, nrm);
+    /* Нормальная скорость ЦЕНТРА МАСС (без плеча ω×r) — отдельный вход для
+     * цели восстановления: отскок не должен черпать энергию из закрутки. */
+    float vn_c = dot(ov - v, nrm);
     /* ЗНАМЕНАТЕЛЬ — ЧЕРЕЗ ТЕНЗОР (см. `ang_inv_mass`). */
     float wn = im + oim + ang_inv_mass(me, rself, nrm) + ang_inv_mass(o, rother, nrm);
     if (wn <= 0.0) return;
@@ -168,7 +171,13 @@ void main() {
         if (pen < vn * dt) return;
         float e = max(me.rest_pad.x, o.rest_pad.x);
         if (e <= 0.0 || vn >= -BOUNCE_MIN) return;
-        float tgt = -e * vn;
+        /* ЦЕЛЬ — ПО ЦЕНТРУ МАСС, А НЕ ПО ТОЧКЕ КОНТАКТА. Скорость точки
+         * включает ω×r: у воксельного шара закрутка возвращалась в вертикаль,
+         * и серия отскоков давала v_up/v_in до 1.14 (шар ускорялся). По ЦМ
+         * выход ограничен e·v_in, а неровность поверхности только добавляет
+         * потерь (замер: e=0.9 → 0.80–0.90). */
+        float vn_ref = min(vn_c, vn);
+        float tgt = -e * (vn_ref < -1e-6 ? vn_ref : vn);
         c.point.w = -(tgt + 1.0);
         list[cid] = c;
         return;
