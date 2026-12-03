@@ -1431,6 +1431,11 @@ void vf_view_free(vf_view *v) {
     if (v->pipe_mesh) vkDestroyPipeline(v->dev, v->pipe_mesh, NULL);
     if (v->pipe_line) vkDestroyPipeline(v->dev, v->pipe_line, NULL);
     if (v->pipe_line_xray) vkDestroyPipeline(v->dev, v->pipe_line_xray, NULL);
+    /* Линии дебаггера (RGBA): свой пайплайн на обычный и xray-вариант.
+     * Без этого валидация ловит `vkDestroyDevice: leaked objects` — четыре
+     * объекта на дебаггер (пайплайны + модули), и `validation-grow` краснеет. */
+    if (v->pipe_line_rgb) vkDestroyPipeline(v->dev, v->pipe_line_rgb, NULL);
+    if (v->pipe_line_rgb_xray) vkDestroyPipeline(v->dev, v->pipe_line_rgb_xray, NULL);
     if (v->pipe_ui) vkDestroyPipeline(v->dev, v->pipe_ui, NULL);
     if (v->lay_mesh) vkDestroyPipelineLayout(v->dev, v->lay_mesh, NULL);
     if (v->lay_line) vkDestroyPipelineLayout(v->dev, v->lay_line, NULL);

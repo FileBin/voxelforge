@@ -9610,6 +9610,9 @@ impl Drop for GpuSim {
                 self.static_prims,
                 self.ccd_claim,
                 self.ccd_dbg,
+                /* Тень импульсов дебаггера: без неё валидация считает 2 утечки
+                 * при vkDestroyDevice (буфер + его память). */
+                self.dbg_imp,
                 self.nan_rep,
                 self.draw,
                 self.bank[0],
