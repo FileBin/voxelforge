@@ -9,6 +9,7 @@
 //! Кубических вокселей здесь нет: ячейка — ячейка Вороного решётки BCC.
 
 pub mod bank_audit;
+pub mod adaptive_field;
 pub mod bcc;
 pub mod bbox;
 pub mod capacity;
@@ -50,4 +51,6 @@ mod shard_spike_tests;
 mod mesh_cell_parity_tests;
 #[cfg(test)]
 mod adaptive_voxels_tests;
+#[cfg(test)]
+mod adaptive_field_tests;
 mod body_aabb_tests;
