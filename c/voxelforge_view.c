@@ -2413,7 +2413,6 @@ static void draw_perf_overlay(vf_view *v) {
             + lh * (float)(nrows ? nrows + 2 + (v->perf_scene_ok ? 1 : 0)
                                       + (v->perf_mesh_ok ? 1 : 0)
                                       + (v->boxes_ok ? 1 : 0)
-                                      + (v->dbg_ok ? 1 : 0)
                                       + (v->ccd_ok ? 1 : 0)
                                       + (v->pairs_ok ? 1 : 0)
                             : 2)
@@ -2590,13 +2589,7 @@ static void draw_perf_overlay(vf_view *v) {
         ui_text(v, x0 + 12, y_after_body + 4, sc, head, bl);
         y_after_body += lh;
     }
-    /* Дебаггер кадров: такт/стадия/слои/трейс — сразу под [boxes]. */
-    if (v->dbg_ok) {
-        char dl[240];
-        snprintf(dl, sizeof dl, "%.160s", v->dbg_line);
-        ui_text(v, x0 + 12, y_after_body + 4, sc, head, dl);
-        y_after_body += lh;
-    }
+    /* Дебаггер кадров (F7) рисуется отдельной панелью — см. draw_dbg_overlay. */
     if (v->ccd_ok) {
         char cl[160];
         snprintf(cl, sizeof cl, "%.120s", v->ccd_line);
@@ -2814,6 +2807,75 @@ void vf_view_dbg_line(vf_view *v, const char *line) {
     snprintf(v->dbg_line, sizeof(v->dbg_line), "%s", line);
 }
 
+/* Панель дебаггера кадров (F7) — СВОЙ UI, к F3 отношения не имеет: рисуется
+ * по флагу дебаггера (`dbg_ok`), а не по `perf_show`, своим фоном в НИЖНЕМ
+ * ЛЕВОМ углу. При выключенном дебаггере хост присылает NULL — не видно ни
+ * фона, ни текста. Строка переносится по пробелам, панель по ширине не
+ * вылезает за экран. */
+static void draw_dbg_overlay(vf_view *v) {
+    if (!v->dbg_ok) return;
+    if (!v->pipe_ui || !v->ui_ptr || !v->recording) return;
+    v->ui_n = 0;
+
+    const float sc = 2.0f, lh = 18.0f, ch = 6.0f * sc;
+    const float bg[4]  = {0.02f, 0.05f, 0.04f, 0.92f};
+    const float edge[4] = {0.45f, 0.95f, 0.65f, 0.9f};
+    const float title[4] = {0.60f, 1.00f, 0.75f, 1.0f};
+    const float text[4]  = {0.92f, 0.97f, 0.93f, 1.0f};
+
+    /* Перенос по пробелам: режем dbg_line на строки по DF_DBG_COLS колонок
+     * (словом в колонку не плюём — длинное слово режем посимвольно). */
+    #define DF_DBG_COLS 64
+    #define DF_DBG_ROWS 4
+    const char *row_of[DF_DBG_ROWS];
+    size_t row_len[DF_DBG_ROWS];
+    static char cut[sizeof(v->dbg_line)];
+    snprintf(cut, sizeof cut, "%.230s", v->dbg_line);
+    int nrows = 0;
+    size_t i = 0, start = 0, lastsp = 0, maxlen = 0;
+    for (;;) {
+        size_t span = i - start;
+        if (cut[i] == '\0' || span >= DF_DBG_COLS) {
+            size_t end = (cut[i] == '\0' || lastsp <= start) ? i : lastsp;
+            if (end == start) end = i;   /* одно длинное слово — резать посимвольно */
+            char save = cut[end];
+            cut[end] = '\0';
+            row_of[nrows] = &cut[start];
+            row_len[nrows] = end - start;
+            if (row_len[nrows] > maxlen) maxlen = row_len[nrows];
+            nrows++;
+            cut[end] = save;
+            if (nrows >= DF_DBG_ROWS || save == '\0' || end == start) break;
+            start = (save == ' ') ? end + 1 : end;
+            i = start;
+            lastsp = 0;
+            continue;
+        }
+        if (cut[i] == ' ') lastsp = i;
+        i++;
+    }
+
+    float w = 24.0f + (float)maxlen * ch;
+    float maxw = (float)v->extent.width - 20.0f;
+    if (w > maxw) w = maxw;
+    float ph = 2 * lh + lh * (float)nrows + 6.0f;
+    float x0 = 10.0f, y0 = (float)v->extent.height - ph - 10.0f;
+    ui_quad(v, x0, y0, w, ph, bg);
+    ui_quad(v, x0, y0, 3.0f, ph, edge);   /* левая кромка — «это дебаггер» */
+    ui_text(v, x0 + 12, y0 + 4, sc, title, "PHYSICS DEBUG (F7)");
+    float y = y0 + 2.0f * lh;
+    for (int r = 0; r < nrows; r++) {
+        ui_text(v, x0 + 12, y + 4, sc, text, row_of[r]);
+        y += lh;
+    }
+
+    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off);
+    vkCmdDraw(v->cmd, v->ui_n, 1, 0, 0);
+    v->ui_n = 0;
+}
+
 /* Подписи боксов: экранные координаты уже посчитал хост (он один знает
  * матрицу vp), окно только рисует их шрифтом 5x7. Вершины идут в ХВОСТ
  * буфера оверлея (см. VF_BOX_LABEL_VERTS) — панель F3 и подписи это два
@@ -2897,6 +2959,8 @@ void vf_view_end(vf_view *v) {
     if (!v->recording) return;
     int slot = v->fif;
     draw_perf_overlay(v);
+    /* Панель дебаггера — отдельный проход по своему флагу, не часть F3. */
+    draw_dbg_overlay(v);
     /* Подписи — ПОСЛЕ панели: обе стороны пишут в свои области буфера, но
      * порядок фиксирован, чтобы панель никогда не легла поверх подписи. */
     draw_box_labels(v);
