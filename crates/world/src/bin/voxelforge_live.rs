@@ -789,6 +789,15 @@ fn pose_hash(bodies: &[BSnap], value: u64, alpha: f32) -> u64 {
 /// Бокс и подпись берут ТУ ЖЕ позу, иначе на быстром теле они отставали бы
 /// от меша на такт и «плавали».
 fn frame_pose(b: &BSnap, alpha: f32) -> ([f64; 3], [f64; 4]) {
+    /* Правило покоя — то же, что в view_mesh.vert: сдвиг за такт в полмиллиметра
+     * или меньше показывается текущей позой целиком. Смешивать почти равные
+     * позы соседних тактов — значит рисовать покоящемуся телу «бег вперёд». */
+    let dp2 = (b.pos[0] - b.prev[0]).powi(2)
+        + (b.pos[1] - b.prev[1]).powi(2)
+        + (b.pos[2] - b.prev[2]).powi(2);
+    if dp2 <= (0.5e-3f64).powi(2) {
+        return (b.pos, b.quat);
+    }
     if alpha < 0.999 {
         let a = alpha as f64;
         (
@@ -2194,6 +2203,16 @@ fn main() {
      * шейдер (mix(prev, cur, alpha)), и шаг между кадрами. Скачки назад после
      * шага вперёд = «перепутанные кадры»; их доля и есть число, которое ищем. */
     let dbg_steps = std::env::var("VF_STEPS").is_ok();
+    /* Какое тело мерить в VF_STEPS (индекс в снимке) и куда писать его
+     * экранную позу по кадрам: «дрожание в покое» проверяется числом —
+     * максимальным экранным сдвигом покоящегося тела за прогон. */
+    let step_body: usize = std::env::var("VF_STEP_BODY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let mut step_log: Option<std::fs::File> = std::env::var("VF_STEP_LOG")
+        .ok()
+        .and_then(|p| std::fs::File::create(p).ok());
     /* VF_JITTER=1 — трасса КАДРА, по которой видно «скачок туда-обратно»:
      * номер кадра, монотонное время, прочитанный банк, номер опубликованного
      * такта, alpha, измеренный интервал публикаций и длина кадра. Пропуск
@@ -2535,13 +2554,26 @@ fn main() {
                 jitter_bank_switches += 1;
             }
             jitter_prev = (pt, pv, pb);
+            /* |Δp| по телам опубликованной пары: в покое он ≈ 0, а alpha
+             * продолжает гулять от 0 до 1 — ровно та пара чисел, по которой
+             * видно, что «бег вперёд» даёт смешивание, а не физика. */
+            let mut dp_max = 0.0f64;
+            for b in &out.bodies {
+                let d = (b.pos[0] - b.prev[0]).powi(2)
+                    + (b.pos[1] - b.prev[1]).powi(2)
+                    + (b.pos[2] - b.prev[2]).powi(2);
+                if d > dp_max {
+                    dp_max = d;
+                }
+            }
             println!(
-                "[jitter] кадр {} t={:.1}мс банк {} такт {} alpha {:.3} интервал {:.1}мс кадр {:.1}мс",
+                "[jitter] кадр {} t={:.1}мс банк {} такт {} alpha {:.3} |dp| {:.3}мм интервал {:.1}мс кадр {:.1}мс",
                 frame_no,
                 t_start.elapsed().as_secs_f64() * 1e3,
                 pb as i64,
                 pt,
                 out.alpha,
+                dp_max.sqrt() * 1e3,
                 out.interval * 1000.0,
                 frame_ms
             );
@@ -2558,14 +2590,31 @@ fn main() {
             /* Позиция, которую видит шейдер = mix(prev, cur, alpha) по
              * опубликованной паре. Считаем её на CPU из снимка — так видно
              * именно то, что попадает в кадр, без чтения буферов с устройства. */
-            if let Some(b) = out.bodies.get(1) {
-                let (cur, prev) = (b.pos, b.prev);
-                let a = out.alpha as f64;
-                let p = [
-                    (prev[0] + (cur[0] - prev[0]) * a) as f32,
-                    (prev[1] + (cur[1] - prev[1]) * a) as f32,
-                    (prev[2] + (cur[2] - prev[2]) * a) as f32,
-                ];
+            if let Some(b) = out.bodies.get(step_body) {
+                /* ТА ЖЕ позу, что рисует окно: frame_pose повторяет правило
+                 * покоя из view_mesh.vert — мерим экран, а не умешанную пару. */
+                let (pd, _) = frame_pose(b, out.alpha);
+                let p = [pd[0] as f32, pd[1] as f32, pd[2] as f32];
+                if let Some(f) = &mut step_log {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        f,
+                        "f{} t{} a{:.4} p({:.6},{:.6},{:.6}) \
+                         prev({:.6},{:.6},{:.6}) cur({:.6},{:.6},{:.6})",
+                        frame_no,
+                        out.pub_tick,
+                        out.alpha,
+                        p[0],
+                        p[1],
+                        p[2],
+                        b.prev[0],
+                        b.prev[1],
+                        b.prev[2],
+                        b.pos[0],
+                        b.pos[1],
+                        b.pos[2]
+                    );
+                }
                 if let Some(l) = last_drawn {
                     let d = [p[0] - l[0], p[1] - l[1], p[2] - l[2]];
                     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();

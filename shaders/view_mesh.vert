@@ -35,6 +35,12 @@ layout(location = 1) out vec3 vW;
  * там и дёргаются). Страйд обязан следовать за `Body` в common.glsl. */
 const int STRIDE = 11;
 
+/* Квадрат 0.5 мм и 1e-6 по 1-|dot(q_prev,q_cur)|: пороги правила покоя.
+ * Совпадают с frame_read.comp и с CPU frame_pose() — глаз, боксы и замеры
+ * видят одну и ту же позу. */
+const float VF_PIN_D2 = 0.5e-3 * 0.5e-3;
+const float VF_PIN_QD = 1e-6;
+
 vec3 qrot(vec4 q, vec3 v) {
     vec3 u = q.yzw;
     float w = q.x;
@@ -48,11 +54,21 @@ mat4 model_of(uint bi, float alpha) {
     vec4 qc = bodies.b[o + 3];
     vec3 prev = bodies.b[o + 7].xyz;
     vec4 qp = bodies.b[o + 8];
-    vec3 p = mix(prev, cur, alpha);
+    /* Правило покоя (VF_PIN): пока тело не сдвинулось между тактами меньше
+     * чем на полмиллиметра (или спит — тогда Δp вообще ноль), кадр обязан
+     * показывать текущую позу ЦЕЛИКОМ, без промежуточного mix: при
+     * time-based alpha между тиками «наположину» смешивались две почти
+     * равные позы тактов, и покоящееся тело «бежало вперёд» на экране, хотя
+     * физика его не двигала. Порог — квадрат 0.5 мм, тот же, что в
+     * frame_read.comp и в CPU frame_pose(). */
+    vec3 dpc = cur - prev;
+    vec3 p = dot(dpc, dpc) <= VF_PIN_D2 ? cur : mix(prev, cur, alpha);
     /* Кватернионы q и -q — одно вращение: без выравнивания знака nlerp идёт
      * «длинной дорогой» и тело дёргается на развороте. */
     if (dot(qp, qc) < 0.0) qp = -qp;
-    vec4 q = normalize(mix(qp, qc, alpha));
+    /* Поворот за такт меньше ~1.5 мради — тоже покой: поза не смешивается. */
+    vec4 q = 1.0 - abs(dot(qp, qc)) <= VF_PIN_QD
+           ? qc : normalize(mix(qp, qc, alpha));
     mat4 m = mat4(1.0);
     m[0].xyz = qrot(q, vec3(1.0, 0.0, 0.0));
     m[1].xyz = qrot(q, vec3(0.0, 1.0, 0.0));
