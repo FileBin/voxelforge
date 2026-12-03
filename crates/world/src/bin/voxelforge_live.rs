@@ -60,6 +60,14 @@ struct VfInput {
     key_d: i32,
     key_q: i32,
     key_e: i32,
+    /// Дебаггер кадров (docs/plan-physics-debugger.md): F3+D вкл/выкл,
+    /// Tab — набор слоёв, стрелки — шаг такта/стадии. Фронт нажатия.
+    key_f3d: i32,
+    key_tab: i32,
+    key_up: i32,
+    key_down: i32,
+    key_left: i32,
+    key_right: i32,
     shift: i32,
     ctrl: i32,
 }
@@ -138,6 +146,30 @@ unsafe extern "C" {
     /// есть. Печатает хост: у него alpha и хэш поз, которых окно не знает.
     fn vf_view_frame_log(v: *const c_void, out: *mut VfFrameLog) -> i32;
     fn vf_view_draw_lines(v: *mut c_void, lines: i32, model: *const f32, tint: *const f32);
+    /// Линии с цветом на вершину (RGBA): дебаггер кадров. Форма создаётся
+    /// один раз с ёмкостью `n_lines`; перестройка геометрии — update.
+    fn vf_view_add_lines_rgb(
+        v: *mut c_void,
+        pts: *const f32,
+        cols: *const f32,
+        n_lines: u32,
+    ) -> i32;
+    fn vf_view_update_lines_rgb(
+        v: *mut c_void,
+        lines: i32,
+        pts: *const f32,
+        cols: *const f32,
+        n_lines: u32,
+    ) -> i32;
+    fn vf_view_draw_lines_rgb(
+        v: *mut c_void,
+        lines: i32,
+        model: *const f32,
+        tint: *const f32,
+        xray: i32,
+    );
+    /// Строка HUD дебаггера в панели F3 (NULL — убрать).
+    fn vf_view_dbg_line(v: *mut c_void, line: *const c_char);
     fn vf_view_end(v: *mut c_void);
     /// Реальная работа последнего кадра, мс: запись команд + submit, без
     /// ожидания fence/acquire и без паузы развёртки в present.
@@ -609,6 +641,10 @@ struct Shared {
     pairs_line: String,
     /// СТОРОЖ: `!! INVALID n` (пустая строка — не рисовать).
     invalid_line: String,
+    /// Дебаггер кадров: общее состояние (кольцо + управление). Кладёт поток
+    /// такта сразу после переезда `Live`: кадр читает кольцо и флаги отсюда,
+    /// сам `Live` в главном потоке недоступен.
+    dbg: Option<std::sync::Arc<voxelforge_world::dbg::DbgShared>>,
     log: String,
     /// Нагрузка GPU нашими двумя потоками и ограничитель такта
     /// (`VF_LOAD`, `VF_TICK_BUDGET_MS`, `VF_TICK_MIN_GAP_MS`). Один на оба
@@ -626,6 +662,12 @@ enum Cmd {
     SetBoxes(bool),
     /// F3: включить/выключить диагностику стадий (таблица + оверлей).
     TogglePerf,
+    /// F3+D: включить/выключить дебаггер физических кадров. Флаг живёт в
+    /// такте (`GpuSim::dbg_set` включает гистограмму пар и таблицу стадий),
+    /// поэтому команда уходит в поток, а не крутится атомиком в кадре.
+    DbgSet(bool),
+    /// Пробел дебаггера: конвейер встаёт/идёт между стадиями (←/→ шаг).
+    DbgPause(bool),
     /// Остановить такт и подтвердить остановку. Пока такт стоит, он не трогает
     /// Vulkan: окно можно освобождать, не гоняя `vkDeviceWaitIdle` против его
     /// submit'а (валидатор: UNASSIGNED-Threading-MultipleThreads-Write).
@@ -863,6 +905,74 @@ fn snap_of(live: &Live, prev: &[([f64; 3], [f64; 4])]) -> Vec<BSnap> {
         .collect()
 }
 
+/// Клавиши дебаггера кадров (общий путь реальных клавиш и `VF_DBG_KEYS`):
+/// всё, кроме F3+D и входа в паузу, — атомики `DbgCtl`; только пауза
+/// конвейера доходит до `Live`. Каждое действие печатает `[dbg]`-строку —
+/// по ней приёмка сверяет такт/стадию/слой без скриншотов.
+/// Коды: `t` Tab, `>`/`<` стадии, `^`/`v` такт.
+fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
+    use std::sync::atomic::Ordering;
+    let ctl = &d.ctl;
+    if !ctl.on() {
+        return;
+    }
+    match key {
+        't' => {
+            let s = (ctl.layer_set() + 1) % 4;
+            ctl.layer_set.store(s, Ordering::Relaxed);
+            println!(
+                "[dbg] Tab: набор {s} — {}",
+                ["всё", "только пары", "только контакты", "только статика"][s as usize]
+            );
+        }
+        '>' => {
+            /* Шаг стадией вперёд: первый → ставит конвейер на паузу,
+             * дальше — либо показ уже снятой стадии, либо ещё один шаг. */
+            if !ctl.paused() {
+                sim.dbg_pause(true);
+            }
+            let ns = d.stages.lock().map(|v| v.len()).unwrap_or(0);
+            let cur = ctl.view_stage();
+            if cur >= 0 && (cur as usize) + 1 < ns {
+                ctl.view_stage.store(cur + 1, Ordering::Relaxed);
+                println!("[dbg] → стадия {cur} (из {} снятых, показ записи)", ns - 1);
+            } else {
+                ctl.view_stage.store(-1, Ordering::Relaxed);
+                ctl.request_stage();
+                println!("[dbg] → сыграть ещё одну стадию (снято {ns})");
+            }
+        }
+        '<' => {
+            let ns = d.stages.lock().map(|v| v.len()).unwrap_or(0);
+            if ns == 0 {
+                println!("[dbg] ← стадий ещё не снято: сначала → (пауза)");
+                return;
+            }
+            let cur = if ctl.view_stage() < 0 { ns as i64 - 1 } else { ctl.view_stage() };
+            let nxt = (cur - 1).max(0);
+            ctl.view_stage.store(nxt, Ordering::Relaxed);
+            println!("[dbg] ← стадия {nxt} из {} (назад — запись, не пересчёт)", ns - 1);
+        }
+        '^' => {
+            ctl.view_back.store(0, Ordering::Relaxed);
+            ctl.view_stage.store(-1, Ordering::Relaxed);
+            ctl.step_tick_fwd.fetch_add(1, Ordering::AcqRel);
+            println!("[dbg] ↑ такт вперёд: доиграть такт и встать на паузу");
+        }
+        'v' => {
+            let b = (-ctl.view_back()).max(0) as usize;
+            if b + 1 < d.len() {
+                ctl.view_back.store(-(b as i32 + 1), Ordering::Relaxed);
+                let tk = d.get_back(b + 1).map(|t| t.tick).unwrap_or(0);
+                println!("[dbg] ↓ кольцо −{}: показан записанный такт {tk}", b + 1);
+            } else {
+                println!("[dbg] ↓ кольцо: глубже нечего (глубина {})", d.len());
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Sim {
     fn direct(live: Live, lines_on: bool, sleep_on: bool, fracture_on: bool) -> Self {
         let mut live = live;
@@ -921,6 +1031,7 @@ impl Sim {
             ccd_line: String::new(),
             pairs_line: String::new(),
             invalid_line: String::new(),
+            dbg: None,
             log: String::new(),
             load: voxelforge_world::loadlog::LoadMeter::from_env(),
         }));
@@ -934,6 +1045,9 @@ impl Sim {
             live.lines_on = lines_on;
             live.set_sleep(sleep_on);
             live.set_fracture(fracture_on);
+            /* Дебаггер кадров: кадр не видит `Live` (он переехал сюда), но
+             * кольцо и управление — `Arc`, их клон уходит в `Shared`. */
+            sh.lock().unwrap().dbg = Some(live.dbg_handle());
             let start = std::time::Instant::now();
             let mut last = std::time::Instant::now();
             /* Первый такт — СРАЗУ, а не через целый период: на нулевом `acc`
@@ -962,6 +1076,14 @@ impl Sim {
                         Cmd::TogglePerf => {
                             let on = live.gpu.perf_toggle();
                             sh.lock().unwrap().perf_on = on;
+                        }
+                        /* F3+D / пауза дебаггера: оба трогают GpuSim, значит
+                         * живут в потоке такта; печать — в самих методах. */
+                        Cmd::DbgSet(on) => {
+                            live.dbg_set(on);
+                        }
+                        Cmd::DbgPause(on) => {
+                            live.dbg_pause(on);
                         }
                         /* Остановка: подтверждаем и больше не трогаем Vulkan.
                          * Возвращение из замыкания уничтожает `Live` — уже
@@ -1246,6 +1368,41 @@ impl Sim {
             Sim::Thread { tx, .. } => {
                 let _ = tx.send(Cmd::SetBoxes(on));
             }
+        }
+    }
+
+    /// F3+D: дебаггер физических кадров. Флаг живёт в такте, кадр получает
+    /// его зеркало через `DbgCtl` (`dbg_handle`).
+    fn dbg_set(&mut self, on: bool) {
+        match self {
+            Sim::Direct(l, _) => {
+                l.dbg_set(on);
+            }
+            Sim::Thread { tx, .. } => {
+                let _ = tx.send(Cmd::DbgSet(on));
+            }
+        }
+    }
+
+    /// Пауза конвейера между стадиями (шаг ←/→ начинается с неё).
+    fn dbg_pause(&mut self, on: bool) {
+        match self {
+            Sim::Direct(l, _) => {
+                l.dbg_pause(on);
+            }
+            Sim::Thread { tx, .. } => {
+                let _ = tx.send(Cmd::DbgPause(on));
+            }
+        }
+    }
+
+    /// Общее состояние дебаггера: кольцо тактов + атомики управления. В
+    /// потоковом режиме поток такта кладёт `Arc` в `Shared` на старте; до
+    /// этого кадр получает `None` и дебаггерный кадр просто не рисуется.
+    fn dbg_handle(&self) -> Option<std::sync::Arc<voxelforge_world::dbg::DbgShared>> {
+        match self {
+            Sim::Direct(l, _) => Some(l.dbg_handle()),
+            Sim::Thread { shared, .. } => shared.lock().unwrap().dbg.clone(),
         }
     }
 
@@ -1993,6 +2150,25 @@ fn main() {
      * `[boxes]` показывается и в выключенном состоянии, с ценой 0.00 мс.
      * Не задана вовсе — кадр и панель остаются прежними, бит в бит. */
     let mut boxes_seen = std::env::var("VF_DEBUG_BOXES").is_ok();
+    /* F3+D (или VF_DBG=1): дебаггер физических кадров. Состояние живёт в
+     * такте; кадр только читает кольцо/снимки и красит линии. Пока флаг
+     * выключен, отрисовочный блок — один `if` без единого вызова вью. */
+    let mut dbg_on = matches!(std::env::var("VF_DBG").as_deref(), Ok("1"));
+    /* Идентификатор RGB-формы линий; -1 — форма ещё не создана (создаётся
+     * на первом кадре с включённым дебаггером, ёмкость — потолок слоёв). */
+    let mut dbg_rgb_id: i32 = -1;
+    /* Отрисована ли HUD-строка: при выключении её надо снять одним NULL. */
+    let mut dbg_hud_shown = false;
+    /* VF_DBG_KEYS=1: проиграть последовательность клавиш дебаггера по номеру
+     * кадра — без X-сервера (headless) проверить, что кнопки реально двигают
+     * такт/стадию/слой: в выводе появятся строки `[dbg]`. */
+    let dbg_keys = std::env::var("VF_DBG_KEYS").is_ok();
+    /* VF_DBG=1 включил дебаггер до первого кадра: флаг уходит в такт
+     * командой (в потоковом режиме она сыграется до любой отрисовки). */
+    if dbg_on {
+        sim.dbg_set(true);
+        println!("[dbg] VF_DBG=1: дебаггер вкл (Tab слои · ←/→ стадия · ↑/↓ такт)");
+    }
     if boxes_on {
         println!("[boxes] включены из VF_DEBUG_BOXES=1: габариты тел и подписи id/вид");
     }
@@ -2193,6 +2369,59 @@ fn main() {
                 if boxes_on { "включены" } else { "выключены" },
                 if boxes_on { ", спящие тусклые" } else { "" }
             );
+        }
+        /* VF_DBG_KEYS: те же клавиши, «нажатые рукой» по номеру кадра — чтобы
+         * headless (`--frames`, без X) проверил, что кнопки реально двигают
+         * такт/стадию/слой: в выводе появятся строки `[dbg] ...`. */
+        if dbg_keys {
+            const SEQ: [(u64, char); 7] =
+                [(12, 't'), (16, '>'), (20, '>'), (24, '<'), (28, '^'), (32, 'v'), (36, '>')];
+            for (f, k) in SEQ {
+                if frame_no == f {
+                    if let Some(d) = sim.dbg_handle() {
+                        dbg_key(&mut sim, &d, k);
+                    }
+                }
+            }
+        }
+        /* F3+D / Tab / стрелки — дебаггер физических кадров. F3+D уходит в
+         * такт командой (флаг живёт там же, где гистограмма пар); остальное
+         * — атомики `DbgCtl`, которые кадр читает при отрисовке. Пока
+         * команда F3+D не сыграна, `ctl.on()` ещё false — клавиши молчат. */
+        if input.key_f3d != 0 {
+            dbg_on = !dbg_on;
+            sim.dbg_set(dbg_on);
+            if !dbg_on {
+                if let Some(d) = sim.dbg_handle() {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    d.ctl.layer_set.store(0, Relaxed);
+                    d.ctl.view_back.store(0, Relaxed);
+                    d.ctl.view_stage.store(-1, Relaxed);
+                }
+            }
+            println!(
+                "[dbg] F3+D: дебаггер {} · Tab слои · ←/→ стадия · ↑/↓ такт",
+                if dbg_on { "вкл" } else { "выкл" }
+            );
+        }
+        if dbg_on {
+            if let Some(d) = sim.dbg_handle() {
+                if input.key_tab != 0 {
+                    dbg_key(&mut sim, &d, 't');
+                }
+                if input.key_right != 0 {
+                    dbg_key(&mut sim, &d, '>');
+                }
+                if input.key_left != 0 {
+                    dbg_key(&mut sim, &d, '<');
+                }
+                if input.key_up != 0 {
+                    dbg_key(&mut sim, &d, '^');
+                }
+                if input.key_down != 0 {
+                    dbg_key(&mut sim, &d, 'v');
+                }
+            }
         }
         if input.key_r != 0 {
             sim.reset();
@@ -2642,6 +2871,98 @@ fn main() {
                 let cl = std::ffi::CString::new(line).unwrap_or_default();
                 vf_view_boxes_line(view, cl.as_ptr());
             }
+            /* ── F3+D: слои 1–10 дебаггера кадров ─────────────────────────
+             * Один кадр = одна перестройка формы RGB-линий + один draw +
+             * одна строка HUD. Пока дебаггер выключен — один `if`, ноль
+             * вызовов в окно: стоимость такта не меняется вообще (все
+             * readback живут в такте и тоже под `ctl.on()`).
+             * На паузе рисуется снимок выбранной стадии, вне паузы — такт
+             * из кольца (`view_back` — шаг назад, только записанные числа).
+             * Слои 2/4 — счётчики в HUD (GPU-сетка наружу не уходит). ── */
+            if dbg_on {
+                if let Some(d) = sim.dbg_handle() {
+                    if d.ctl.on() {
+                        use voxelforge_world::dbg_view::{draw_stage, draw_tick};
+                        let back = (-d.ctl.view_back()).max(0) as usize;
+                        let built = if d.ctl.paused() {
+                            let ns = d.stages.lock().map(|v| v.len()).unwrap_or(0);
+                            if ns == 0 {
+                                None
+                            } else {
+                                let vs = d.ctl.view_stage();
+                                let idx =
+                                    if vs < 0 { ns - 1 } else { (vs as usize).min(ns - 1) };
+                                let snap =
+                                    d.stages.lock().ok().and_then(|v| v.get(idx).cloned());
+                                let anchors: Vec<_> =
+                                    d.last().map(|t| t.poses).unwrap_or_default();
+                                snap.map(|s| draw_stage(&s, &anchors, d.ctl.layer_set()))
+                            }
+                        } else {
+                            d.get_back(back).map(|t| draw_tick(&t, d.ctl.layer_set()))
+                        };
+                        if let Some(dl) = built {
+                            if dbg_rgb_id < 0 {
+                                /* Форма один раз с потолком ёмкости; дальше
+                                 * только update поверх нарисованной кадром
+                                 * ранее — буферы формы на GPU не меняются. */
+                                let cap = voxelforge_world::dbg_view::MAX_LINES;
+                                let z = vec![0f32; cap * 6];
+                                let zc = vec![0f32; cap * 8];
+                                dbg_rgb_id =
+                                    vf_view_add_lines_rgb(view, z.as_ptr(), zc.as_ptr(), cap as u32);
+                            }
+                            if dbg_rgb_id >= 0 && dl.n > 0 {
+                                vf_view_update_lines_rgb(
+                                    view,
+                                    dbg_rgb_id,
+                                    dl.pts.as_ptr(),
+                                    dl.cols.as_ptr(),
+                                    dl.n as u32,
+                                );
+                                /* Единичная матрица: координаты мировые;
+                                 * xray — дебаггер видно сквозь тела. */
+                                const IDENT: [f32; 16] = [
+                                    1.0, 0.0, 0.0, 0.0,
+                                    0.0, 1.0, 0.0, 0.0,
+                                    0.0, 0.0, 1.0, 0.0,
+                                    0.0, 0.0, 0.0, 1.0,
+                                ];
+                                vf_view_draw_lines_rgb(
+                                    view,
+                                    dbg_rgb_id,
+                                    IDENT.as_ptr(),
+                                    [1.0f32, 1.0, 1.0, 0.0].as_ptr(),
+                                    1,
+                                );
+                            }
+                            let set = d.ctl.layer_set() as usize & 3;
+                            let hud = format!(
+                                "набор {} · кольцо −{} · {}",
+                                ["всё", "пары", "контакты", "статика"][set],
+                                back,
+                                dl.hud
+                            );
+                            if let Ok(cs) = std::ffi::CString::new(hud) {
+                                vf_view_dbg_line(view, cs.as_ptr());
+                                dbg_hud_shown = true;
+                            }
+                        } else if let Ok(cs) =
+                            std::ffi::CString::new("[dbg] ожидание первого записанного такта…")
+                        {
+                            vf_view_dbg_line(view, cs.as_ptr());
+                            dbg_hud_shown = true;
+                        }
+                    } else if dbg_hud_shown {
+                        vf_view_dbg_line(view, std::ptr::null());
+                        dbg_hud_shown = false;
+                    }
+                }
+            } else if dbg_hud_shown {
+                vf_view_dbg_line(view, std::ptr::null());
+                dbg_hud_shown = false;
+            }
+
             /* Оверлей стадий: рисуется последним, поверх сцены. Числа те же,
              * что в консольной таблице, — F3 включает и выключает оба. Пустой
              * указатель при включённой диагностике значит «такт ещё не пришёл»:
