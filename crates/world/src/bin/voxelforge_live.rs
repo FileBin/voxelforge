@@ -936,7 +936,11 @@ impl Sim {
             live.set_fracture(fracture_on);
             let start = std::time::Instant::now();
             let mut last = std::time::Instant::now();
-            let mut acc = 0.0f32;
+            /* Первый такт — СРАЗУ, а не через целый период: на нулевом `acc`
+             * поток ждал `tick` (50 мс на 20 Гц) до первого шага, и первые
+             * кадры показывали мир ДО физики — «старт пустой, пока не
+             * выстрелишь». Задолженность ровно в один такт, не больше. */
+            let mut acc = tick;
             let mut paused = false;
             /* Снимок ПРОШЛОГО такта для двух очередей: кадр читает банк
              * прошлой публикации, и тела в нём — оттуда же. */
@@ -982,7 +986,6 @@ impl Sim {
                 let now = std::time::Instant::now();
                 let dt = now.duration_since(last).as_secs_f32().clamp(0.0005, 0.25);
                 last = now;
-                let awake = live.awake();
                 let mut fresh: Vec<(u64, MeshData)> = Vec::new();
                 /* Геометрию отдаём окну СРАЗУ и безусловно. Раньше этот
                  * обход стоял ТОЛЬКО внутри «мир проснулся»: спящий мир не
@@ -1001,171 +1004,182 @@ impl Sim {
                  * внутри `live.step`, но stdout под замком держал бы главный
                  * поток на время печати. */
                 let mut load_line: Option<String> = None;
-                if awake {
-                    acc += dt;
-                    let mut steps = 0;
-                    while acc >= tick && steps < 2 {
-                        /* Бюджет такта: пауза ДО submit'а. Такт и так ждёт
-                         * закрытия предыдущего, поэтому простой GPU между
-                         * тактами равен ровно этой паузе — окно композитору
-                         * получается гарантированное. Флаги не заданы — ноль. */
-                        let pause = sh
-                            .lock()
-                            .unwrap()
-                            .load
-                            .pause_before_tick(live.tick_busy_ms(), tick * 1000.0);
-                        if !pause.is_zero() {
-                            std::thread::sleep(pause);
-                        }
-                        sh.lock().unwrap().in_tick = true;
-                        let prev: Vec<([f64; 3], [f64; 4])> =
-                            live.bodies.iter().map(|b| (b.pos, b.quat)).collect();
-                        live.step(tick, substeps, iterations);
-                        /* ЗЕРКАЛО ПОЗ ДЛЯ БОКСОВ — КАЖДЫЙ ТАКТ. Бокс рисуется из
-                         * хостовой позы, а она обновляется `sync_all` только на
-                         * событиях: без этого боксы отставали от мешей на
-                         * секунды. Цена — одно чтение 64 тел, и только когда
-                         * режим F3+B включён. */
-                        if live.boxes_on {
-                            live.refresh_poses();
-                        }
-                        // геометрия новых тел — сразу, чтобы главный поток успел
-                        for i in 0..live.bodies.len() {
-                            if !live.bodies[i].alive || live.bodies[i].mesh >= 0 {
-                                continue;
-                            }
-                            if let Some(m) = mesh_of(&live, i) {
-                                fresh.push((live.bodies[i].id, m));
-                                live.bodies[i].mesh = 0;
-                            }
-                        }
-                        let bodies_new = snap_of(&live, &prev);
-                        let split = live.gpu.queues().4;
-                        /* Снимок на такт позади в двух очередях: кадр читает
-                         * банк прошлой публикации, и осколков, чьего меша в
-                         * нём ещё нет, в снимке быть не должно (их отрисовка
-                         * и была «пропажей» на такт). Одна очередь — снимок
-                         * текущего такта, кадр ждёт его закрытия. */
-                        let bodies = if split {
-                            if let Some(old) = held_bodies.replace(bodies_new) {
-                                old
-                            } else {
-                                held_bodies.clone().unwrap_or_default()
-                            }
-                        } else {
-                            bodies_new
-                        };
-                        let mut g = sh.lock().unwrap();
-                        /* Две очереди: кадр читает банк, опубликованный
-                         * ПРОШЛЫМ тактом, и ждёт его таймлайн — текущий такт
-                         * в буфере он не смотрит. */
-                        if split {
-                            let (pt, pb) = live.gpu.published_bank();
-                            g.pub_tick = pt;
-                            g.pub_value = live.gpu.published_value();
-                            g.pub_bank = pb as u32;
-                            g.body_buf = live.gpu.bank_buffer(pb) as usize as u64;
-                            g.mesh_ready = live.gpu.mesh_ready(pb);
-                        } else {
-                            g.body_buf = live.gpu.body_buffer() as usize as u64;
-                            g.mesh_ready = live.gpu.mesh_ready(0);
-                        }
-                        /* Новое поколение геометрии — проходы марчинга кадру.
-                         * Забираем их из такта ЗДЕСЬ, под замком `Shared`: кадр
-                         * получит поколение и проходы одним снимком. */
-                        if let Some((generation, steps)) = live.take_mesh_pass() {
-                            g.mesh_gen = generation;
-                            g.mesh_steps = steps;
-                        }
-                        g.bodies = bodies;
-                        g.pending.append(&mut fresh);
-                        g.t_pub = start.elapsed().as_secs_f64();
-                        let now_pub = std::time::Instant::now();
-                        if let Some(prev_pub) = g.last_pub_at {
-                            let d = now_pub.duration_since(prev_pub).as_secs_f32();
-                            /* Измеренный интервал, а не номинальный: такт
-                             * считается дольше, чем 1/20 с, и на номинале
-                             * alpha упиралась в 1 раньше нового снимка —
-                             * картинка замирала, потом прыгала. */
-                            g.interval = if g.interval > 0.0 {
-                                0.8 * g.interval + 0.2 * d
-                            } else {
-                                d
-                            };
-                        }
-                        g.last_pub_at = Some(now_pub);
-                        g.t_pub_at = now_pub;
-                        g.in_tick = false;
-                        g.shots = live.shots;
-                        g.cracks = live.cracks;
-                        g.shards = live.shards_made;
-                        g.alive = live.alive_count();
-                        g.lines_on = live.lines_on;
-                        g.boxes_on = live.boxes_on;
-                        g.perf_on = live.gpu.perf_on();
-                        if g.perf_on {
-                            g.perf_rows = live.gpu.perf_overlay();
-                            g.perf_tick = live.gpu.perf_tick_range();
-                            g.last_tick_ms = live.gpu.perf_last_tick_ms();
-                            g.perf_scene = live.gpu.perf_scene();
-                            g.ccd_line = live.ccd_stat.line.clone();
-                            /* F3: восстановление — ЯВНЫЙ параметр такта
-                             * (`VF_RESTITUTION`/`VF_REST_STATIC`), а не
-                             * следствие bias. Строка своей жизнью: у CCD
-                             * может быть пусто, а e показать надо. */
-                            let e_line = format!(
-                                "rest e {:.2} · статика {:.2}",
-                                live.params.restitution, live.params.rest_static
-                            );
-                            if g.ccd_line.is_empty() {
-                                g.ccd_line = e_line;
-                            } else {
-                                g.ccd_line.push_str("  ");
-                                g.ccd_line.push_str(&e_line);
-                            }
-                            /* Строка пар — ОДНО чтение счётчиков на такт
-                             * (гистограмма + число пар + время стадии) и
-                             * готовая строка; кадр только копирует её в окно. */
-                            g.pairs_line = live.gpu.sdf_hist_line();
-                            g.invalid_line = if live.despawn_invalid > 0 {
-                                format!("!! INVALID {}", live.despawn_invalid)
-                            } else {
-                                String::new()
-                            };
-                            /* В консоль — раз в секунду (как таблица стадий):
-                             * строка та же, что уходит в оверлей, поэтому
-                             * «оверлей = лог» проверяется глазами на одном
-                             * такте. */
-                            pairs_note(&g.pairs_line);
-                        } else {
-                            g.perf_rows.clear();
-                            g.last_tick_ms = 0.0;
-                            g.perf_scene = VfSceneCounts::default();
-                            g.ccd_line.clear();
-                            g.pairs_line.clear();
-                        }
-                        /* Такт завершился — отдаём его счётчик кадру (TPS) и
-                         * строку частот обратно в такт: печатает таблицу такт,
-                         * ему и нужны fps/tps, чтобы строка шла перед стадиями. */
-                        g.tick_no = live.gpu.perf_ticks();
-                        live.gpu.perf_set_rates(g.rates);
-                        /* Окно нагрузки: сколько GPU занял этот такт (таймстемпы
-                         * такта при VF_PERF, иначе время такта). */
-                        if let Some(line) =
-                            g.load
-                                .note_tick(live.tick_busy_ms(), std::time::Instant::now())
-                        {
-                            load_line = Some(line);
-                        }
-                        if !live.last_log.is_empty() {
-                            g.log = std::mem::take(&mut live.last_log);
-                        }
-                        acc -= tick;
-                        steps += 1;
+                /* Такт идёт БЕЗУСЛОВНО — решение владельца: движок гоняет и
+                 * «пустые» итерации, не скипает, когда уснули ВСЕ тела.
+                 * Прежний гейт `if awake` читал `last_awake`, который
+                 * обновляет САМ такт (статистика прошлого такта), и запирал
+                 * мир: все заснули → шагов нет → статистика не обновится
+                 * никогда. Отсюда и «пролаг»: выстрел меняет только хост,
+                 * событие копится до следующего выстрела и применяется
+                 * пачкой. `awake()` остался там, где ему место, — в оверлее и
+                 * статистике. */
+                acc += dt;
+                let mut steps = 0;
+                while acc >= tick && steps < 2 {
+                    /* Бюджет такта: пауза ДО submit'а. Такт и так ждёт
+                     * закрытия предыдущего, поэтому простой GPU между
+                     * тактами равен ровно этой паузе — окно композитору
+                     * получается гарантированное. Флаги не заданы — ноль. */
+                    let pause = sh
+                        .lock()
+                        .unwrap()
+                        .load
+                        .pause_before_tick(live.tick_busy_ms(), tick * 1000.0);
+                    if !pause.is_zero() {
+                        std::thread::sleep(pause);
                     }
-                } else {
-                    acc = 0.0;
+                    sh.lock().unwrap().in_tick = true;
+                    let prev: Vec<([f64; 3], [f64; 4])> =
+                        live.bodies.iter().map(|b| (b.pos, b.quat)).collect();
+                    live.step(tick, substeps, iterations);
+                    /* ЗЕРКАЛО ПОЗ ДЛЯ БОКСОВ — КАЖДЫЙ ТАКТ. Бокс рисуется из
+                     * хостовой позы, а она обновляется `sync_all` только на
+                     * событиях: без этого боксы отставали от мешей на
+                     * секунды. Цена — одно чтение 64 тел, и только когда
+                     * режим F3+B включён. */
+                    if live.boxes_on {
+                        live.refresh_poses();
+                    }
+                    // геометрия новых тел — сразу, чтобы главный поток успел
+                    for i in 0..live.bodies.len() {
+                        if !live.bodies[i].alive || live.bodies[i].mesh >= 0 {
+                            continue;
+                        }
+                        if let Some(m) = mesh_of(&live, i) {
+                            fresh.push((live.bodies[i].id, m));
+                            live.bodies[i].mesh = 0;
+                        }
+                    }
+                    let bodies_new = snap_of(&live, &prev);
+                    let split = live.gpu.queues().4;
+                    /* Снимок на такт позади в двух очередях: кадр читает
+                     * банк прошлой публикации, и осколков, чьего меша в
+                     * нём ещё нет, в снимке быть не должно (их отрисовка
+                     * и была «пропажей» на такт). Одна очередь — снимок
+                     * текущего такта, кадр ждёт его закрытия. */
+                    let bodies = if split {
+                        if let Some(old) = held_bodies.replace(bodies_new) {
+                            old
+                        } else {
+                            held_bodies.clone().unwrap_or_default()
+                        }
+                    } else {
+                        bodies_new
+                    };
+                    let mut g = sh.lock().unwrap();
+                    /* Две очереди: кадр читает банк, опубликованный
+                     * ПРОШЛЫМ тактом, и ждёт его таймлайн — текущий такт
+                     * в буфере он не смотрит. */
+                    if split {
+                        let (pt, pb) = live.gpu.published_bank();
+                        g.pub_tick = pt;
+                        g.pub_value = live.gpu.published_value();
+                        g.pub_bank = pb as u32;
+                        g.body_buf = live.gpu.bank_buffer(pb) as usize as u64;
+                        g.mesh_ready = live.gpu.mesh_ready(pb);
+                    } else {
+                        g.body_buf = live.gpu.body_buffer() as usize as u64;
+                        g.mesh_ready = live.gpu.mesh_ready(0);
+                    }
+                    /* Новое поколение геометрии — проходы марчинга кадру.
+                     * Забираем их из такта ЗДЕСЬ, под замком `Shared`: кадр
+                     * получит поколение и проходы одним снимком. */
+                    if let Some((generation, steps)) = live.take_mesh_pass() {
+                        g.mesh_gen = generation;
+                        g.mesh_steps = steps;
+                    }
+                    g.bodies = bodies;
+                    g.pending.append(&mut fresh);
+                    g.t_pub = start.elapsed().as_secs_f64();
+                    let now_pub = std::time::Instant::now();
+                    if let Some(prev_pub) = g.last_pub_at {
+                        let d = now_pub.duration_since(prev_pub).as_secs_f32();
+                        /* Измеренный интервал, а не номинальный: такт
+                         * считается дольше, чем 1/20 с, и на номинале
+                         * alpha упиралась в 1 раньше нового снимка —
+                         * картинка замирала, потом прыгала. */
+                        g.interval = if g.interval > 0.0 {
+                            0.8 * g.interval + 0.2 * d
+                        } else {
+                            d
+                        };
+                    }
+                    g.last_pub_at = Some(now_pub);
+                    g.t_pub_at = now_pub;
+                    g.in_tick = false;
+                    g.shots = live.shots;
+                    g.cracks = live.cracks;
+                    g.shards = live.shards_made;
+                    g.alive = live.alive_count();
+                    g.lines_on = live.lines_on;
+                    g.boxes_on = live.boxes_on;
+                    g.perf_on = live.gpu.perf_on();
+                    if g.perf_on {
+                        g.perf_rows = live.gpu.perf_overlay();
+                        g.perf_tick = live.gpu.perf_tick_range();
+                        g.last_tick_ms = live.gpu.perf_last_tick_ms();
+                        g.perf_scene = live.gpu.perf_scene();
+                        g.ccd_line = live.ccd_stat.line.clone();
+                        /* F3: восстановление — ЯВНЫЙ параметр такта
+                         * (`VF_RESTITUTION`/`VF_REST_STATIC`), а не
+                         * следствие bias. Строка своей жизнью: у CCD
+                         * может быть пусто, а e показать надо. */
+                        let e_line = format!(
+                            "rest e {:.2} · статика {:.2}",
+                            live.params.restitution, live.params.rest_static
+                        );
+                        if g.ccd_line.is_empty() {
+                            g.ccd_line = e_line;
+                        } else {
+                            g.ccd_line.push_str("  ");
+                            g.ccd_line.push_str(&e_line);
+                        }
+                        /* Строка пар — ОДНО чтение счётчиков на такт
+                         * (гистограмма + число пар + время стадии) и
+                         * готовая строка; кадр только копирует её в окно. */
+                        g.pairs_line = live.gpu.sdf_hist_line();
+                        g.invalid_line = if live.despawn_invalid > 0 {
+                            format!("!! INVALID {}", live.despawn_invalid)
+                        } else {
+                            String::new()
+                        };
+                        /* В консоль — раз в секунду (как таблица стадий):
+                         * строка та же, что уходит в оверлей, поэтому
+                         * «оверлей = лог» проверяется глазами на одном
+                         * такте. */
+                        pairs_note(&g.pairs_line);
+                    } else {
+                        g.perf_rows.clear();
+                        g.last_tick_ms = 0.0;
+                        g.perf_scene = VfSceneCounts::default();
+                        g.ccd_line.clear();
+                        g.pairs_line.clear();
+                    }
+                    /* Такт завершился — отдаём его счётчик кадру (TPS) и
+                     * строку частот обратно в такт: печатает таблицу такт,
+                     * ему и нужны fps/tps, чтобы строка шла перед стадиями. */
+                    g.tick_no = live.gpu.perf_ticks();
+                    live.gpu.perf_set_rates(g.rates);
+                    /* Окно нагрузки: сколько GPU занял этот такт (таймстемпы
+                     * такта при VF_PERF, иначе время такта). */
+                    if let Some(line) =
+                        g.load
+                            .note_tick(live.tick_busy_ms(), std::time::Instant::now())
+                    {
+                        load_line = Some(line);
+                    }
+                    if !live.last_log.is_empty() {
+                        g.log = std::mem::take(&mut live.last_log);
+                    }
+                    acc -= tick;
+                    steps += 1;
                 }
+                /* Долг по такту ограничен одним периодом. Прежний гейт при
+                 * сне сбрасывал `acc` в ноль вместе с самим миром; теперь
+                 * сбрасывается только долг сверх периода, иначе тяжёлый такт
+                 * (раскол, просадка драйвера) навечно переводит поток в
+                 * режим «два догоняющих такта на проход». */
+                acc = acc.min(tick);
                 if let Some(line) = load_line {
                     println!("{line}");
                 }
@@ -1886,6 +1900,25 @@ fn main() {
     // и в одном потоке её не увидеть (кадр не может записываться одновременно
     // с ростом ёмкости).
     let threaded = max_frames == 0 || std::env::var("VF_THREADED").is_ok();
+    /* Прогрев стартовой сцены ДО первого кадра (см. `Live::warmup`).
+     * Имя отдельное: `VF_WARMUP` уже занят — там «прогреть GPU N мс» перед
+     * первыми кадрами (ниже по файлу), и вешать на него второй смысл
+     * нельзя. `VF_SHOT_WARMUP=0` — не греть (нужно для замера «до/после»
+     * на одном бинаре).
+     *
+     * Греем ТОЛЬКО живой запуск (без `--frames`). Скриптовый прогон сам себе
+     * часы: там кадр = такт, пустого старта нет, а три прогревочных такта и
+     * один прогревочный снаряд сдвигают историю оседания сцены — батарея
+     * (`scripts/random-battery.sh`) перестала быть воспроизводимой ровно на
+     * этом (появился «телепорт», которого на базе нет). */
+    if max_frames == 0 && !matches!(std::env::var("VF_SHOT_WARMUP").as_deref(), Ok("0")) {
+        let t_warm = std::time::Instant::now();
+        live.warmup(tick, substeps_n, iterations_n);
+        println!(
+            "[warmup] прогрет холостой такт и один невидимый выстрел: {:.1} мс (такт {tick:.4} с, подшагов {substeps_n}, итераций {iterations_n})",
+            t_warm.elapsed().as_secs_f64() * 1e3
+        );
+    }
     let mut sim = if !threaded {
         Sim::direct(live, tets_at_start, sleep_on, fracture_on)
     } else {
