@@ -923,8 +923,8 @@ fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
             let s = (ctl.layer_set() + 1) % 4;
             ctl.layer_set.store(s, Ordering::Relaxed);
             println!(
-                "[dbg] Tab: набор {s} — {}",
-                ["всё", "только пары", "только контакты", "только статика"][s as usize]
+                "[dbg] Tab: set {s}/4 - {}",
+                ["all", "pairs only", "contacts only", "statics only"][s as usize]
             );
         }
         '>' => {
@@ -937,38 +937,38 @@ fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
             let cur = ctl.view_stage();
             if cur >= 0 && (cur as usize) + 1 < ns {
                 ctl.view_stage.store(cur + 1, Ordering::Relaxed);
-                println!("[dbg] → стадия {cur} (из {} снятых, показ записи)", ns - 1);
+                println!("[dbg] > stage {cur} (of {} recorded, showing the record)", ns - 1);
             } else {
                 ctl.view_stage.store(-1, Ordering::Relaxed);
                 ctl.request_stage();
-                println!("[dbg] → сыграть ещё одну стадию (снято {ns})");
+                println!("[dbg] > play one more stage ({ns} recorded)");
             }
         }
         '<' => {
             let ns = d.stages.lock().map(|v| v.len()).unwrap_or(0);
             if ns == 0 {
-                println!("[dbg] ← стадий ещё не снято: сначала → (пауза)");
+                println!("[dbg] < no stages recorded yet: press > first (pauses)");
                 return;
             }
             let cur = if ctl.view_stage() < 0 { ns as i64 - 1 } else { ctl.view_stage() };
             let nxt = (cur - 1).max(0);
             ctl.view_stage.store(nxt, Ordering::Relaxed);
-            println!("[dbg] ← стадия {nxt} из {} (назад — запись, не пересчёт)", ns - 1);
+            println!("[dbg] < stage {nxt} of {} (back is the record, not a recompute)", ns - 1);
         }
         '^' => {
             ctl.view_back.store(0, Ordering::Relaxed);
             ctl.view_stage.store(-1, Ordering::Relaxed);
             ctl.step_tick_fwd.fetch_add(1, Ordering::AcqRel);
-            println!("[dbg] ↑ такт вперёд: доиграть такт и встать на паузу");
+            println!("[dbg] ^ tick forward: finish the tick, then pause");
         }
         'v' => {
             let b = (-ctl.view_back()).max(0) as usize;
             if b + 1 < d.len() {
                 ctl.view_back.store(-(b as i32 + 1), Ordering::Relaxed);
                 let tk = d.get_back(b + 1).map(|t| t.tick).unwrap_or(0);
-                println!("[dbg] ↓ кольцо −{}: показан записанный такт {tk}", b + 1);
+                println!("[dbg] v ring -{}: showing recorded tick {tk}", b + 1);
             } else {
-                println!("[dbg] ↓ кольцо: глубже нечего (глубина {})", d.len());
+                println!("[dbg] v ring: nothing deeper (depth {})", d.len());
             }
         }
         _ => {}
@@ -2169,7 +2169,7 @@ fn main() {
      * командой (в потоковом режиме она сыграется до любой отрисовки). */
     if dbg_on {
         sim.dbg_set(true);
-        println!("[dbg] VF_DBG=1: дебаггер вкл (Tab слои · ←/→ стадия · ↑/↓ такт)");
+        println!("[dbg] VF_DBG=1: debugger on (Tab layers, </> stage, ^/v tick)");
     }
     if boxes_on {
         println!("[boxes] включены из VF_DEBUG_BOXES=1: габариты тел и подписи id/вид");
@@ -2402,14 +2402,14 @@ fn main() {
                 }
             }
             println!(
-                "[dbg] F7: дебаггер {} · Tab слои · ←/→ стадия · ↑/↓ такт",
-                if dbg_on { "вкл" } else { "выкл" }
+                "[dbg] F7: debugger {} (Tab layers, </> stage, ^/v tick)",
+                if dbg_on { "on" } else { "off" }
             );
         }
         if !dbg_on && input.key_tab != 0 {
             /* Частая жалоба «Tab не переключает слои»: слои живут в дебаггере,
              * а он выключен. Скажем это вслух, а не молчим. */
-            println!("[dbg] Tab: дебаггер выключен — включите F7 (или F3+D)");
+            println!("[dbg] Tab: debugger is off - turn it on with F7 (or F3+D)");
         }
         if dbg_on {
             if let Some(d) = sim.dbg_handle() {
@@ -2945,9 +2945,8 @@ fn main() {
                             }
                             let set = d.ctl.layer_set() as usize & 3;
                             let hud = format!(
-                                "набор {} · кольцо −{} · {}",
-                                ["всё", "пары", "контакты", "статика"][set],
-                                back,
+                                "set {set}/4 ({}) | ring -{back} | {}",
+                                ["all", "pairs", "contacts", "statics"][set],
                                 dl.hud
                             );
                             if let Ok(cs) = std::ffi::CString::new(hud) {
@@ -2955,7 +2954,8 @@ fn main() {
                                 dbg_hud_shown = true;
                             }
                         } else if let Ok(cs) =
-                            std::ffi::CString::new("[dbg] ожидание первого записанного такта…")
+                            std::ffi::CString::new("[dbg] waiting for the first recorded tick")
+                        
                         {
                             vf_view_dbg_line(view, cs.as_ptr());
                             dbg_hud_shown = true;

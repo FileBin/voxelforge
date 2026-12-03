@@ -435,7 +435,7 @@ pub fn draw_tick(t: &TraceTick, layer_set: u32) -> DbgLines {
     }
     let n_sleep = sleep_layer(&mut b, &t.poses);
     let hud = format!(
-        "[dbg] кольцо: такт {} · поз {} пар {} (дроп {}) · кон {} (глуб. {deep_mm:.1} мм) · имп {} · CCD {} · сон {} · {:.1} мс",
+        "[dbg] tick {} | poses {} pairs {} (drop {}) | contacts {} (depth {deep_mm:.1} mm) | impulses {} | CCD {} | sleep {} | {:.1} ms",
         t.tick,
         t.poses.len(),
         t.pairs.len(),
@@ -514,7 +514,7 @@ pub fn draw_stage(s: &StageSnap, anchors: &[DbgPose], layer_set: u32) -> DbgLine
         _ => {}
     }
     let hud = format!(
-        "[dbg] стадия {} · {} · подшаг {} · слой {} · поз {} пар {} кон {} · {:.2} мс",
+        "[dbg] stage {} | {} | substep {} | layer {} | poses {} pairs {} contacts {} | {:.2} ms",
         s.stage,
         s.name,
         s.substep,
@@ -638,7 +638,7 @@ mod tests {
         assert_eq!(d.layer, 5);
         assert!(d.n >= 4); // крест + стрелка
         assert!(d.hud.contains("sdf_contact"));
-        assert!(d.hud.contains("слой 5"));
+        assert!(d.hud.contains("layer 5"));
     }
 
     #[test]

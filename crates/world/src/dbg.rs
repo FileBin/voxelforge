@@ -1,20 +1,22 @@
-//! Дебаггер физических кадров: кольцо трейса и управление шагом.
+//! Physics-frame debugger: the trace ring and stepping control.
 //!
-//! Спека — `docs/plan-physics-debugger.md`. Главные правила модуля:
-//! * данные в кольцо пишутся ТОЛЬКО при включённом дебаггере — выключенный
-//!   дебаггер не стоит такту ни одного чтения с устройства;
-//! * такт назад НЕ пересчитывается (движок недетерминирован): шаг назад
-//!   показывает ровно записанное число из кольца;
-//! * реальный и отладочный прогоны идут по одному списку стадий
-//!   (`sim::stage_infos`), здесь только кольцо, снимки стадий и флаги.
+//! Spec — `docs/plan-physics-debugger.md`. Main rules of the module:
+//! * ring data is written ONLY while the debugger is on — a debugger that
+//!   is off costs the tick not a single device read;
+//! * a tick is NEVER recomputed when stepping back (the engine is
+//!   non-deterministic): a back step shows exactly the number recorded in
+//!   the ring;
+//! * the real and the debug run walk the same stage list
+//!   (`sim::stage_infos`); this module only holds the ring, stage snapshots
+//!   and flags.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Поза одного тела в записи такта. `slot` — номер слота (он же индекс в
-/// списке тел); `id` — устойчивый идентификатор из CPU-зеркала на момент
-/// записи (слой подписей).
+/// One body's pose inside a tick record. `slot` is the slot number (same as
+/// the index into the body list); `id` is the stable identifier taken from
+/// the CPU mirror at record time (the label layer).
 #[derive(Clone, Copy, Default)]
 pub struct DbgPose {
     pub slot: u32,
@@ -23,16 +25,16 @@ pub struct DbgPose {
     pub quat: [f32; 4],
     pub vel: [f32; 3],
     pub ang: [f32; 3],
-    /// Сон и нечисло — как их видит такт (слой 10 и тусклая/красная отрисовка).
+    /// Sleep and NaN — as the tick sees them (layer 10 and the dim/red draw).
     pub sleep: bool,
     pub nan: bool,
     pub alive: bool,
-    /// Габарит в системе тела (слой 1: OBB).
+    /// Extent in body space (layer 1: OBB).
     pub box_c: [f32; 3],
     pub box_h: [f32; 3],
 }
 
-/// Контакт в записи такта (плоский список; `a` — тело, чей список).
+/// A contact inside a tick record (flat list; `a` — the body owning the list).
 #[derive(Clone, Copy, Default)]
 pub struct DbgContact {
     pub a: u32,
@@ -42,7 +44,7 @@ pub struct DbgContact {
     pub p: [f32; 3],
 }
 
-/// Запись такта в кольце трейса.
+/// A tick record in the trace ring.
 #[derive(Clone, Default)]
 pub struct TraceTick {
     pub tick: u64,
@@ -50,27 +52,27 @@ pub struct TraceTick {
     pub substeps: u32,
     pub iterations: u32,
     pub poses: Vec<DbgPose>,
-    /// Пары ПОСЛЕДНЕГО подшага (spec: список пар живёт один подшаг).
+    /// Pairs of the LAST substep (spec: the pair list lives one substep).
     pub pairs: Vec<[u32; 2]>,
-    /// Пар без узлов (поле не пересекает сетку тела) — HUD слоя 3.
+    /// Pairs without nodes (the field misses the body grid) — HUD of layer 3.
     pub pairs_empty: u32,
-    /// Дропы пар по размеру буфера / вне покрытия диспатча (HUD слоя 2).
+    /// Pairs dropped by buffer size / outside the dispatch coverage (HUD of layer 2).
     pub pairs_dropped: u32,
-    /// Блоки перебора, посещённые и отброшенные картой минимумов (HUD слоя 4).
+    /// Brute-force blocks visited and skipped by the minimum map (HUD of layer 4).
     pub blocks_visited: u32,
     pub blocks_skipped: u32,
     pub contacts: Vec<DbgContact>,
-    /// Импульсы солвера на слот контакта: (Δv тела A, Δv тела B).
+    /// Solver impulses per contact slot: (dv of body A, dv of body B).
     pub impulses: Vec<[[f32; 3]; 2]>,
-    /// Сдвиг депенетрации за такт на тело (слой 7).
+    /// Per-body depenetration shift for the tick (layer 7).
     pub dep: Vec<[f32; 4]>,
-    /// События CCD (сырые записи кольца событий, по 12 floats).
+    /// CCD events (raw event-ring records, 12 floats each).
     pub ccd: Vec<[f32; 12]>,
-    /// Снимки стадий этого такта (шаг по стадиям ←/→).
+    /// Stage snapshots of this tick (stage stepping with left/right arrows).
     pub stages: Vec<StageSnap>,
 }
 
-/// Что прочитано после одной стадии при шаге по стадиям.
+/// What was read back after one stage while stepping through stages.
 #[derive(Clone, Default)]
 pub struct StageSnap {
     pub stage: usize,
@@ -78,46 +80,47 @@ pub struct StageSnap {
     pub substep: u32,
     pub layer: u32,
     pub ms: f32,
-    /// AABB тел после `body_aabb` (слой 2: занятые объёмы широкой фазы).
+    /// Body AABBs after `body_aabb` (layer 2: broad-phase occupied volumes).
     pub aabb: Vec<([f32; 3], [f32; 3])>,
-    /// Позы тел на момент снимка (от них рисуются стрелки слоёв 6–9).
+    /// Body poses at snapshot time (the layer 6-9 arrows are drawn from them).
     pub poses: Vec<DbgPose>,
-    /// Пары после стадии пар (слой 3) и счётчик.
+    /// Pairs after the pair stage (layer 3) and the counter.
     pub pairs: Vec<[u32; 2]>,
     pub contacts: Vec<DbgContact>,
-    /// Импульсы после итерации солвера (слой 6).
+    /// Impulses after a solver iteration (layer 6).
     pub impulses: Vec<[[f32; 3]; 2]>,
-    /// Сдвиг депенетрации после `depenetrate` (слой 7).
+    /// Depenetration shift after `depenetrate` (layer 7).
     pub dep: Vec<[f32; 4]>,
-    /// События CCD после стадии (слой 8), по 12 float как в кольце такта.
+    /// CCD events after the stage (layer 8), 12 floats as in the tick ring.
     pub ccd: Vec<[f32; 12]>,
-    /// Счётчики гистограмм (слои 2/4): тот же расклад, что у
+    /// Histogram counters (layers 2/4): the same layout as
     /// `read_sdf_dbg_counters`.
     pub counters: [u32; 6],
     pub n_pairs: u32,
     pub n_contacts: u32,
 }
 
-/// Флаги управления: кадр пишет, поток такта читает на каждой границе
-/// стадии. Атомики — чтобы выключенный дебаггер стоил такту один `load`.
+/// Control flags: the frame writes, the tick thread reads at every stage
+/// boundary. Atomics — so that a debugger that is off costs the tick one `load`.
 #[derive(Default)]
 pub struct DbgCtl {
     pub on: AtomicBool,
-    /// Пауза конвейера после стадии (пробел/вход в шаг).
+    /// Pause the pipeline after a stage (space / entering a step).
     pub paused: AtomicBool,
-    /// Накопленные запросы шага стадией: +1 вперёд, −1 назад (кадр).
+    /// Accumulated stage-step requests: +1 forward, -1 back (frame).
     pub step_stage: AtomicI32,
-    /// +1 — доиграть такт и встать на паузе следующего (↑).
+    /// +1 — finish the tick and pause at the next one (up arrow).
     pub step_tick_fwd: AtomicI32,
-    /// Индекс стадии, на которой конвейер стоит сейчас.
+    /// The stage index the pipeline is currently sitting at.
     pub cur_stage: AtomicUsize,
-    /// Какой такт кольца показывает кадр: 0 — последний записанный,
-    /// −1 … −(trace_ticks−1) — назад по кольцу (↓).
+    /// Which ring tick the frame shows: 0 — the last recorded one,
+    /// -1 .. -(trace_ticks-1) — back through the ring (down arrow).
     pub view_back: AtomicI32,
-    /// Набор слоёв (Tab): 0 — все, 1 — только пары, 2 — только контакты,
-    /// 3 — только статика/геометрия.
+    /// Layer set (Tab): 0 — all, 1 — pairs only, 2 — contacts only,
+    /// 3 — statics/geometry only.
     pub layer_set: AtomicU32,
-    /// Стадия, выбранная кадром для показа (←/→); −1 — последняя сыгранная.
+    /// Stage selected by the frame for display (left/right arrows);
+    /// -1 — the last played one.
     pub view_stage: AtomicI64,
 }
 
@@ -134,7 +137,7 @@ impl DbgCtl {
     pub fn take_step_tick(&self) -> i32 {
         self.step_tick_fwd.swap(0, Ordering::AcqRel)
     }
-    /// Кадр просит сыграть ещё одну стадию (→ в паузе).
+    /// The frame asks to play one more stage (right arrow while paused).
     pub fn request_stage(&self) {
         self.step_stage.fetch_add(1, Ordering::AcqRel);
     }
@@ -155,14 +158,15 @@ impl DbgCtl {
     }
 }
 
-/// Общее состояние дебаггера: кольцо тактов + управление. Поток такта —
-/// единственный писатель, кадр — читатель.
+/// Shared debugger state: the tick ring + control. The tick thread is the
+/// single writer, the frame is the reader.
 pub struct DbgShared {
     pub ctl: DbgCtl,
-    /// Кольцо записанных тактов (голову выталкивает `trace_ticks`).
+    /// Ring of recorded ticks (the head is evicted by `trace_ticks`).
     pub ring: Mutex<VecDeque<TraceTick>>,
-    /// Снимки стадий ТЕКУЩЕЙ (замороженной паузой) сцены-такта: пишутся
-    /// только в паузе шага, кадр читает для ←/→. Вне паузы — пусто.
+    /// Snapshots of the CURRENT (paused-freeze) scene-tick: written only
+    /// while step-paused, the frame reads them for left/right arrows.
+    /// Outside the pause — empty.
     pub stages: Mutex<Vec<StageSnap>>,
     pub trace_ticks: usize,
     pub trace_max_pairs: usize,
@@ -182,7 +186,7 @@ impl DbgShared {
         })
     }
 
-    /// Записать такт: старейший выталкивается кольцом `trace_ticks`.
+    /// Record a tick: the oldest one is evicted by the `trace_ticks` ring.
     pub fn push(&self, t: TraceTick) {
         let mut r = self.ring.lock().unwrap();
         while r.len() >= self.trace_ticks {
@@ -191,7 +195,7 @@ impl DbgShared {
         r.push_back(t);
     }
 
-    /// Запись по смещению назад от последнего (`back` = 0…trace_ticks−1).
+    /// The record at an offset back from the last (`back` = 0..trace_ticks-1).
     pub fn get_back(&self, back: usize) -> Option<TraceTick> {
         let r = self.ring.lock().unwrap();
         if r.is_empty() {
@@ -214,8 +218,8 @@ impl DbgShared {
     }
 }
 
-/// Стабильный цвет пары — хеш от пары id (спека: «своим цветом»).
-/// Одинаковый на кадре и на записи: один вызов, одно определение.
+/// Stable color of a pair — hash of the id pair (spec: "its own color").
+/// Identical on the frame and on the record: one call, one definition.
 pub fn pair_color(a: u32, b: u32) -> [f32; 3] {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     let mut h = (lo as u64) << 32 | hi as u64;
@@ -225,19 +229,19 @@ pub fn pair_color(a: u32, b: u32) -> [f32; 3] {
     let r = (h & 0xff) as f32 / 255.0;
     let g = ((h >> 8) & 0xff) as f32 / 255.0;
     let b2 = ((h >> 16) & 0xff) as f32 / 255.0;
-    // Не уводить в чёрный и не оставлять пастелью: нормировка по яркости.
+    // Never sink into black and never stay pastel: normalize by luminance.
     let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b2;
     let k = if lum < 1e-3 { 1.0 } else { (0.85 / lum).min(1.6) };
     [(r * k).min(1.0), (g * k).min(1.0), (b2 * k).min(1.0)]
 }
 
-/// Слой включён при текущем наборе (Tab). 0 — «всё».
+/// Layer allowed under the current set (Tab). 0 — "all".
 pub fn layer_allowed(layer_set: u32, layer: u32) -> bool {
     match layer_set {
         0 => true,
-        1 => layer == 3 || layer == 4, // только пары
-        2 => layer == 5 || layer == 6 || layer == 7 || layer == 8, // контакты
-        3 => layer == 1 || layer == 2 || layer == 10, // «статика»/геометрия
+        1 => layer == 3 || layer == 4, // pairs only
+        2 => layer == 5 || layer == 6 || layer == 7 || layer == 8, // contacts
+        3 => layer == 1 || layer == 2 || layer == 10, // "statics"/geometry
         _ => true,
     }
 }
@@ -259,13 +263,13 @@ mod tests {
         for i in 1..=20 {
             d.push(tick(i));
         }
-        // Кольцо держит ровно 8 тактов: шаг назад на 8 = самая свежая запись.
+        // The ring holds exactly 8 ticks: a back step of 8 = the freshest record.
         assert_eq!(d.len(), 8);
         assert_eq!(d.get_back(0).unwrap().tick, 20);
         assert_eq!(d.get_back(7).unwrap().tick, 13);
-        // За пределами кольца — пусто, а не «вылето за край».
+        // Beyond the ring — empty, not "out of bounds".
         assert!(d.get_back(8).is_none());
-        // Шаг назад показывает РОВНО записанные числа: пересчёта нет.
+        // A back step shows EXACTLY the recorded numbers: no recomputation.
         let t = d.get_back(3).unwrap();
         assert_eq!(t.tick, 17);
     }
@@ -284,9 +288,9 @@ mod tests {
         for l in 1..=10 {
             assert!(layer_allowed(0, l));
         }
-        // Ни один слой не теряетя при любом наборе: каждый где-то виден.
+        // Not a single layer gets lost under any set: every one shows somewhere.
         for l in 1..=10 {
-            assert!((0..=3).any(|s| layer_allowed(s, l)), "слой {l} пропал");
+            assert!((0..=3).any(|s| layer_allowed(s, l)), "layer {l} lost");
         }
     }
 }
