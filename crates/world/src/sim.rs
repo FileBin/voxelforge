@@ -533,7 +533,7 @@ fn quat_matrix(q: [f32; 4]) -> [[f32; 3]; 3] {
 /// Примитив на устройстве: 7 vec4, 112 Б, без паддингов — `struct SdfPrim`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct StaticPrimGpu {
+pub(crate) struct StaticPrimGpu {
     /// вид (PRIM_*), индекс статического тела, номер в теле, резерв
     ids: [i32; 4],
     /// PLANE: xyz — нормаль, w — смещение
@@ -549,6 +549,92 @@ struct StaticPrimGpu {
     aabb_lo: [f32; 4],
     /// BOX: мировой габарит, xyz
     aabb_hi: [f32; 4],
+}
+
+/// Мировой поворот кватернионом (w,x,y,z) — ровно `prim_rot` из `common.glsl`.
+fn prim_rot_cpu(q: &[f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let u = [q[1], q[2], q[3]];
+    let w = q[0];
+    let t = [
+        2.0 * (u[1] * v[2] - u[2] * v[1]),
+        2.0 * (u[2] * v[0] - u[0] * v[2]),
+        2.0 * (u[0] * v[1] - u[1] * v[0]),
+    ];
+    let c = [
+        u[1] * t[2] - u[2] * t[1],
+        u[2] * t[0] - u[0] * t[2],
+        u[0] * t[1] - u[1] * t[0],
+    ];
+    [
+        v[0] + w * t[0] + c[0],
+        v[1] + w * t[1] + c[1],
+        v[2] + w * t[2] + c[2],
+    ]
+}
+
+impl StaticPrimGpu {
+    pub(crate) fn kind_name(&self) -> &'static str {
+        match self.ids[0] {
+            0 => "plane",
+            1 => "box",
+            _ => "?",
+        }
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        match self.ids[0] {
+            0 => format!(
+                "plane n({:.3},{:.3},{:.3}) off {:.4}",
+                self.n_off[0], self.n_off[1], self.n_off[2], self.n_off[3]
+            ),
+            1 => format!(
+                "box c({:.3},{:.3},{:.3}) hs({:.3},{:.3},{:.3})",
+                self.center[0], self.center[1], self.center[2],
+                self.hs[0], self.hs[1], self.hs[2]
+            ),
+            _ => format!("prim kind {}", self.ids[0]),
+        }
+    }
+
+    /// Значение поля примитива в мировой точке — зеркало `prim_value` из
+    /// `common.glsl` (снаружи > 0). Только для диагностики (`VF_TRACE_BODY`).
+    pub(crate) fn cpu_value(&self, w: [f32; 3]) -> f32 {
+        if self.ids[0] == 0 {
+            return w[0] * self.n_off[0] + w[1] * self.n_off[1] + w[2] * self.n_off[2] - self.n_off[3];
+        }
+        let qi = [self.quat[0], -self.quat[1], -self.quat[2], -self.quat[3]];
+        let d = [w[0] - self.center[0], w[1] - self.center[1], w[2] - self.center[2]];
+        let l = prim_rot_cpu(&qi, d);
+        let q = [l[0].abs() - self.hs[0], l[1].abs() - self.hs[1], l[2].abs() - self.hs[2]];
+        let out = (q[0].max(0.0).powi(2) + q[1].max(0.0).powi(2) + q[2].max(0.0).powi(2)).sqrt();
+        out + q[0].max(q[1].max(q[2])).min(0.0)
+    }
+
+    /// Нормаль примитива — зеркало `prim_normal` из `common.glsl`.
+    pub(crate) fn cpu_normal(&self, w: [f32; 3]) -> [f32; 3] {
+        if self.ids[0] == 0 {
+            return [self.n_off[0], self.n_off[1], self.n_off[2]];
+        }
+        let qi = [self.quat[0], -self.quat[1], -self.quat[2], -self.quat[3]];
+        let d = [w[0] - self.center[0], w[1] - self.center[1], w[2] - self.center[2]];
+        let l = prim_rot_cpu(&qi, d);
+        let sgn = |x: f32| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 };
+        let q = [l[0].abs() - self.hs[0], l[1].abs() - self.hs[1], l[2].abs() - self.hs[2]];
+        let a = [l[0].abs(), l[1].abs(), l[2].abs()];
+        let mx = q[0].max(q[1].max(q[2]));
+        let n = if mx > 0.0 {
+            if q[0] >= mx { [sgn(l[0]), 0.0, 0.0] }
+            else if q[1] >= mx { [0.0, sgn(l[1]), 0.0] }
+            else { [0.0, 0.0, sgn(l[2])] }
+        } else if a[0] >= a[1] && a[0] >= a[2] {
+            [sgn(l[0]), 0.0, 0.0]
+        } else if a[1] >= a[2] {
+            [0.0, sgn(l[1]), 0.0]
+        } else {
+            [0.0, 0.0, sgn(l[2])]
+        };
+        prim_rot_cpu(&self.quat, n)
+    }
 }
 
 /// МАРЖА КОНТАКТА ИЗ `VF_MARG_STEPS`: шагов узла на запас. Дефолт — 3.
@@ -1688,6 +1774,9 @@ pub struct GpuSim {
     /// Сколько примитивов и статических тел залито (`pc.prm3`).
     static_nprim: u32,
     static_nbody: u32,
+    /// CPU-копия залитых примитивов (первые `static_nprim` записей) — только
+    /// для диагностики `VF_TRACE_BODY`, в расчёте не участвует.
+    static_cpu: Vec<StaticPrimGpu>,
     /// ЖИВЫХ ДИНАМИЧЕСКИХ тел такта. Статик-тело занимает слот `n_dyn`
     /// (сразу за живыми), поэтому `n` (pc.grid.w) = n_dyn + 1, когда статика
     /// залита. Статик существует ровно один: несколько тел со списком
@@ -3260,6 +3349,7 @@ impl GpuSim {
              * сборки мира (см. `create` ниже). */
             static_nprim: 0,
             static_nbody: 0,
+            static_cpu: Vec::new(),
             n_dyn: n,
             tetcnt,
             tetstart,
@@ -3630,6 +3720,7 @@ impl GpuSim {
         self.bytes_up += blob.len() as u64;
         self.static_nprim = n as u32;
         self.static_nbody = scene.bodies.len() as u32;
+        self.static_cpu = data[..n].to_vec();
         if self.static_nbody > 1 {
             /* Пока поддерживается РОВНО одно статик-тело: слот один, а поле —
              * общий минимум по всем примитивам (он и так объединяется по
@@ -8349,6 +8440,14 @@ impl GpuSim {
             }
         }
         out
+    }
+
+    /// Диагностика `VF_TRACE_BODY`: залитые примитивы статики и слот статик-тела.
+    pub(crate) fn static_prims_dbg(&self) -> &[StaticPrimGpu] {
+        &self.static_cpu
+    }
+    pub(crate) fn static_slot_dbg(&self) -> usize {
+        self.n_dyn
     }
 
     /// Обратное чтение списков контактов (для сверки).
