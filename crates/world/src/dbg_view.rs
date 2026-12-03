@@ -433,7 +433,9 @@ pub fn draw_tick(t: &TraceTick, layer_set: u32) -> DbgLines {
     if on(9) {
         integrate_layer(&mut b, &t.poses);
     }
-    let n_sleep = sleep_layer(&mut b, &t.poses);
+    // Сон был вызван вне on(10): в наборах «пары»/«контакты» из него
+    // текли штыри, и послойный счётчик (`VF_DBG_LAYER`) показывал не слой.
+    let n_sleep = if on(10) { sleep_layer(&mut b, &t.poses) } else { 0 };
     let hud = format!(
         "[dbg] tick {} | poses {} pairs {} (drop {}) | contacts {} (depth {deep_mm:.1} mm) | impulses {} | CCD {} | sleep {} | {:.1} ms",
         t.tick,

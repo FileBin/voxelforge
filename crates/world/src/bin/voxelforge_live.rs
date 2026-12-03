@@ -2174,6 +2174,16 @@ fn main() {
      * кадра — без X-сервера (headless) проверить, что кнопки реально двигают
      * такт/стадию/слой: в выводе появятся строки `[dbg]`. */
     let dbg_keys = std::env::var("VF_DBG_KEYS").is_ok();
+    /* VF_DBG_LAYER=N (1..10): рисовать ровно один слой — чтобы снять
+     * `[dbg] draw N lines` по слоям без раскладки Tab (0/не задана — как usual). */
+    let dbg_layer_only: u32 = std::env::var("VF_DBG_LAYER")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    /* VF_DBG_REF=1: эталонная линия 1 м по X из начала координат в составе
+     * той же RGB-формы. Видна — живы пайплайн/матрица/глубина, ищутся
+     * данные слоёв; не видна — дефект в отрисовке. */
+    let dbg_ref = std::env::var("VF_DBG_REF").is_ok();
     /* VF_DBG=1 включил дебаггер до первого кадра: флаг уходит в такт
      * командой (в потоковом режиме она сыграется до любой отрисовки). */
     if dbg_on {
@@ -2940,6 +2950,7 @@ fn main() {
                     if d.ctl.on() {
                         use voxelforge_world::dbg_view::{draw_stage, draw_tick};
                         let back = (-d.ctl.view_back()).max(0) as usize;
+                        let lset = if dbg_layer_only > 0 { 100 + dbg_layer_only } else { d.ctl.layer_set() };
                         let built = if d.ctl.paused() {
                             let ns = d.stages.lock().map(|v| v.len()).unwrap_or(0);
                             if ns == 0 {
@@ -2952,12 +2963,41 @@ fn main() {
                                     d.stages.lock().ok().and_then(|v| v.get(idx).cloned());
                                 let anchors: Vec<_> =
                                     d.last().map(|t| t.poses).unwrap_or_default();
-                                snap.map(|s| draw_stage(&s, &anchors, d.ctl.layer_set()))
+                                snap.map(|s| {
+                                    (draw_stage(&s, &anchors, lset), None, Some(s.stage))
+                                })
                             }
                         } else {
-                            d.get_back(back).map(|t| draw_tick(&t, d.ctl.layer_set()))
+                            d.get_back(back).map(|t| {
+                                let tk = t.tick;
+                                (draw_tick(&t, lset), Some(tk), None)
+                            })
                         };
-                        if let Some(dl) = built {
+                        if let Some((mut dl, tick_no, stage_no)) = built {
+                            /* Эталонная линия контроля отрисовки (VF_DBG_REF). */
+                            if dbg_ref
+                                && dl.n < voxelforge_world::dbg_view::MAX_LINES
+                            {
+                                dl.pts.extend_from_slice(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                                dl.cols.extend_from_slice(&[
+                                    1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0,
+                                ]);
+                                dl.n += 1;
+                            }
+                            /* Счётчик на кадр: сколько линий реально ушло в
+                             * форму. Разделяет «геометрия не строится» и
+                             * «строится, но не рисуется» — две разные болезни. */
+                            println!(
+                                "[dbg] draw {} lines (layer set {}, tick {} / stage {})",
+                                dl.n,
+                                if dbg_layer_only > 0 {
+                                    format!("only {dbg_layer_only}")
+                                } else {
+                                    format!("{}", dl.layer)
+                                },
+                                tick_no.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
+                                stage_no.map(|t| t.to_string()).unwrap_or_else(|| "-".into())
+                            );
                             if dbg_rgb_id < 0 {
                                 /* Форма один раз с потолком ёмкости; дальше
                                  * только update поверх нарисованной кадром

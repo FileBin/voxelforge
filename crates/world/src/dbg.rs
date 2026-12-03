@@ -237,6 +237,11 @@ pub fn pair_color(a: u32, b: u32) -> [f32; 3] {
 
 /// Layer allowed under the current set (Tab). 0 — "all".
 pub fn layer_allowed(layer_set: u32, layer: u32) -> bool {
+    // 100+N (VF_DBG_LAYER=N): ровно один слой N — чтобы снять послойный
+    // счётчик линий (`[dbg] draw N lines`) без раскладки Tab.
+    if layer_set >= 100 {
+        return layer_set - 100 == layer;
+    }
     match layer_set {
         0 => true,
         1 => layer == 3 || layer == 4, // pairs only
