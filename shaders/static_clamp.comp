@@ -97,12 +97,14 @@ float support(Body x, uint i, vec3 n) {
     float stp = descs[i].step_pad.x;
     float t_lo = 0.0;
     float t_hi = body_radius(x) + 2.0 * stp;
-    if (own_field(i, x, x.pos_r.xyz - n * t_hi) >= 0.0) {
-        /* коридор мог не покрыть торчащий кусок поля: расширить дважды */
+    /* Конец коридора обязан быть СНАРУЖИ (f >= 0) — иначе знак не сменился
+     * и бисекция не о чём. Не сменился — поле торчит дальше габарита:
+     * расширить дважды; всё ещё внутри — честный отказ. */
+    if (own_field(i, x, x.pos_r.xyz - n * t_hi) < 0.0) {
         t_hi *= 2.0;
-        if (own_field(i, x, x.pos_r.xyz - n * t_hi) >= 0.0) {
+        if (own_field(i, x, x.pos_r.xyz - n * t_hi) < 0.0) {
             t_hi *= 2.0;
-            if (own_field(i, x, x.pos_r.xyz - n * t_hi) >= 0.0) return -1.0;
+            if (own_field(i, x, x.pos_r.xyz - n * t_hi) < 0.0) return -1.0;
         }
     }
     for (int k = 0; k < 10; k++) {
@@ -125,6 +127,7 @@ void main() {
     float e = max(x.rest_pad.x, pc.prm1.y);
     uint n = phdr.x;
     vec3 shift = vec3(0.0);
+    bool touched = false;
     for (uint k = 0u; k < n; k++) {
         SdfPrim p = prims[k];
         if (p.ids.x != PRIM_PLANE) continue;
@@ -133,6 +136,22 @@ void main() {
         if (f > r + SLOP) continue;             /* далеко: дешевле, чем бисекция */
         float sup = support(x, i, nrm);
         if (sup < 0.0) return;                  /* поля нет — не клэмпим вовсе */
+        float vd = dot(x.vel_m.xyz, nrm);
+        /* Окно «касания» расширяется на путь, который тело успело ОТЛЕТЕТЬ
+         * с этой скоростью за такт: солвер даёт отходящую скорость в середине
+         * такта, а страховка смотрит в конец. Без окна микроскачок 4 мм /
+         * +0.17 м/с убегает из-под правила за подшаг. Окно — два такта:
+         * честное отделение (толчок другим телом) разгоняет разрыв быстрее. */
+        if (e <= 0.0 && f <= sup + SLOP + 2.0 * pc.prm0.x * max(vd, 0.0)) {
+            /* Совершенно неупругий контакт с НЕПОДВИЖНЫМ телом не может ни
+             * принять входящую, НИ ДАТЬ отходящую нормальную скорость: при
+             * e = 0 нормальная составляющая на КАСАНИИ равна нулю по
+             * определению. Раньше гасилась только входящая — и остаток
+             * +0.17 м/с, выданный солвером на той же итерации, улетал наверх
+             * как «батут». Касательная не тронута. */
+            x.vel_m = vec4(x.vel_m.xyz - nrm * vd, x.vel_m.w);
+            touched = true;
+        }
         float depth = sup - f;
         if (!(depth > SLOP)) continue;          /* не вошло глубже допуска */
         /* ПОТОЛОК — полуразмер: глубина из своего поля не завышается, но
@@ -141,13 +160,8 @@ void main() {
         x.pos_r = vec4(x.pos_r.xyz + nrm * d, x.pos_r.w);
         x.anchor = vec4(x.anchor.xyz + nrm * d, x.anchor.w);
         shift += nrm * d;
-        float vd = dot(x.vel_m.xyz, nrm);
-        if (e <= 0.0 && vd < 0.0) {
-            /* Гасим ТОЛЬКО входящую нормальную скорость: отходящую и
-             * касательную не трогаем — вектор только укорачивается. */
-            x.vel_m = vec4(x.vel_m.xyz - nrm * vd, x.vel_m.w);
-        }
     }
+    if (shift == vec3(0.0) && !touched) return;
     if (shift == vec3(0.0)) return;
     b[i] = x;
     dep[i] = vec4(dep[i].xyz + shift, 1.0);
