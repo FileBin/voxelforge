@@ -1557,6 +1557,58 @@ pub const BODY_WG: u32 = 64;
 /// тест `body_aabb_is_one_group_per_body`).
 pub const BODY_AABB_WG: u32 = 256;
 
+/// Одна стадия такта для дебаггера: имя пайплайна, номер подшага и слой
+/// отрисовки (1–10 по `docs/plan-physics-debugger.md`). Таблица строится из
+/// ОДНОГО списка `Step`, что и обычный прогон: отладочный путь не имеет
+/// права на копию стадий — он идёт по тем же шагам и останавливается
+/// между ними.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StageInfo {
+    pub pipe: usize,
+    pub name: &'static str,
+    /// Подшаг физики, которому принадлежит стадия (0 = до цикла подшагов:
+    /// CCD, snapshot, stats).
+    pub substep: u32,
+    /// Слой отрисовки дебаггера: 0 — не рисуется (служебная стадия).
+    pub layer: u32,
+}
+
+/// Слой дебаггера по имени пайплайна (спека «Шаги и отрисовка», 1–10;
+/// 0 — стадия не попадает ни в один слой: clear/stats/publish и т.п.).
+pub fn dbg_layer_of(name: &str) -> u32 {
+    match name {
+        "body_aabb" => 1,
+        "count" | "scan" | "fill" | "broad" => 2,
+        "sdf_pairs" | "sdf_pairs_parts" | "sdf_ccd_pairs" | "sdf_contact_cmd" | "tet_pairs"
+        | "tet_pairs_flat" => 3,
+        "sdf_blockmin" | "tet_blockprefix" => 4,
+        "sdf_contact" | "sat" | "contact_select" | "impact" => 5,
+        "solve_contacts" | "solve_apply" | "solve" => 6,
+        "depenetrate" => 7,
+        "ccd" => 8,
+        "integrate" | "integrate_pos" => 9,
+        "sleep" | "marching_tets" | "mesh_cmd" => 10,
+        _ => 0,
+    }
+}
+
+/// Таблица стадий из списка шагов такта. Граница подшага — `clear`: он
+/// сбрасывает счётчики перед каждым подшагом и больше нигде в цикле не
+/// повторяется, поэтому номер подшага выводится из самого списка, а не
+/// заводится отдельным счётчиком в местах вставки шагов.
+fn stage_infos(steps: &[Step]) -> Vec<StageInfo> {
+    let mut out = Vec::with_capacity(steps.len());
+    let mut sub = 0u32;
+    for s in steps {
+        if s.pipe == P_CLEAR && !out.is_empty() {
+            sub += 1;
+        }
+        let name = PIPE_NAMES[s.pipe];
+        out.push(StageInfo { pipe: s.pipe, name, substep: sub, layer: dbg_layer_of(name) });
+    }
+    out
+}
+
 struct Step {
     pipe: usize,
     bufs: Vec<*mut c_void>,
@@ -2093,6 +2145,12 @@ pub struct GpuSim {
     pipes: Vec<*mut c_void>,
     /// Диагностика стадий такта: окно агрегации, строки для оверлея.
     perf: crate::perf::Perf,
+    /// Дебаггер физических кадров (F3+D): пайплин с паузами между стадиями,
+    /// кольцо трейса. Вне него — ровно один атомарный флаг на такт, список
+    /// шагов и submit не меняются вовсе.
+    pub dbg_on: bool,
+    /// Таблица стадий последнего такта (строится только при `dbg_on`).
+    pub stage_table: Vec<StageInfo>,
     /// Переиспользуемые буферы под чтение таймстемпов (не аллоцируем каждый
     /// такт; размер с запасом над VF_PERF_MAX ядра).
     perf_ms: Vec<f32>,
@@ -3484,6 +3542,8 @@ impl GpuSim {
             sdf_collide: !matches!(std::env::var("VF_COLLIDE").as_deref(), Ok("gpu")),
             ccd: !matches!(std::env::var("VF_CCD").as_deref(), Ok("0")),
             ccd_trace: std::env::var("VF_CCD_TRACE").is_ok(),
+            dbg_on: false,
+            stage_table: Vec::new(),
             ccd_claim,
             ccd_dbg,
             nan_rep,
@@ -3571,6 +3631,21 @@ impl GpuSim {
 
     pub fn perf_on(&self) -> bool {
         self.perf.enabled
+    }
+
+    /// Включить/выключить дебаггер кадров (F3+D). Возвращает новое состояние.
+    pub fn dbg_set(&mut self, on: bool) -> bool {
+        self.dbg_on = on;
+        if !on {
+            self.stage_table.clear();
+        }
+        println!("[dbg] дебаггер {}", if on { "включён" } else { "выключен" });
+        self.dbg_on
+    }
+
+    /// Таблица стадий последнего такта (пусто при выключенном дебаггере).
+    pub fn dbg_stages(&self) -> &[StageInfo] {
+        &self.stage_table
     }
 
     /// Строки последнего закрытого окна — для оверлея в окне.
@@ -5141,6 +5216,11 @@ impl GpuSim {
                 groups: [g_body, 1, 1],
             });
         }
+
+        /* Таблица стадий — ТОЛЬКО дебаггеру: с выключенным отладчиком такт
+         * не платит ни за аллокацию, ни за проход по списку — обычный путь
+         * остаётся бит-в-бит тем же submit'ом того же `steps`. */
+        self.stage_table = if self.dbg_on { stage_infos(&steps) } else { Vec::new() };
 
         let mut bufs_keep: Vec<Vec<*mut c_void>> =
             steps.iter().map(|s| s.bufs.clone()).collect();
@@ -10205,6 +10285,66 @@ mod shader_caps {
         let s = 0.9 * pad;
         let gap = (s * s + s * s).sqrt();
         assert!(s <= pad && gap > pad, "угловой случай перестал быть угловым");
+    }
+
+    #[test]
+    fn stage_table_names_substeps_and_layers() {
+        /* Таблица стадий строится из того же `steps`, что уходит в submit:
+         * имена — из PIPE_NAMES, слой — из спеки дебаггера, подшаг — по
+         * границам `clear`. Проверка порядка имён держит и соответствие
+         * `stage` ↔ пайплайну в F3-таблице. */
+        let mk = |p: usize| Step {
+            pipe: p,
+            bufs: vec![],
+            push: unsafe { std::mem::zeroed() },
+            groups: [1, 1, 1],
+            indirect: None,
+        };
+        let steps = vec![
+            mk(P_CCD),
+            mk(P_SNAPSHOT),
+            mk(P_CLEAR),
+            mk(P_BODYAABB),
+            mk(P_SDFPAIRSP),
+            mk(P_SDFCONTACT),
+            mk(P_SELECT),
+            mk(P_DEP),
+            mk(P_SOLVE_CONTACTS),
+            mk(P_SLEEP),
+            mk(P_POS),
+            mk(P_CLEAR),
+            mk(P_BODYAABB),
+            mk(P_SDFCONTACT),
+            mk(P_POS),
+        ];
+        let t = stage_infos(&steps);
+        assert_eq!(t.len(), steps.len());
+        assert_eq!(t[0].name, "ccd");
+        assert_eq!(t[0].substep, 0);
+        assert_eq!(t[0].layer, 8);
+        assert_eq!(t[1].substep, 0);
+        for i in 2..11 {
+            assert_eq!(t[i].substep, 1, "{}", t[i].name);
+        }
+        for i in 11..15 {
+            assert_eq!(t[i].substep, 2, "{}", t[i].name);
+        }
+        assert_eq!(t[3].name, "body_aabb");
+        assert_eq!(t[3].layer, 1);
+        assert_eq!(t[4].name, "sdf_pairs_parts");
+        assert_eq!(t[4].layer, 3);
+        assert_eq!(t[5].layer, 5);
+        assert_eq!(t[7].layer, 7);
+        assert_eq!(t[8].name, "solve_contacts");
+        assert_eq!(t[8].layer, 6);
+        assert_eq!(t[9].layer, 10);
+        assert_eq!(t[10].name, "integrate_pos");
+        assert_eq!(t[10].layer, 9);
+        /* Служебные стадии (clear/snapshot/stats/publish) слоёв не имеют. */
+        assert_eq!(dbg_layer_of("clear"), 0);
+        assert_eq!(dbg_layer_of("publish"), 0);
+        assert_eq!(dbg_layer_of("broad"), 2);
+        assert_eq!(dbg_layer_of("sdf_blockmin"), 4);
     }
 
     #[test]
