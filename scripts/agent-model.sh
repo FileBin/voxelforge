@@ -24,14 +24,20 @@ set_model() {
 import sys
 cfg, prov, model = sys.argv[1], sys.argv[2], sys.argv[3]
 s = open(cfg).read()
-old = """delegation:
-  provider: %s
-  model: %s"""
 import re
 m = re.search(r"delegation:\n(?:  .*\n)+", s)
 if not m:
     sys.exit("нет блока delegation в " + cfg)
-s = s[:m.start()] + f"delegation:\n  provider: {prov}\n  model: {model}\n" + s[m.end():]
+lines = [ln for ln in m.group(0).splitlines()[1:] if ln.strip()]
+# прочие ключи блока сохраняем (reasoning_effort и др.), меняем только два
+lines = [ln for ln in lines if not re.match(r"\s*(provider|model):", ln)]
+lines = [f"  provider: {prov}", f"  model: {model}"] + lines
+# qwen принимает только xhigh/medium/low: «high» по умолчанию даёт HTTP 400.
+# Резерв (deepseek) на «xhigh» может ответить 400 — ему ставим medium.
+want = "xhigh" if prov == "Nn.home" else "medium"
+lines = [ln for ln in lines if not ln.strip().startswith("reasoning_effort:")]
+lines.append(f"  reasoning_effort: {want}")
+s = s[: m.start()] + "delegation:\n" + "\n".join(lines) + "\n" + s[m.end():]
 open(cfg, "w").write(s)
 print(f"delegation → {prov} / {model}")
 PY
