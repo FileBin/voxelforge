@@ -2614,7 +2614,14 @@ impl GpuSim {
         let cand = mk((new_pool_tets + WG as usize) * STATIC_CH * 4, false);
         let static_score = mk(static_slots * 4, false);
         let static_win = mk(static_slots * 4, false);
-        let baabb = mk(new_cap * 32, std::env::var("VF_AABB_DEBUG").is_ok());
+        let baabb = mk(new_cap * 32, {
+            /* Хост-видимость — по требованию диагностик: AABB-режим или
+             * включённый с корня дебаггер (VF_DBG=1). Рантайм-переключение
+             * F3+D буфер не пересоздаёт — тогда `read_aabbs_dbg` честно
+             * возвращает пусто, и слой 1 рисуется от поз кольца. */
+            let e = std::env::var("VF_AABB_DEBUG").is_ok() || std::env::var("VF_DBG").is_ok();
+            e
+        });
         let lcount = mk(new_cap * 4, true);
         let cbody = mk(new_cap * 4, false);
         let impact = mk(new_cap * 32, true);
@@ -2977,7 +2984,8 @@ impl GpuSim {
          * `body_aabb.comp`): по умолчанию буфер device-local, как и был.
          * `VF_AABB_DEBUG=1` делает его host-visible — тогда `read_body_aabb`
          * отдаёт содержимое, но платится PCIe за каждый доступ. */
-        let aabb_host = std::env::var("VF_AABB_DEBUG").is_ok();
+        let aabb_host = std::env::var("VF_AABB_DEBUG").is_ok()
+            || std::env::var("VF_DBG").is_ok();
 
         /* Всего выделено — для строки `[mem]`: без неё «стало меньше» не
          * отличить от «стало меньше, но всё ещё 1.4 ГиБ». */
@@ -7463,17 +7471,28 @@ impl GpuSim {
     /// видит широкая фаза. Только при включённом дебаггере.
     pub fn read_aabbs_dbg(&self) -> Vec<([f32; 3], [f32; 3])> {
         let mut raw = vec![0f32; self.n * 8];
-        unsafe {
-            check_status(
-                vf_buffer_read(
-                    self.ctx,
-                    self.baabb,
-                    0,
-                    raw.as_mut_ptr() as *mut c_void,
-                    raw.len() * 4,
-                ),
-                "read_aabbs_dbg",
-            );
+        let st = unsafe {
+            vf_buffer_read(
+                self.ctx,
+                self.baabb,
+                0,
+                raw.as_mut_ptr() as *mut c_void,
+                raw.len() * 4,
+            )
+        };
+        if st.code != 0 {
+            /* Буфер device-local (F3+D включили в рантайме, буфер создан без
+             * хост-видимости): не паника, а пустой ответ — слой 1 тогда
+             * рисуется от поз. Сказано один раз, чтобы не орать каждый такт. */
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                println!(
+                    "[dbg] AABB-буфер не host-visible: габариты стадии 1 не читаются \
+                     (перезапуск с VF_DBG=1 или VF_AABB_DEBUG=1), слой 1 — от поз"
+                );
+            }
+            return Vec::new();
         }
         (0..self.n)
             .map(|i| {
