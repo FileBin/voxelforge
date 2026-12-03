@@ -2374,6 +2374,66 @@ static void fmt_rate(char *buf, size_t n, float v) {
     }
 }
 
+/* ── Перенос строк панели F3 ────────────────────────────────────────────
+ * Одна длинная строка ([pairs]/[boxes]/notice) вылезала за правый край
+ * панели. Мера: максимум F3_MAX_COLS колонок на строку; что длиннее —
+ * режется по пробелам (слово без пробелов режется посимвольно), следующая
+ * строка идёт с тем же шагом lh. Ширина панели — по фактической самой
+ * длинной строке после переноса. */
+#define F3_MAX_COLS 56
+
+/* Разбить текст на перенесённые строки: посчитать их число и максимальную
+ * длину. Строки НЕ меняются: границы считаются тем же проходом, что и в
+ * ui_text_wrap. */
+static void ui_wrap_measure(const char *text, int cols, int *rows, size_t *maxlen) {
+    int r = 0;
+    size_t mx = 0;
+    const char *s = text;
+    for (;;) {
+        const char *sp = NULL, *p = s;
+        int n = 0;
+        while (*p && n < cols) { if (*p == ' ') sp = p; p++; n++; }
+        const char *e;
+        if (!*p) e = p;                       /* хвост — последняя строка */
+        else if (sp && sp > s) e = sp;        /* резка по последнему пробелу */
+        else e = p;                           /* одно длинное слово — посимвольно */
+        r++;
+        size_t len = (size_t)(e - s);
+        if (len > mx) mx = len;
+        if (!*e) break;
+        s = (*e == ' ') ? e + 1 : e;
+    }
+    if (rows) *rows = r;
+    if (maxlen) *maxlen = mx;
+}
+
+/* Строка, перенесённая по cols колонок. Возвращает число отрисованных
+ * строк — вызывающий двигает y на rows*lh. */
+static int ui_text_wrap(vf_view *v, float x, float y, float lh, float sc,
+                        const float *c, const char *text, int cols) {
+    int rows = 0;
+    char tmp[64];
+    const char *s = text;
+    for (;;) {
+        const char *sp = NULL, *p = s;
+        int n = 0;
+        while (*p && n < cols) { if (*p == ' ') sp = p; p++; n++; }
+        const char *e;
+        if (!*p) e = p;
+        else if (sp && sp > s) e = sp;
+        else e = p;
+        size_t len = (size_t)(e - s);
+        if (len >= sizeof tmp) len = sizeof tmp - 1;
+        memcpy(tmp, s, len);
+        tmp[len] = '\0';
+        if (*tmp) ui_text(v, x, y + lh * (float)rows, sc, c, tmp);
+        rows++;
+        if (!*e) break;
+        s = (*e == ' ') ? e + 1 : e;
+    }
+    return rows;
+}
+
 static void draw_perf_overlay(vf_view *v) {
     if (!v->pipe_ui || !v->ui_ptr || !v->perf_show || !v->recording) return;
     v->ui_n = 0;
@@ -2389,41 +2449,28 @@ static void draw_perf_overlay(vf_view *v) {
     };
 
     const float sc = 2.0f, lh = 18.0f;
-    /* Панель шире прежней: «мин / сред / макс» идут одной группой — три числа
-     * рядом читаются как разброс стадии, а не как три несвязанных колонки. */
-    const float x0 = 10.0f, y0 = 10.0f, w = 820.0f;
-    /* Верх панели: заголовок, строка работы кадра, строка работы такта,
-     * подписи и два графика (250x40 каждый). Таблица стадий идёт под ними. */
-    const float yrate1 = y0 + 30.0f;
-    const float yrate2 = y0 + 48.0f;
-    const float ycap = y0 + 72.0f;
-    const float ygraph = y0 + 88.0f;
+    const float x0 = 10.0f, y0 = 10.0f;
+    /* Ширина панели — НЕ захардкожена: строки переносятся по F3_MAX_COLS,
+     * а ширина берётся по фактической самой длинной нарисованной строке
+     * (контент + поля), но никогда не шире 24 + F3_MAX_COLS*6*sc. */
+    const float ch = 6.0f * sc;
     const float gh = 40.0f, gw = 250.0f;
-    const float yhead = ygraph + gh + 18.0f;
     uint32_t nrows = v->perf_n;
     /* Блок фаз кадра: заголовок + 7 фаз + строка интервала (+ простой GPU). */
     uint32_t ph_rows = 0;
     int ph_on = v->ph_win_frames > 0;
     if (ph_on) ph_rows = (uint32_t)(sizeof(ph_show) / sizeof(ph_show[0])) + 2 + (v->ts_ok ? 1 : 0);
-    /* Шапка (заголовок + две строки частот + подписи + два графика) + строки
-     * стадий + строка ИТОГО такта (+ строка тел) + строка CCD, если она есть.
-     * Пока такта не было — две строки: строка частот уже нарисована, под ней
-     * «waiting for a physics tick». */
-    float h = (yhead - y0)
-            + lh * (float)(nrows ? nrows + 2 + (v->perf_scene_ok ? 1 : 0)
-                                      + (v->perf_mesh_ok ? 1 : 0)
-                                      + (v->boxes_ok ? 1 : 0)
-                                      + (v->ccd_ok ? 1 : 0)
-                                      + (v->pairs_ok ? 1 : 0)
-                            : 2)
-            + 8.0f;
-    /* Фазы кадра рисуются только вместе с таблицей стадий: при nrows == 0
-     * панель выходит раньше, и высоту блока добавляем ровно тогда же. */
-    if (nrows && ph_on) h += lh * (float)(ph_rows + 1) + 6.0f;
-    ui_quad(v, x0, y0, w, h, bg);
 
+    /* Собираем все подписываемые строки ДО раскладки: по ним считаются
+     * переносы (высота) и правый край контента (ширина). */
+    char s_title[96], s_rate1[96], s_rate2[96], s_bodies[128], s_mesh[192];
+    char s_boxes[128], s_ccd[160], s_pairs[192], s_notice[208];
+    int notice_on = v->notice_ok && SDL_GetTicks() < v->notice_until;
+    int n_title = 1, n_rate1 = 1, n_rate2 = 1, n_bodies = 1, n_mesh = 1;
+    int n_boxes = 1, n_ccd = 1, n_pairs = 1, n_notice = 1;
+    size_t m_title = 0, m_rate1 = 0, m_rate2 = 0, m_bodies = 0, m_mesh = 0;
+    size_t m_boxes = 0, m_ccd = 0, m_pairs = 0, m_notice = 0;
 
-    char line[96];
     if (v->perf_tick_max_ms > 0.0f) {
         char tri[48];
         if (v->perf_tick_max_ms < 10.0f) {
@@ -2435,37 +2482,124 @@ static void draw_perf_overlay(vf_view *v) {
                      (double)v->perf_tick_min_ms, (double)v->perf_tick_mean_ms,
                      (double)v->perf_tick_max_ms);
         }
-        snprintf(line, sizeof line, "GPU STAGES  tick %s ms  F3 toggle", tri);
+        snprintf(s_title, sizeof s_title, "GPU STAGES  tick %s ms  F3 toggle", tri);
     } else {
-        snprintf(line, sizeof line, "GPU STAGES   no tick yet   F3 toggle");
+        snprintf(s_title, sizeof s_title, "GPU STAGES   no tick yet   F3 toggle");
     }
-    ui_text(v, x0 + 10, y0 + 8, sc, title, line);
+    if (v->rates_ok && v->rates_frames > 0) {
+        char fe[16], te[16];
+        fmt_rate(fe, sizeof fe, v->fps_mean);
+        fmt_rate(te, sizeof te, v->tps_mean);
+        snprintf(s_rate1, sizeof s_rate1, "frame ms %.1f (min %.1f max %.1f)   fps %s",
+                 (double)v->frame_mean_ms, (double)v->frame_min_ms,
+                 (double)v->frame_max_ms, fe);
+        if (v->tick_max_ms > 0.0f) {
+            snprintf(s_rate2, sizeof s_rate2, "tick ms %.1f (min %.1f max %.1f)   tps %s",
+                     (double)v->tick_mean_ms, (double)v->tick_min_ms,
+                     (double)v->tick_max_ms, te);
+        } else {
+            snprintf(s_rate2, sizeof s_rate2, "tick ms -- (no tick yet)   tps %s", te);
+        }
+    } else {
+        snprintf(s_rate1, sizeof s_rate1, "frame ms -- (min -- max --)   fps --");
+        snprintf(s_rate2, sizeof s_rate2, "tick ms -- (min -- max --)   tps --");
+    }
+    if (v->perf_scene_ok) {
+        uint32_t tot = v->perf_scene.total;
+        uint32_t aw = v->perf_scene.awake > tot ? tot : v->perf_scene.awake;
+        snprintf(s_bodies, sizeof s_bodies, "bodies %u  awake %u  asleep %u  contacts %u",
+                 (unsigned)tot, (unsigned)aw, (unsigned)(tot - aw),
+                 (unsigned)v->perf_scene.contacts);
+    }
+    if (v->perf_mesh_ok) {
+        if (v->perf_mesh.frames == 0) {
+            snprintf(s_mesh, sizeof s_mesh, "mesh -- (no frames yet)");
+        } else {
+            snprintf(s_mesh, sizeof s_mesh, "mesh %u/%u  miss %.1f%% (%u/%u)  lag %u f/%.0f ms",
+                     (unsigned)v->perf_mesh.drawn, (unsigned)v->perf_mesh.alive,
+                     (double)v->perf_mesh.miss_share, (unsigned)v->perf_mesh.miss_frames,
+                     (unsigned)v->perf_mesh.frames, (unsigned)v->perf_mesh.lag_max_frames,
+                     (double)v->perf_mesh.lag_max_ms);
+        }
+    }
+    if (v->boxes_ok) snprintf(s_boxes, sizeof s_boxes, "%.110s", v->boxes_line);
+    if (v->ccd_ok) snprintf(s_ccd, sizeof s_ccd, "%.120s", v->ccd_line);
+    if (v->pairs_ok) snprintf(s_pairs, sizeof s_pairs, "%.150s", v->pairs_line);
+    if (notice_on) snprintf(s_notice, sizeof s_notice, "%.190s", v->notice_line);
+
+    ui_wrap_measure(s_title, F3_MAX_COLS, &n_title, &m_title);
+    ui_wrap_measure(s_rate1, F3_MAX_COLS, &n_rate1, &m_rate1);
+    ui_wrap_measure(s_rate2, F3_MAX_COLS, &n_rate2, &m_rate2);
+    if (v->perf_scene_ok) ui_wrap_measure(s_bodies, F3_MAX_COLS, &n_bodies, &m_bodies);
+    if (v->perf_mesh_ok) ui_wrap_measure(s_mesh, F3_MAX_COLS, &n_mesh, &m_mesh);
+    if (v->boxes_ok) ui_wrap_measure(s_boxes, F3_MAX_COLS, &n_boxes, &m_boxes);
+    if (v->ccd_ok) ui_wrap_measure(s_ccd, F3_MAX_COLS, &n_ccd, &m_ccd);
+    if (v->pairs_ok) ui_wrap_measure(s_pairs, F3_MAX_COLS, &n_pairs, &m_pairs);
+    if (notice_on) ui_wrap_measure(s_notice, F3_MAX_COLS, &n_notice, &m_notice);
+
+    /* Правый край контента: напечатанные строки (с учётом переноса),
+     * два графика бок о бок и колонки таблицы (share/p99 на x0+470). */
+    float right = x0 + 12.0f;
+    float mcols[9]; int nm = 0;
+    mcols[nm++] = (float)m_title; mcols[nm++] = (float)m_rate1; mcols[nm++] = (float)m_rate2;
+    if (v->perf_scene_ok) mcols[nm++] = (float)m_bodies;
+    if (v->perf_mesh_ok) mcols[nm++] = (float)m_mesh;
+    if (v->boxes_ok) mcols[nm++] = (float)m_boxes;
+    if (v->ccd_ok) mcols[nm++] = (float)m_ccd;
+    if (v->pairs_ok) mcols[nm++] = (float)m_pairs;
+    if (notice_on) mcols[nm++] = (float)m_notice;
+    for (int i = 0; i < nm; i++) {
+        float e = x0 + 12.0f + mcols[i] * ch;
+        if (e > right) right = e;
+    }
+    {
+        float e = x0 + 12.0f + gw + 16.0f + gw;              /* правый график */
+        if (e > right) right = e;
+        e = x0 + 470.0f + 7.0f * ch;                          /* доля / p99 */
+        if (e > right) right = e;
+    }
+    float w = (right - x0) + 24.0f + 8.0f;
+    if (w < 420.0f) w = 420.0f;
+    float w_max = 24.0f + (float)F3_MAX_COLS * ch;
+    if (w > w_max) w = w_max;
+
+    /* Верх панели: заголовок, строка работы кадра, строка работы такта,
+     * подписи и два графика (250x40 каждый). Таблица стадий идёт под ними.
+     * Переносы сдвигают всё вниз на число добавленных строк. */
+    float yrate1 = y0 + 30.0f + (float)(n_title - 1) * lh;
+    float yrate2 = yrate1 + 18.0f + (float)(n_rate1 - 1) * lh;
+    float ycap = yrate2 + 24.0f + (float)(n_rate2 - 1) * lh;
+    float ygraph = ycap + 16.0f;
+    float yhead = ygraph + gh + 18.0f;
+    /* Шапка (заголовок + две строки частот + подписи + два графика) + строки
+     * стадий + строка ИТОГО такта (+ строка тел) + строки mesh/boxes/CCD/пар,
+     * каждая со своими переносами. Пока такта не было — строка частот уже
+     * нарисована, под ней «waiting for a physics tick». */
+    float h = (yhead - y0)
+            + lh * (float)(nrows ? nrows + 2 + (v->perf_scene_ok ? n_bodies : 0)
+                                      + (v->perf_mesh_ok ? n_mesh : 0)
+                                      + (v->boxes_ok ? n_boxes : 0)
+                                      + (v->ccd_ok ? n_ccd : 0)
+                                      + (v->pairs_ok ? n_pairs : 0)
+                            : 1 + n_rate2)
+            + 8.0f;
+    /* Фазы кадра рисуются только вместе с таблицей стадий: при nrows == 0
+     * панель выходит раньше, и высоту блока добавляем ровно тогда же. */
+    if (nrows && ph_on) h += lh * (float)(ph_rows + 1) + 6.0f;
+    ui_quad(v, x0, y0, w, h, bg);
+
+
+    char line[96];
+    ui_text_wrap(v, x0 + 10, y0 + 8, lh, sc, title, s_title, F3_MAX_COLS);
 
     /* Времена — первой строкой: чаще всего хочется знать именно это. Здесь
      * РАБОТА кадра и такта (миллисекунды нагрузки), а не период развёртки:
      * период при 60 fps всегда 16.7 мс и о нагрузке не говорит ничего.
      * Сами частоты остаются числом в конце строки — они полезны. */
-    if (v->rates_ok && v->rates_frames > 0) {
-        char fe[16], te[16];
-        fmt_rate(fe, sizeof fe, v->fps_mean);
-        fmt_rate(te, sizeof te, v->tps_mean);
-        snprintf(line, sizeof line, "frame ms %.1f (min %.1f max %.1f)   fps %s",
-                 (double)v->frame_mean_ms, (double)v->frame_min_ms,
-                 (double)v->frame_max_ms, fe);
-        ui_text(v, x0 + 10, yrate1, sc, title, line);
-        if (v->tick_max_ms > 0.0f) {
-            snprintf(line, sizeof line, "tick ms %.1f (min %.1f max %.1f)   tps %s",
-                     (double)v->tick_mean_ms, (double)v->tick_min_ms,
-                     (double)v->tick_max_ms, te);
-        } else {
-            /* Такт ещё не завершался — честнее прочерк, чем ноль мс. */
-            snprintf(line, sizeof line, "tick ms -- (no tick yet)   tps %s", te);
-        }
-        ui_text(v, x0 + 10, yrate2, sc, head, line);
-    } else {
-        ui_text(v, x0 + 10, yrate1, sc, head, "frame ms -- (min -- max --)   fps --");
-        ui_text(v, x0 + 10, yrate2, sc, head, "tick ms -- (min -- max --)   tps --");
-    }
+    ui_text_wrap(v, x0 + 10, yrate1, lh, sc,
+                 (v->rates_ok && v->rates_frames > 0) ? title : head,
+                 s_rate1, F3_MAX_COLS);
+    ui_text_wrap(v, x0 + 10, yrate2, lh, sc, head, s_rate2, F3_MAX_COLS);
 
     /* Два графика — работа кадра и работа такта, мс. Шкала — по максимуму
      * истории (с запасом), но не ниже бюджета: линия 16.7 мс (60 Гц) и 50 мс
@@ -2550,59 +2684,37 @@ static void draw_perf_overlay(vf_view *v) {
      * всего минус бодрствующие (отдельного счётчика для них нет). */
     if (v->perf_scene_ok) {
         float y = yhead + lh * (float)(nrows + 2);
-        uint32_t tot = v->perf_scene.total;
-        uint32_t aw = v->perf_scene.awake > tot ? tot : v->perf_scene.awake;
-        snprintf(line, sizeof line, "bodies %u  awake %u  asleep %u  contacts %u",
-                 (unsigned)tot, (unsigned)aw, (unsigned)(tot - aw),
-                 (unsigned)v->perf_scene.contacts);
-        ui_text(v, x0 + 12, y + 4, sc, head, line);
+        ui_text_wrap(v, x0 + 12, y + 4, lh, sc, head, s_bodies, F3_MAX_COLS);
     }
 
     /* Мигание мешей: живых тел в кадре против нарисованных форм. Процент —
      * доля кадров окна, где форм меньше, чем тел; лаг — через сколько кадров
      * после рождения осколка его меш попал в кадр в худшем случае. */
     if (v->perf_mesh_ok) {
-        float y = yhead + lh * (float)(nrows + 2 + (v->perf_scene_ok ? 1 : 0));
-        if (v->perf_mesh.frames == 0) {
-            ui_text(v, x0 + 12, y + 4, sc, head, "mesh -- (no frames yet)");
-        } else {
-            snprintf(line, sizeof line, "mesh %u/%u  miss %.1f%% (%u/%u)  lag %u f/%.0f ms",
-                     (unsigned)v->perf_mesh.drawn, (unsigned)v->perf_mesh.alive,
-                     (double)v->perf_mesh.miss_share, (unsigned)v->perf_mesh.miss_frames,
-                     (unsigned)v->perf_mesh.frames, (unsigned)v->perf_mesh.lag_max_frames,
-                     (double)v->perf_mesh.lag_max_ms);
-            ui_text(v, x0 + 12, y + 4, sc, head, line);
-        }
+        float y = yhead + lh * (float)(nrows + 2 + (v->perf_scene_ok ? n_bodies : 0));
+        ui_text_wrap(v, x0 + 12, y + 4, lh, sc, head, s_mesh, F3_MAX_COLS);
     }
 
     /* CCD на CPU: отдельной строкой — в стадии GPU он не попадает. Строка идёт
      * сразу под объёмом работы, до фаз кадра: это тоже про такт, а не про
      * главный поток. */
     float y_after_body = yhead
-            + lh * (float)(nrows + 2 + (v->perf_scene_ok ? 1 : 0)
-                                      + (v->perf_mesh_ok ? 1 : 0));
+            + lh * (float)(nrows + 2 + (v->perf_scene_ok ? n_bodies : 0)
+                                      + (v->perf_mesh_ok ? n_mesh : 0));
     /* Боксы (F3+B): режим и его цена. Строка появляется, как только режим
      * включали хоть раз, — по умолчанию панель остаётся прежней. */
-    if (v->boxes_ok) {
-        char bl[128];
-        snprintf(bl, sizeof bl, "%.110s", v->boxes_line);
-        ui_text(v, x0 + 12, y_after_body + 4, sc, head, bl);
-        y_after_body += lh;
-    }
-    /* Дебаггер кадров (F7) рисуется отдельной панелью — см. draw_dbg_overlay. */
-    if (v->ccd_ok) {
-        char cl[160];
-        snprintf(cl, sizeof cl, "%.120s", v->ccd_line);
-        ui_text(v, x0 + 12, y_after_body + 4, sc, text, cl);
-        y_after_body += lh;
-    }
+    if (v->boxes_ok)
+        y_after_body += lh * (float)ui_text_wrap(v, x0 + 12, y_after_body + 4, lh, sc,
+                                                 head, s_boxes, F3_MAX_COLS);
+    /* Дебаггер кадров рисуется СВОЕЙ панелью (см. draw_dbg_overlay), не здесь:
+     * F7 включает отдельный UI, не связанный с F3. */
+    if (v->ccd_ok)
+        y_after_body += lh * (float)ui_text_wrap(v, x0 + 12, y_after_body + 4, lh, sc,
+                                                 text, s_ccd, F3_MAX_COLS);
     /* Строка пар SDF (гистограмма работы): сразу под CCD — это тоже про такт. */
-    if (v->pairs_ok) {
-        char pl[192];
-        snprintf(pl, sizeof pl, "%.150s", v->pairs_line);
-        ui_text(v, x0 + 12, y_after_body + 4, sc, text, pl);
-        y_after_body += lh;
-    }
+    if (v->pairs_ok)
+        y_after_body += lh * (float)ui_text_wrap(v, x0 + 12, y_after_body + 4, lh, sc,
+                                                 text, s_pairs, F3_MAX_COLS);
     /* СТОРОЖ: `!! INVALID n` — тревожная строка под объёмом работы. Появляется
      * только когда сторож реально кого-то убрал: постоянный ноль на экране
      * приучает не смотреть. */
@@ -2613,16 +2725,15 @@ static void draw_perf_overlay(vf_view *v) {
         y_after_body += lh;
     }
     /* СНИМОК СЦЕНЫ (F5): путь к файлу висит 3 с. Рисуется последней строкой
-     * панели, чтобы не сдвигать таблицу стадий. По истечении срока — пропадает;
-     * таймер по SDL_GetTicks, а не по кадрам. */
-    if (v->notice_ok && SDL_GetTicks() < v->notice_until) {
-        char nl[200];
-        snprintf(nl, sizeof nl, "%.190s", v->notice_line);
-        size_t n = strlen(nl);
-        float tw = (float)n * 6.0f * sc + 12.0f;
+     * панели, чтобы не сдвигать таблицу стадий. Длинный путь переносится.
+     * По истечении срока — пропадает; таймер по SDL_GetTicks, а не по кадрам. */
+    if (notice_on) {
+        float tw = (float)m_notice * ch + 12.0f;
         if (tw > (float)v->extent.width - 20.0f) tw = (float)v->extent.width - 20.0f;
-        ui_quad(v, x0, y0 + h + 6.0f, tw, lh + 8.0f, bg);
-        ui_text(v, x0 + 6.0f, y0 + h + 6.0f + 4.0f, sc, text, nl);
+        float nh = lh * (float)n_notice + 8.0f;
+        ui_quad(v, x0, y0 + h + 6.0f, tw, nh, bg);
+        ui_text_wrap(v, x0 + 6.0f, y0 + h + 6.0f + 4.0f, lh, sc, text, s_notice,
+                     F3_MAX_COLS);
     }
 
     /* Фазы кадра на CPU: где стоит главный поток. Строка interval — фактический
