@@ -5,6 +5,7 @@
 //! dispatch'ей и (в тестовом режиме) читает обратно результат для сверки.
 
 use crate::tet_pack::{self, GeomRefusals};
+use crate::lod::{LOD_QUEUE_CAP, LodReport, LodSelParams};
 use crate::types::{Body, Shape};
 use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
@@ -734,12 +735,17 @@ const P_SDFBLOCK: usize = 42;
 /// стадии поле впервые испортилось, а не только «испортилось». В обычном
 /// прогоне шагов с этим пайплайном в очереди нет вовсе.
 const P_NANSCAN: usize = 43;
+/// Выбор LOD и очередь пересборки (`lod_select.comp`, docs/plan-lod-gpu.md):
+/// один проход по массиву чанков — уровень-формула, гистерезис, бюджет-очередь
+/// и счётчики (2:1, смены, переполнение). В боевой такт не вставляется:
+/// вызывается из тестов (`lod_tests`) и отладочных прогонов.
+const P_LODSELECT: usize = 44;
 
 /// Имена пайплайнов в порядке `pipes` — ТОТ ЖЕ порядок, что у `P_*` выше и у
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
 /// стадии в диагностике производительности, поэтому список — единственный
 /// источник правды и для загрузки, и для таблицы.
-pub const PIPE_NAMES: [&str; 44] = [
+pub const PIPE_NAMES: [&str; 45] = [
     "integrate",
     "clear",
     "count",
@@ -784,9 +790,10 @@ pub const PIPE_NAMES: [&str; 44] = [
     "sdf_tex_probe",
     "sdf_blockmin",
     "nan_scan",
+    "lod_select",
 ];
 /// Число storage-буферов у каждого пайплайна — в том же порядке.
-const PIPE_BUFNS: [u32; 44] = [
+const PIPE_BUFNS: [u32; 45] = [
     /* integrate: + list/lcount/manif — прогрев импульсов контактов;
      * sleep: + список примитивов статики (пробуждение по опоре, binding 1) */
     4, 3, 2, 3, 4, 5, 4, 2,
@@ -811,6 +818,8 @@ const PIPE_BUFNS: [u32; 44] = [
     /* sdf_tex_probe — проба режимов текстуры */
     5, 3,
     /* nan_scan: тела + список контактов + счётчики + отчёт */
+    4,
+    /* lod_select: чанки + выходы + statistics + очередь */
     4,
 ];
 /// Пайплайны, которые читают поле через `sampler3D` (`set = 1`): массив
@@ -5725,6 +5734,105 @@ impl GpuSim {
         let mean = if r[0] > 0 { (r[2] as f32 * 1e-6) / r[0] as f32 } else { 0.0 };
         let pt = if detail { Some([worst[1], worst[2], worst[3]]) } else { None };
         Some((r[0], max_err, mean, f32::from_bits(r[3]), pt))
+    }
+
+    /// ВЫБОР LOD (docs/plan-lod-gpu.md): один диспатч `lod_select.comp` по
+    /// решётке чанков. Хост не перебирает чанки: кладёт камеру и параметры в
+    /// push-константы, забирает выходы и счётчики. Буферы живут только время
+    /// вызова — это ОТЛАДОЧНЫЙ/ТЕСТОВЫЙ путь (боевой путь этапа 4+ заберёт их
+    /// себе на постоянные; аллокация на кадр запрещена `code-style.md`).
+    pub fn lod_select(
+        &mut self,
+        dims: [u32; 3],
+        chunks: &[[u32; 4]],
+        p: &LodSelParams,
+    ) -> LodReport {
+        let n = (dims[0] * dims[1] * dims[2]) as usize;
+        assert_eq!(chunks.len(), n, "чанков задано {}, сетка требует {n}", chunks.len());
+        assert!(p.budget >= 1 && p.budget as usize <= LOD_QUEUE_CAP, "budget вне 1..{LOD_QUEUE_CAP}");
+        let mut cin: *mut c_void = std::ptr::null_mut();
+        let mut cout: *mut c_void = std::ptr::null_mut();
+        let mut cstat: *mut c_void = std::ptr::null_mut();
+        let mut cqueue: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            check_status(vf_buffer_new(self.ctx, n * 16, 1, &mut cin), "lod chunks");
+            let flat: Vec<u32> = chunks.iter().flatten().copied().collect();
+            check_status(
+                vf_buffer_write(self.ctx, cin, 0, flat.as_ptr() as *const c_void, n * 16),
+                "lod chunks write",
+            );
+            check_status(vf_buffer_new(self.ctx, n * 16, 1, &mut cout), "lod out");
+            check_status(vf_buffer_new(self.ctx, 32, 1, &mut cstat), "lod stats");
+            let zeros = [0u32; 8];
+            check_status(
+                vf_buffer_write(self.ctx, cstat, 0, zeros.as_ptr() as *const c_void, 32),
+                "lod stats zero",
+            );
+            check_status(
+                vf_buffer_new(self.ctx, LOD_QUEUE_CAP * 8, 1, &mut cqueue),
+                "lod queue",
+            );
+        }
+        let mut push = self.push(0.0, 0);
+        push.prm0 = [p.h0, p.delta, p.coff, 0.0];
+        push.prm1 = [p.cam[0], p.cam[1], p.cam[2], 0.0];
+        push.grid = [dims[0] as i32, dims[1] as i32, dims[2] as i32, n as i32];
+        push.lo = [p.far, p.budget as f32, p.r_queue, p.cell];
+        push.hi = [p.lmax as f32, 0.0, 0.0, 0.0];
+        let mut bufs = [cin, cout, cstat, cqueue];
+        let mut d = VfDispatch {
+            pipeline: self.pipes[P_LODSELECT],
+            buffers: bufs.as_mut_ptr(),
+            n_buffers: 4,
+            push: &push as *const Push as *const c_void,
+            push_bytes: std::mem::size_of::<Push>() as u32,
+            groups: [n.div_ceil(64).max(1) as u32, 1, 1],
+            stage: P_LODSELECT as u32,
+            buf_off: std::ptr::null(),
+            buf_range: std::ptr::null(),
+            indirect: std::ptr::null_mut(),
+            indirect_off: 0,
+        };
+        unsafe {
+            check_status(vf_run(self.ctx, &mut d, 1), "lod_select");
+            let mut stats = [0u32; 8];
+            check_status(
+                vf_buffer_read(self.ctx, cstat, 0, stats.as_mut_ptr() as *mut c_void, 32),
+                "lod stats read",
+            );
+            let mut out = vec![[0u32; 4]; n];
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    cout,
+                    0,
+                    out.as_mut_ptr() as *mut c_void,
+                    n * 16,
+                ),
+                "lod out read",
+            );
+            /* выдача строго ≤ budget (запись в шейдере идёт только пока слот
+             * меньше бюджета) — читаем ровно min(курсор, budget) пар */
+            let issued = (stats[1]).min(p.budget).min(LOD_QUEUE_CAP as u32) as usize;
+            let mut q = vec![[0u32; 2]; issued];
+            if issued > 0 {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        cqueue,
+                        0,
+                        q.as_mut_ptr() as *mut c_void,
+                        issued * 8,
+                    ),
+                    "lod queue read",
+                );
+            }
+            vf_buffer_free(self.ctx, cqueue);
+            vf_buffer_free(self.ctx, cstat);
+            vf_buffer_free(self.ctx, cout);
+            vf_buffer_free(self.ctx, cin);
+            LodReport { stats, out, queue: q }
+        }
     }
 
     pub fn upload_sdf(&mut self, fields: &[Option<(&crate::field::NodeField, [f32; 3])>]) {

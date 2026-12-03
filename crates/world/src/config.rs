@@ -73,6 +73,9 @@ pub struct Physics {
     pub sleep_speed: f32,
     /// с: окно покоя, после которого тело засыпает.
     pub sleep_time: f32,
+    /// шт/кадр: бюджет пересборки LOD — не больше этого числа чанков встаёт
+    /// в очередь пересборки за кадр (`lod_select.comp`, docs/plan-lod-gpu.md).
+    pub lod_rebuild_budget: usize,
 }
 
 impl Default for Physics {
@@ -97,6 +100,7 @@ impl Default for Physics {
             iterations: DEFAULT_ITERATIONS,
             sleep_speed: 0.05,
             sleep_time: 0.5,
+            lod_rebuild_budget: crate::lod::DEFAULT_LOD_BUDGET,
         }
     }
 }
@@ -324,6 +328,7 @@ fn apply_env(physics: &mut Physics, scene: &mut Scene) -> usize {
     pf!("iterations", iterations, u32);
     pf!("sleep_speed", sleep_speed, f32);
     pf!("sleep_time", sleep_time, f32);
+    pf!("lod_rebuild_budget", lod_rebuild_budget, usize);
     macro_rules! sf {
         ($key:literal, $field:ident, $ty:ty) => {
             if let Some(v) = env_num::<$ty>($key) {
@@ -455,6 +460,9 @@ fn apply_physics(path: &PathBuf, p: &mut Physics) -> (Option<PathBuf>, usize) {
                 .is_some(),
             "sleep_time" => num::<f32>(path, ln, &key, &v)
                 .map(|x| p.sleep_time = x.max(0.0))
+                .is_some(),
+            "lod_rebuild_budget" => num::<usize>(path, ln, &key, &v)
+                .map(|x| p.lod_rebuild_budget = x.clamp(1, crate::lod::LOD_QUEUE_CAP))
                 .is_some(),
             _ => {
                 eprintln!(

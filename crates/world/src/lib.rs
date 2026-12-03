@@ -24,6 +24,7 @@ pub mod snapshot;
 pub mod collide;
 pub mod config;
 pub mod live;
+pub mod lod;
 pub mod loadlog;
 pub mod memlog;
 pub mod sim;
