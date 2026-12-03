@@ -2993,7 +2993,7 @@ fn main() {
                                 if dbg_layer_only > 0 {
                                     format!("only {dbg_layer_only}")
                                 } else {
-                                    format!("{}", dl.layer)
+                                    format!("{}", d.ctl.layer_set())
                                 },
                                 tick_no.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
                                 stage_no.map(|t| t.to_string()).unwrap_or_else(|| "-".into())
@@ -3017,7 +3017,11 @@ fn main() {
                                     dl.n as u32,
                                 );
                                 /* Единичная матрица: координаты мировые;
-                                 * xray — дебаггер видно сквозь тела. */
+                                 * xray — дебаггер видно сквозь тела.
+                                 * tint.a — МНОЖИТЕЛЬ альфы каждой вершины
+                                 * (view_line_rgb.vert): с 0 все линии гасли в
+                                 * нулевую альфу, и SRC_ALPHA-смешивание
+                                 * выдавало ровно фон. Не притенять = 1. */
                                 const IDENT: [f32; 16] = [
                                     1.0, 0.0, 0.0, 0.0,
                                     0.0, 1.0, 0.0, 0.0,
@@ -3028,7 +3032,7 @@ fn main() {
                                     view,
                                     dbg_rgb_id,
                                     IDENT.as_ptr(),
-                                    [1.0f32, 1.0, 1.0, 0.0].as_ptr(),
+                                    [1.0f32, 1.0, 1.0, 1.0].as_ptr(),
                                     1,
                                 );
                             }
