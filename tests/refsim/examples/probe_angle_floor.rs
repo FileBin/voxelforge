@@ -62,16 +62,9 @@ fn main() {
         }
     };
     let m = w.bodies[slot].mass;
-    /* ТРАССА ПО ФАЗАМ (VF_TRACE_PHASE=<слот>): после каждой стадии такта хост
-     * читает позу/скорость/контакт выбранного тела. Это единственный способ
-     * увидеть, НА КАКОЙ стадии появляется скорость вверх, а не догадываться. */
-    let trace_to = env_u32("VF_TRACE_TO", 0) as usize;
-    let trace_on = std::env::var("VF_TRACE_PHASE").is_ok();
-    if trace_on {
-        let id = env_u32("VF_TRACE_PHASE", slot as u32);
-        w.gpu.trace_phase = Some(id);
-        println!("[трасса] тело {id}, такты 0..{trace_to}");
-    }
+    /* Трасса по стадиям (VF_TRACE_PHASE) жила в ветке диагностики CCD и в эту
+     * ветку не мержилась: хостовых `trace_phase`/`trace_read` здесь нет.
+     * Проба остаётся тем, для чего она тут: фазовые замеры позы/скорости. */
 
     println!(
         "=== e={e:.2} · угол {:.0}° · |v|={speed:.1} м/с · SUB={sub} IT={it} · r={r:.2} · масса {m:.2}",
@@ -121,54 +114,6 @@ fn main() {
         );
         if touched && low > 0.5 {
             break; // улетел — дальше неинтересно
-        }
-        if std::env::var("VF_CCD_TRACE").is_ok() && t <= trace_to {
-            let recs = w.gpu.read_ccd_trace();
-            for r in &recs {
-                if r[0] as u32 == slot as u32 || r[1] as u32 == slot as u32 {
-                    println!(
-                        "   [ccd] такт {t} стадия {} тело {} партнёр {} | {:?}",
-                        r[2] as u32,
-                        r[0] as u32,
-                        r[1] as u32,
-                        &r[3..14]
-                    );
-                }
-            }
-        }
-
-        if trace_on && t <= trace_to {
-            let recs = w.gpu.trace_read();
-            println!("  --- трасса такта {t}: {} записей", recs.len());
-            for r in &recs {
-                let v = (r.vel[0] * r.vel[0] + r.vel[1] * r.vel[1] + r.vel[2] * r.vel[2])
-                    .sqrt();
-                println!(
-                    "   п{} {:>18}  niz={:8.2} v_y={:7.3} |v|={:7.3} lc={} im={:8.4} w=({:7.2},{:7.2},{:7.2}) py={:7.3} | глуб: n=({:5.2},{:5.2},{:5.2}) pen={:8.2} ln={:8.3} pt.pen={:8.2} j={} pt.y={:7.3} | k0: n.y={:5.2} pen={:8.2} ln={:8.3}",
-                    r.sub,
-                    voxelforge_world::sim::trace_stage_name(r.stage),
-                    r.low() * 1000.0,
-                    r.vel[1],
-                    v,
-                    r.lc,
-                    r.im,
-                    r.ang[0],
-                    r.ang[1],
-                    r.ang[2],
-                    r.pos[1],
-                    r.cd_n[0],
-                    r.cd_n[1],
-                    r.cd_n[2],
-                    r.cd_pen * 1000.0,
-                    r.cd_ln,
-                    r.cd_point_pen * 1000.0,
-                    r.cd_j,
-                    r.cd_point[1],
-                    r.c0_n[1],
-                    r.c0_pen * 1000.0,
-                    r.c0_ln,
-                );
-            }
         }
     }
     println!(
