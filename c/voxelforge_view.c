@@ -1748,9 +1748,12 @@ int vf_view_update_lines(vf_view *v, int32_t lines, const float *pts, uint32_t n
 }
 
 int vf_view_update_lines_rgb(vf_view *v, int32_t lines, const float *pts,
-                             const float *cols, uint32_t n_verts) {
+                             const float *cols, uint32_t n_lines) {
     if (!pts || !cols) return 0;
-    return update_lines_impl(v, lines, pts, cols, n_verts);
+    /* Единица аргумента — ЛИНИИ (см. voxelforge_view.h): у линии две вершины,
+     * внутренний счётчик — в вершинах. Без ×2 на GPU уезжала ровно половина
+     * линий, а кадр из одной линии не давал ни одного примитива (1 вершина). */
+    return update_lines_impl(v, lines, pts, cols, n_lines * 2u);
 }
 
 // ---------------------------------------------------------------- кадр
