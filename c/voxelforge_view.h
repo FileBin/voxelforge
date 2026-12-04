@@ -24,6 +24,8 @@ typedef struct vf_input {
      * key_f3d — D при зажжённом F3 (вкл/выкл); стрелки и Tab — шаг и слои.
      * Фронт нажатия, автоповтор не считается (как F3). */
     int key_f3d, key_f7, key_tab, key_up, key_down, key_left, key_right;
+    /* key_p — пауза/продолжить дебаггера (пробел остаётся выстрелом). */
+    int key_p;
     int shift, ctrl;
 } vf_input;
 
@@ -175,6 +177,11 @@ void vf_view_draw_lines_rgb(vf_view *v, int32_t lines, const float *model,
 
 /* Строка HUD дебаггера в панели F3 (такт/стадия/слои/трейс). NULL — убрать. */
 void vf_view_dbg_line(vf_view *v, const char *line);
+
+/* Бейдж PLAY/PAUSE в ПРАВОМ ВЕРХНЕМ углу (номер такта — в тексте).
+ * `paused` != 0 — красный фон, иначе зелёный. NULL — бейджа нет вовсе
+ * (дебаггер выключен). Рисуется тем же UI-проходом, что панель дебаггера. */
+void vf_view_dbg_badge(vf_view *v, const char *text, int paused);
 
 /* Меш целиком лежит в буферах ядра (вершины и индексы пишет compute на том же
  * девайсе): рисуется vkCmdDrawIndexedIndirect, счётчик индексов приходит из

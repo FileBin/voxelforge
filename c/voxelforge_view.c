@@ -163,6 +163,11 @@ struct vf_view {
      * дебаггер включён, рисуется в панели F3 строкой ниже [boxes]. */
     int dbg_ok;
     char dbg_line[240];
+    /* Бейдж PLAY/PAUSE в правом верхнем углу: живёт только пока дебаггер
+     * включён; текст вместе с номером такта строит хост. */
+    int dbg_badge_ok;
+    int dbg_badge_paused;
+    char dbg_badge[64];
     /* Строка-объявление (F5: путь снимка) и момент, до которого её рисовать.
      * Время — SDL_GetTicks (мс с запуска), поэтому срок не зависит от частоты
      * кадров. Только оверлей F3: диагностическая строка, а не HUD. */
@@ -1505,6 +1510,12 @@ int vf_view_poll(vf_view *v, vf_input *in) {
             switch (e.key.key) {
             case SDLK_SPACE: in->key_space = 1; break;
             case SDLK_R: in->key_r = 1; break;
+            /* P — пауза/продолжить дебаггера физических кадров. Пробел
+             * остаётся выстрелом, поэтому пауза своей клавишей. Автоповтор не
+             * считаем: иначе удержание мигало бы паузой каждый кадр. */
+            case SDLK_P:
+                if (!e.key.repeat) in->key_p = 1;
+                break;
             case SDLK_T: in->key_t = 1; break;
             case SDLK_F: in->key_f = 1; break;
             /* B — боксы тел (F3+B). Автоповтор не считаем, как у F3: иначе
@@ -2911,6 +2922,51 @@ void vf_view_boxes_line(vf_view *v, const char *line) {
     snprintf(v->boxes_line, sizeof(v->boxes_line), "%s", line);
 }
 
+void vf_view_dbg_badge(vf_view *v, const char *text, int paused) {
+    if (!v) return;
+    v->dbg_badge_ok = text != NULL;
+    v->dbg_badge_paused = paused != 0;
+    if (!text) {
+        v->dbg_badge[0] = '\0';
+        return;
+    }
+    snprintf(v->dbg_badge, sizeof(v->dbg_badge), "%s", text);
+}
+
+/* Бейдж PLAY/PAUSE — ПРАВЫЙ ВЕРХНИЙ угол, тот же UI-проход, что панель
+ * дебаггера (тот же буфер и пайплайн). Красный фон = пауза, зелёный = идёт;
+ * номер такта приходит в тексте от хоста. Выключенный дебаггер присылает
+ * NULL — бейджа нет вовсе, ни фона, ни букв. */
+static void draw_dbg_badge(vf_view *v) {
+    if (!v->dbg_badge_ok) return;
+    if (!v->pipe_ui || !v->ui_ptr || !v->recording) return;
+    v->ui_n = 0;
+
+    const float sc = 2.0f, ch = 6.0f * sc, lh = 18.0f;
+    const float bg_pause[4] = {0.72f, 0.08f, 0.10f, 0.90f};
+    const float bg_play[4]  = {0.08f, 0.52f, 0.20f, 0.90f};
+    const float edge[4]     = {1.0f, 1.0f, 1.0f, 0.85f};
+    const float text[4]     = {1.0f, 1.0f, 1.0f, 1.0f};
+
+    size_t n = strlen(v->dbg_badge);
+    if (n > 24) n = 24;
+    float w = 20.0f + (float)n * ch;
+    float h = lh + 8.0f;
+    float x = (float)v->extent.width - w - 10.0f;
+    float y = 10.0f;
+    if (x < 10.0f) x = 10.0f;   /* узкое окно: прижимаем к левому краю */
+    ui_quad(v, x, y, w, h, v->dbg_badge_paused ? bg_pause : bg_play);
+    /* Кромка справа — тот же приём, что у левой кромки панели. */
+    ui_quad(v, x + w - 3.0f, y, 3.0f, h, edge);
+    ui_text(v, x + 10.0f, y + 4.0f, sc, text, v->dbg_badge);
+
+    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off);
+    vkCmdDraw(v->cmd, v->ui_n, 1, 0, 0);
+    v->ui_n = 0;
+}
+
 void vf_view_dbg_line(vf_view *v, const char *line) {
     if (!v) return;
     v->dbg_ok = line != NULL;
@@ -3075,6 +3131,8 @@ void vf_view_end(vf_view *v) {
     draw_perf_overlay(v);
     /* Панель дебаггера — отдельный проход по своему флагу, не часть F3. */
     draw_dbg_overlay(v);
+    /* Бейдж PLAY/PAUSE — тот же UI-проход; выключенный дебаггер его не рисует. */
+    draw_dbg_badge(v);
     /* Подписи — ПОСЛЕ панели: обе стороны пишут в свои области буфера, но
      * порядок фиксирован, чтобы панель никогда не легла поверх подписи. */
     draw_box_labels(v);

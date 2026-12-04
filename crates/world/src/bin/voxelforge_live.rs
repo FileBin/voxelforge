@@ -174,6 +174,8 @@ unsafe extern "C" {
     );
     /// Строка HUD дебаггера в панели F3 (NULL — убрать).
     fn vf_view_dbg_line(v: *mut c_void, line: *const c_char);
+    /// Бейдж PLAY/PAUSE в правом верхнем углу (NULL — бейджа нет).
+    fn vf_view_dbg_badge(v: *mut c_void, text: *const c_char, paused: i32);
     fn vf_view_end(v: *mut c_void);
     /// Реальная работа последнего кадра, мс: запись команд + submit, без
     /// ожидания fence/acquire и без паузы развёртки в present.
@@ -2181,6 +2183,8 @@ fn main() {
     let mut dbg_rgb_id: i32 = -1;
     /* Отрисована ли HUD-строка: при выключении её надо снять одним NULL. */
     let mut dbg_hud_shown = false;
+    /* Нарисован ли бейдж PLAY/PAUSE: при выключении снимается одним NULL. */
+    let mut dbg_badge_shown = false;
     /* VF_DBG_KEYS=1: проиграть последовательность клавиш дебаггера по номеру
      * кадра — без X-сервера (headless) проверить, что кнопки реально двигают
      * такт/стадию/слой: в выводе появятся строки `[dbg]`. */
@@ -3026,7 +3030,7 @@ fn main() {
                              * бокса — разные вещи; по сумме не видно, ПОЧЕМУ
                              * боксов на экране меньше, чем пар. */
                             println!(
-                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {})",
+                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {}) | badge {} {}",
                                 dl.n,
                                 dl.boxes,
                                 dl.distinct_centers(0.01),
@@ -3038,7 +3042,9 @@ fn main() {
                                     format!("{}", d.ctl.layer_set())
                                 },
                                 tick_no.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
-                                stage_no.map(|t| t.to_string()).unwrap_or_else(|| "-".into())
+                                stage_no.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
+                                if d.ctl.paused() { "PAUSE" } else { "PLAY" },
+                                d.last().map(|t| t.tick).unwrap_or(0)
                             );
                             if dbg_rgb_id < 0 {
                                 /* Форма один раз с потолком ёмкости; дальше
@@ -3099,10 +3105,29 @@ fn main() {
                         vf_view_dbg_line(view, std::ptr::null());
                         dbg_hud_shown = false;
                     }
+                    /* Бейдж PLAY/PAUSE в ПРАВОМ ВЕРХНЕМ углу: номер такта и
+                     * состояние. Рисуется тем же UI-проходом, что панель
+                     * дебаггера; при выключенном дебаггере его нет вовсе. */
+                    if d.ctl.on() {
+                        let paused = d.ctl.paused();
+                        let tk = d.last().map(|t| t.tick).unwrap_or(0);
+                        let txt = format!("{} {tk}", if paused { "PAUSE" } else { "PLAY" });
+                        if let Ok(cs) = std::ffi::CString::new(txt) {
+                            vf_view_dbg_badge(view, cs.as_ptr(), paused as i32);
+                            dbg_badge_shown = true;
+                        }
+                    } else if dbg_badge_shown {
+                        vf_view_dbg_badge(view, std::ptr::null(), 0);
+                        dbg_badge_shown = false;
+                    }
                 }
-            } else if dbg_hud_shown {
-                vf_view_dbg_line(view, std::ptr::null());
-                dbg_hud_shown = false;
+            } else if dbg_hud_shown || dbg_badge_shown {
+                if dbg_hud_shown {
+                    vf_view_dbg_line(view, std::ptr::null());
+                    dbg_hud_shown = false;
+                }
+                vf_view_dbg_badge(view, std::ptr::null(), 0);
+                dbg_badge_shown = false;
             }
 
             /* Оверлей стадий: рисуется последним, поверх сцены. Числа те же,
