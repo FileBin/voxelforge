@@ -1,0 +1,94 @@
+#version 450
+#include "common.glsl"
+
+/* ТРАССИРОВКА ОДНОГО ТЕЛА ПО ФАЗАМ ПОДШАГА (`VF_TRACE_PHASE=<слот тела>`).
+ *
+ * ЗАЧЕМ. Вопрос «на какой стадии такта у шара появилась скорость вверх»
+ * («батут» на полу при e = 0) нельзя решить чтением шейдеров: каждая стадия
+ * меняет тело законно, и виновата бывает ИХ ПОСЛЕДОВАТЕЛЬНОСТЬ. Проход ничего
+ * не меняет, он только КОПИРУЕТ позу/скорость/угловую/лучший контакт выбранного
+ * тела в кольцо записей. Хост ставит его после каждой стадии подшага (см.
+ * `trace_step` в sim.rs) и печатает по тактам — так видно «вот здесь v_y стал
+ * +4.7 и вот это был контакт».
+ *
+ * ЦЕНА. Один поток, один диспатч на стадию, и только когда флаг задан: без
+ * `VF_TRACE_PHASE` шагов с этим пайплайном в очереди нет вовсе.
+ *
+ * РАСКЛАДКА ЗАПИСИ (10 vec4 = 40 float), зеркало `PhaseTrace` в sim.rs:
+ *   0: pos.xyz, r                  1: vel.xyz, обратная масса
+ *   2: ang.xyz, ang.w              3: (стадия, подшаг, такт, число контактов)
+ *   4: n_pen контакта k=0          5: point контакта k=0
+ *   6: (партнёр, λn, λt1, λt2) k=0 7: n_pen САМОГО ГЛУБОКОГО контакта
+ *   8: point самого глубокого      9: (номер k, партнёр, λn, глубина точки)
+ *
+ * «Стадия» (pc.grid.y) — номер из `TRACE_STAGES`/`sim.rs`: 0 — начало подшага,
+ * 1 — список контактов собран, 2 — после позиционной коррекции, 3 — после
+ * интеграции скоростей, 4 — после прохода восстановления, 5+i — после
+ * i-й итерации солвера, 300 — после интегрирования позы, 900 — перед CCD,
+ * 901 — после CCD.
+ */
+
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) readonly buffer Bodies { Body b[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Lists { C list[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ListCount { uint lc[]; };
+/* Счётчик записей — отдельным буфером: в него бьёт atomicAdd, а записи лежат
+ * vec4-ами (uint-вид поверх float-данных читался бы как мусор). */
+layout(std430, set = 0, binding = 3) buffer Cnt { uint n; };
+layout(std430, set = 0, binding = 4) buffer Recs { vec4 rec[]; };
+
+const uint TRACE_W = 10u;
+const uint TRACE_MAX = 2048u;
+
+void main() {
+    int bi = pc.grid.x;
+    /* grid.w здесь — число ТЕЛ (хост кладёт его как обычно), а не 0: слот
+     * обязан существовать, иначе чтение b[bi] — выход за буфер. */
+    if (bi < 0 || bi >= pc.grid.w) return;
+
+    uint slot = atomicAdd(n, 1u);
+    if (slot >= TRACE_MAX) return;
+    uint base = slot * TRACE_W;
+
+    Body x = b[uint(bi)];
+    uint nc = lc[uint(bi)];
+    if (nc > uint(CAP)) nc = uint(CAP);
+
+    rec[base + 0u] = vec4(x.pos_r.xyz, x.pos_r.w);
+    rec[base + 1u] = x.vel_m;
+    rec[base + 2u] = vec4(x.ang_i.xyz, x.ang_i.w);
+    rec[base + 3u] = vec4(float(pc.grid.y), float(pc.grid.z), pc.prm2.z, float(nc));
+
+    /* k = 0 и САМЫЙ ГЛУБОКИЙ контакт: у шара на плитке k=0 может быть
+     * касательной точкой пятна, а глубина живёт в другой. */
+    vec4 n0 = vec4(0.0);
+    vec4 p0 = vec4(0.0);
+    vec4 m0 = vec4(0.0);
+    vec4 nd = vec4(0.0);
+    vec4 pd = vec4(0.0);
+    vec4 md = vec4(0.0);
+    if (nc > 0u) {
+        C c0 = list[uint(bi) * uint(CAP)];
+        n0 = c0.n_pen;
+        p0 = c0.point;
+        m0 = vec4(float(c0.meta.x), intBitsToFloat(c0.meta.y),
+                  intBitsToFloat(c0.meta.z), intBitsToFloat(c0.meta.w));
+        uint kd = 0u;
+        float deep = -1e30;
+        for (uint k = 0u; k < nc; k++) {
+            C c = list[uint(bi) * uint(CAP) + k];
+            if (c.n_pen.w > deep) { deep = c.n_pen.w; kd = k; }
+        }
+        C cd = list[uint(bi) * uint(CAP) + kd];
+        nd = cd.n_pen;
+        pd = cd.point;
+        md = vec4(float(kd), float(cd.meta.x), intBitsToFloat(cd.meta.y),
+                  cd.point.w);
+    }
+    rec[base + 4u] = n0;
+    rec[base + 5u] = p0;
+    rec[base + 6u] = m0;
+    rec[base + 7u] = nd;
+    rec[base + 8u] = pd;
+    rec[base + 9u] = md;
+}
