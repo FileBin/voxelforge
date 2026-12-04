@@ -218,6 +218,20 @@ impl DbgShared {
     }
 }
 
+/// Разложение записи пары на слота: шейдеры пишут `uvec2` как
+/// `(slot << PART_BITS) | номер части` (`shaders/common.glsl`, `part_pack`).
+/// Это же число читает отладка — без сдвига «слотом» становится упакованное
+/// значение, и поза не находится ни у одной пары (кроме редких совпадений).
+pub const PART_BITS: u32 = 7;
+
+/// `PART_WHOLE` из того же `part_pack`: «разложения на части нет».
+pub const PART_WHOLE: u32 = 64;
+
+/// Слот тела из записи пары (`part_slot_of` в `common.glsl`).
+pub fn pair_slot_of(packed: u32) -> u32 {
+    packed >> PART_BITS
+}
+
 /// Stable color of a pair — hash of the id pair (spec: "its own color").
 /// Identical on the frame and on the record: one call, one definition.
 pub fn pair_color(a: u32, b: u32) -> [f32; 3] {
@@ -286,6 +300,35 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(pair_color(7, 42), pair_color(7, 43));
         assert!(a.iter().all(|v| (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn pair_slots_are_unpacked_with_the_shader_bit_width() {
+        // Пара пишется как part_pack(slot, part) = (slot << PART_BITS) | part:
+        // без сдвига поза не находится, и слой 3 рисует один бокс на всё.
+        for slot in [0u32, 1, 2, 17, 255, 1023] {
+            assert_eq!(pair_slot_of(slot << PART_BITS | PART_WHOLE), slot);
+        }
+        assert_ne!(pair_slot_of(1u32 << PART_BITS | PART_WHOLE), 193);
+        // Константа обязана совпадать с шейдером: иначе debugger молча
+        // начнёт читать не те слоты (тест ловит рассинхрон, не рендер).
+        let common = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/common.glsl");
+        if let Ok(src) = std::fs::read_to_string(&common) {
+            let bits = src
+                .lines()
+                .find(|l| l.trim_start().starts_with("const uint PART_BITS"))
+                .and_then(|l| l.split('=').nth(1))
+                .and_then(|v| v.trim().trim_end_matches(';').trim_end_matches('u').parse::<u32>().ok())
+                .expect("PART_BITS в common.glsl не разобран");
+            let whole = src
+                .lines()
+                .find(|l| l.trim_start().starts_with("const uint PART_WHOLE"))
+                .and_then(|l| l.split('=').nth(1))
+                .and_then(|v| v.trim().trim_end_matches(';').trim_end_matches('u').parse::<u32>().ok())
+                .expect("PART_WHOLE в common.glsl не разобран");
+            assert_eq!(bits, PART_BITS, "PART_BITS Rust ≠ GLSL");
+            assert_eq!(whole, PART_WHOLE, "PART_WHOLE Rust ≠ GLSL");
+        }
     }
 
     #[test]

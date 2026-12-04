@@ -2987,9 +2987,16 @@ fn main() {
                             /* Счётчик на кадр: сколько линий реально ушло в
                              * форму. Разделяет «геометрия не строится» и
                              * «строится, но не рисуется» — две разные болезни. */
+                            /* Разбивка по видам: одна «линия» пары и 12 рёбер
+                             * бокса — разные вещи; по сумме не видно, ПОЧЕМУ
+                             * боксов на экране меньше, чем пар. */
                             println!(
-                                "[dbg] draw {} lines (layer set {}, tick {} / stage {})",
+                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {})",
                                 dl.n,
+                                dl.boxes,
+                                dl.distinct_centers(0.01),
+                                dl.arrows,
+                                dl.points,
                                 if dbg_layer_only > 0 {
                                     format!("only {dbg_layer_only}")
                                 } else {

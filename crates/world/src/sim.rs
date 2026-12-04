@@ -3833,10 +3833,17 @@ impl GpuSim {
             7 => s.dep = self.read_dep_shift(),
             8 => s.ccd = self.read_impact_events(),
             9 | 10 => {
+                /* Слоты и полуразмеры — ОБЯЗАТЕЛЬНЫ: без slot'а все позы
+                 * сходятся в слот 0 (один бокс на кадр), без box_h каркас
+                 * вырожден в точку. `alive` — иначе слои 9/10 не льют ничего. */
                 s.poses = self
                     .read_bodies()
                     .iter()
-                    .map(|g| crate::dbg::DbgPose {
+                    .enumerate()
+                    .map(|(i, g)| crate::dbg::DbgPose {
+                        slot: i as u32,
+                        alive: true,
+                        box_h: [g.half_shape[0], g.half_shape[1], g.half_shape[2]],
                         pos: [g.pos_r[0], g.pos_r[1], g.pos_r[2]],
                         quat: g.quat,
                         vel: [g.vel_m[0], g.vel_m[1], g.vel_m[2]],
@@ -3845,7 +3852,6 @@ impl GpuSim {
                         nan: !(g.pos_r[..3].iter().all(|v| v.is_finite())
                             && g.quat.iter().all(|v| v.is_finite())
                             && g.vel_m[..3].iter().all(|v| v.is_finite())),
-                        box_h: [g.half_shape[0], g.half_shape[1], g.half_shape[2]],
                         ..Default::default()
                     })
                     .collect();
@@ -7456,22 +7462,54 @@ impl GpuSim {
     /// дебаггере: вне его буфер пар с устройства не читается.
     pub fn read_sdf_pairs_dbg(&self, limit: usize) -> Vec<[u32; 2]> {
         let cnt = self.read_sdf_dbg_counters()[0] as usize;
-        let n = cnt.min(self.sdf_pair_slots).min(if limit == 0 { usize::MAX } else { limit });
-        let mut out = vec![[0u32; 2]; n];
+        /* В буфере лежат УПАКОВАННЫЕ записи `(слот << PART_BITS) | часть`
+         * (`shaders/common.glsl::part_pack`): пара ТЕЛ может занимать там
+         * несколько мест — по записи на часть. Поэтому читаем с запасом на
+         * дубли частей, а наружу отдаём пары СЛОТОВ, по одной на пару тел. */
+        let cap = if limit == 0 { usize::MAX } else { limit.saturating_mul(4) };
+        let n = cnt.min(self.sdf_pair_slots).min(cap);
+        let mut out = Vec::with_capacity(n.min(limit.max(1)));
         if n == 0 {
             return out;
         }
+        let mut raw = vec![[0u32; 2]; n];
         unsafe {
             check_status(
                 vf_buffer_read(
                     self.ctx,
                     self.sdf_pairs,
                     0,
-                    out.as_mut_ptr() as *mut c_void,
+                    raw.as_mut_ptr() as *mut c_void,
                     n * 8,
                 ),
                 "read_sdf_pairs_dbg",
             );
+        }
+        if std::env::var_os("VF_DBG_PAIRS").is_some() {
+            static ONCE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let head: Vec<(u32, u32, u32, u32)> = raw
+                    .iter()
+                    .take(6)
+                    .map(|p| (p[0], crate::dbg::pair_slot_of(p[0]), p[1], crate::dbg::pair_slot_of(p[1])))
+                    .collect();
+                println!("[dbg] пары raw→слот (packed, slot, packed, slot): {head:?} из {n}");
+            }
+        }
+        for p in &raw {
+            let (a, b) = (crate::dbg::pair_slot_of(p[0]), crate::dbg::pair_slot_of(p[1]));
+            if a == b {
+                continue;
+            }
+            let (lo, hi) = (a.min(b), a.max(b));
+            if out.contains(&[lo, hi]) {
+                continue;
+            }
+            out.push([lo, hi]);
+            if limit != 0 && out.len() >= limit {
+                break;
+            }
         }
         out
     }
