@@ -511,9 +511,69 @@ pub fn draw_tick(t: &TraceTick, layer_set: u32) -> DbgLines {
     DbgLines { pts, cols, n, boxes, arrows, points, centers, hud, layer: 0 }
 }
 
+/// Приглушение «подставного» кадра: стадия без своих данных показывает
+/// последний записанный такт, и его нельзя путать с данными этой стадии.
+pub const FALLBACK_DIM: f32 = 0.35;
+
+/// Чего у стадии нет: имя для HUD или `None`, если данные слоя есть.
+/// Слои 0/2/4 рисуют только карточку и счётчики — для картинки у них
+/// данных нет ВСЕГДА, и раньше шаг на них гасил всю подсветку.
+fn stage_layer_empty(s: &StageSnap, poses: &[DbgPose]) -> Option<&'static str> {
+    match s.layer {
+        0 => Some("no layer data"),
+        1 => (s.aabb.is_empty() && poses.is_empty()).then_some("no aabb"),
+        2 | 4 => Some("counters only"),
+        3 => s.pairs.is_empty().then_some("no pairs"),
+        5 => s.contacts.is_empty().then_some("no contacts"),
+        6 => s.impulses.is_empty().then_some("no impulses"),
+        7 => s.dep.is_empty().then_some("no depenetration"),
+        8 => s.ccd.is_empty().then_some("no ccd"),
+        _ => None,
+    }
+}
+
+/// Альфа каждой вершины ×`k`. Приглушается уже собранный кадр, а не логика
+/// слоёв: иначе пришлось бы протаскивать множитель в каждый вызов.
+fn dimmed(mut d: DbgLines, k: f32) -> DbgLines {
+    for c in d.cols.chunks_exact_mut(4) {
+        c[3] *= k;
+    }
+    d
+}
+
+/// Дописать собранный кадр в другой (подставной слой поверх/под своим).
+fn merge(into: &mut DbgLines, other: DbgLines) {
+    into.pts.extend_from_slice(&other.pts);
+    into.cols.extend_from_slice(&other.cols);
+    into.n += other.n;
+    into.boxes += other.boxes;
+    into.arrows += other.arrows;
+    into.points += other.points;
+    into.centers.extend_from_slice(&other.centers);
+    if into.n > MAX_LINES {
+        into.n = MAX_LINES;
+        into.pts.truncate(MAX_LINES * 6);
+        into.cols.truncate(MAX_LINES * 8);
+    }
+}
+
 /// Показать одну стадию замороженного такта: слой снимка + опорные позы
 /// (свои, если снимок их несёт, — иначе позы последнего записанного такта).
 pub fn draw_stage(s: &StageSnap, anchors: &[DbgPose], layer_set: u32) -> DbgLines {
+    draw_stage_with(s, anchors, layer_set, None)
+}
+
+/// То же, но с последним записанным тактом как подстраховкой: если у стадии
+/// НЕТ данных её слоя (частый случай — первый же шаг на служебную стадию),
+/// рисуется этот такт приглушённо, а в HUD пишется, что показан он.
+/// Картинка не пропадает НИКОГДА: ни `layer_set`, ни подсветка пар не
+/// сбрасываются, иначе шаг стадией читался как «дебаггер сломался».
+pub fn draw_stage_with(
+    s: &StageSnap,
+    anchors: &[DbgPose],
+    layer_set: u32,
+    fallback: Option<&TraceTick>,
+) -> DbgLines {
     let mut pts = Vec::new();
     let mut cols = Vec::new();
     let mut b = Bld::new(&mut pts, &mut cols);
@@ -573,8 +633,58 @@ pub fn draw_stage(s: &StageSnap, anchors: &[DbgPose], layer_set: u32) -> DbgLine
         }
         _ => {}
     }
-    let hud = format!(
-        "[dbg] stage {} | {} | substep {} | layer {} | poses {} pairs {} contacts {} | {:.2} ms",
+    let (n, boxes, arrows, points, centers) = (b.n, b.boxes, b.arrows, b.points, b.centers.clone());
+    drop(b);
+    let mut out = DbgLines { pts, cols, n, boxes, arrows, points, centers, hud: String::new(), layer: s.layer };
+    /* Данных слоя нет — это НЕ повод гасить подсветку. Показываем последний
+     * записанный такт приглушённо и говорим об этом в HUD. Если такта ещё
+     * нет (или в нём тоже пусто) — хотя бы опорные позы: пустой кадр читается
+     * как «дебаггер сломался», а на самом деле шаг просто стоит на служебной
+     * стадии или на стадии, которой пары не достались. */
+    let mut note = String::new();
+    if out.n == 0 {
+        let what = stage_layer_empty(s, poses).unwrap_or("no data");
+        let substitute = match fallback {
+            // Свой слой стадии разрешён набором Tab — берём ИМЕННО его.
+            Some(t) if (1..=10).contains(&s.layer) && layer_allowed(layer_set, s.layer) => {
+                Some(draw_tick(t, 100 + s.layer))
+            }
+            // Иначе (служебная стадия, счётчики, слой скрыт набором) — такт
+            // целиком в рамках набора: картинка та же, что была до шага.
+            Some(t) => Some(draw_tick(t, layer_set)),
+            None => None,
+        };
+        if let Some(d) = substitute {
+            if d.n > 0 {
+                merge(&mut out, dimmed(d, FALLBACK_DIM));
+            }
+        }
+        if out.n == 0 && !anchors.is_empty() {
+            let (mut p2, mut c2) = (Vec::new(), Vec::new());
+            {
+                let mut bb = Bld::new(&mut p2, &mut c2);
+                boxes_from_poses(&mut bb, anchors);
+            }
+            let d = DbgLines {
+                n: p2.len() / 6,
+                boxes: p2.len() / 6 / 12,
+                pts: p2,
+                cols: c2,
+                arrows: 0,
+                points: 0,
+                centers: anchors.iter().map(obb_center).collect(),
+                hud: String::new(),
+                layer: s.layer,
+            };
+            merge(&mut out, dimmed(d, FALLBACK_DIM));
+        }
+        note = match fallback {
+            Some(t) => format!(" | stage {}: {what}, showing tick {}", s.stage, t.tick),
+            None => format!(" | stage {}: {what}, showing anchors", s.stage),
+        };
+    }
+    out.hud = format!(
+        "[dbg] stage {} | {} | substep {} | layer {} | poses {} pairs {} contacts {} | {:.2} ms{}",
         s.stage,
         s.name,
         s.substep,
@@ -582,11 +692,10 @@ pub fn draw_stage(s: &StageSnap, anchors: &[DbgPose], layer_set: u32) -> DbgLine
         poses.len(),
         s.n_pairs.max(s.pairs.len() as u32),
         s.n_contacts.max(s.contacts.len() as u32),
-        s.ms
+        s.ms,
+        note
     );
-    let (n, boxes, arrows, points, centers) = (b.n, b.boxes, b.arrows, b.points, b.centers.clone());
-    drop(b);
-    DbgLines { pts, cols, n, boxes, arrows, points, centers, hud, layer: s.layer }
+    out
 }
 
 #[cfg(test)]
@@ -711,6 +820,59 @@ mod tests {
         assert!(d.n >= 4); // крест + стрелка
         assert!(d.hud.contains("sdf_contact"));
         assert!(d.hud.contains("layer 5"));
+    }
+
+    #[test]
+    fn stage_with_empty_pairs_never_blanks_the_picture() {
+        // Жалоба владельца: шаг стадией гасил всю подсветку. Снимок без пар
+        // (или служебная стадия) обязан показать хоть что-то — опорные позы.
+        let s = StageSnap { stage: 12, name: "sdf_pairs", layer: 3, ..Default::default() };
+        let anchors = [pose(0, 0.0), pose(1, 1.0)];
+        let d = draw_stage(&s, &anchors, 0);
+        assert!(d.n > 0, "пустые пары не должны гасить подсветку");
+        assert!(d.hud.contains("no pairs"), "HUD обязан сказать, чего нет: {}", d.hud);
+    }
+
+    #[test]
+    fn stage_without_layer_data_shows_the_last_tick_dimmed() {
+        // Подстраховка — последний записанный такт, но ПРИГЛУШЁННО и с
+        // номером такта в HUD: его данные нельзя путать с данными стадии.
+        let t = sample_tick();
+        let s = StageSnap { stage: 4, name: "pairs", layer: 3, ms: 0.4, ..Default::default() };
+        let d = draw_stage_with(&s, &[pose(0, 0.0), pose(1, 1.0)], 0, Some(&t));
+        assert!(d.n >= 25, "такт с парой: линия центров + 2 каркаса по 12 рёбер");
+        assert!(d.hud.contains("no pairs"), "{}", d.hud);
+        assert!(d.hud.contains("showing tick 7"), "{}", d.hud);
+        assert!(
+            d.cols.chunks_exact(4).all(|c| c[3] <= FALLBACK_DIM + 1e-6),
+            "подставной кадр идёт приглушённым (альфа ≤ {FALLBACK_DIM})"
+        );
+    }
+
+    #[test]
+    fn service_stage_keeps_the_whole_tick_visible() {
+        // Слой 0 — карточка без данных; раньше шаг на неё гасил вообще всё.
+        let t = sample_tick();
+        let s = StageSnap { stage: 2, name: "sdf_broad", layer: 0, ..Default::default() };
+        let d = draw_stage_with(&s, &t.poses, 0, Some(&t));
+        assert!(d.n > 0, "служебная стадия не теряет картинку");
+        assert!(d.hud.contains("no layer data"), "{}", d.hud);
+        assert!(d.hud.contains("showing tick 7"), "{}", d.hud);
+    }
+
+    #[test]
+    fn stage_with_its_own_data_is_not_marked_as_substituted() {
+        let t = sample_tick();
+        let s = StageSnap {
+            stage: 3,
+            name: "pairs",
+            layer: 3,
+            pairs: vec![[0, 1]],
+            ..Default::default()
+        };
+        let d = draw_stage_with(&s, &t.poses, 0, Some(&t));
+        assert!(d.n >= 25);
+        assert!(!d.hud.contains("showing tick"), "свои данные не подменяются: {}", d.hud);
     }
 
     #[test]

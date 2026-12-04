@@ -2948,7 +2948,7 @@ fn main() {
             if dbg_on {
                 if let Some(d) = sim.dbg_handle() {
                     if d.ctl.on() {
-                        use voxelforge_world::dbg_view::{draw_stage, draw_tick};
+                        use voxelforge_world::dbg_view::{draw_stage_with, draw_tick};
                         let back = (-d.ctl.view_back()).max(0) as usize;
                         let lset = if dbg_layer_only > 0 { 100 + dbg_layer_only } else { d.ctl.layer_set() };
                         let built = if d.ctl.paused() {
@@ -2961,10 +2961,21 @@ fn main() {
                                     if vs < 0 { ns - 1 } else { (vs as usize).min(ns - 1) };
                                 let snap =
                                     d.stages.lock().ok().and_then(|v| v.get(idx).cloned());
-                                let anchors: Vec<_> =
-                                    d.last().map(|t| t.poses).unwrap_or_default();
+                                /* Подстраховка — ПОСЛЕДНИЙ записанный такт: у
+                                 * стадии может не быть данных её слоя (служебная
+                                 * стадия, пустые пары), и раньше это гасило всю
+                                 * подсветку. Теперь он рисуется приглушённо. */
+                                let last = d.last();
+                                let anchors: Vec<_> = last
+                                    .as_ref()
+                                    .map(|t| t.poses.clone())
+                                    .unwrap_or_default();
                                 snap.map(|s| {
-                                    (draw_stage(&s, &anchors, lset), None, Some(s.stage))
+                                    (
+                                        draw_stage_with(&s, &anchors, lset, last.as_ref()),
+                                        None,
+                                        Some(s.stage),
+                                    )
                                 })
                             }
                         } else {
