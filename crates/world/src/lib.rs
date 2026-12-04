@@ -37,6 +37,9 @@ pub mod types;
 pub mod vfw;
 
 #[cfg(test)]
+mod lod_tests;
+
+#[cfg(test)]
 mod mesh_rebuild_tests;
 #[cfg(test)]
 mod no_sleep_tests;

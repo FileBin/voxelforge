@@ -12,9 +12,18 @@
 
 Лемма 2:1: у соседних ячеек отношение метрик < 1 + √3/C < 2 при C = 2, значит
 уровни соседей расходятся не больше чем на 1 — СЛЕДСТВИЕ формулы с одним
-метриком. Счётчик нарушений это проверяет, а не подгоняет. Смена уровня — на
-один шаг за задачу (cur не перескакивает), поэтому 2:1 держится и у cur-уровней
-при любом бюджете (индукция в плане).
+метриком. Счётчик нарушений это проверяет, а не подгоняет.
+
+ГЕЙТ НА СОСЕДЕЙ (нужен, вопреки первой редакции плана). Смена уровня — на один
+шаг за задачу, но бюджет выдаёт не всех кандидатов: чанк, застрявший в очереди,
+отстаёт от цели на 2+ уровня, и его сосед, уже доехавший до цели, оказывается
+на 2 уровня тоньше. Замер сценария приёмки (полёт 60 м/с, бюджет 8, R_q = ∞)
+дал ровно это: i cur=6 (t=6) рядом с j cur=8 (t=6), violations=2, max_diff=2.
+Поэтому уровень меняется, только если новый уровень укладывается в ±1 и к
+ТЕКУЩЕМУ уровню соседа, и к ЕГО предложению (ungated): соседние изменения
+применяются одним кадром, и проверка только по cur пропустила бы пару
+«6→5 рядом с 6→7». Проверка симметрична (обе стороны читают одни входы), от
+порядка atomicAdd не зависит, паритет с CPU-моделью сохраняется.
 
 floor(log2) берётся из ПОКАЗАТЕЛЯ бита, не из transcendental: CPU-модель
 (`crates/world/src/lod.rs`) повторяет каждое действие шейдера бит в бит.
@@ -58,6 +67,46 @@ float pow2i(uint k) { return uintBitsToFloat((k + 127u) << 23); }
  * Округления нет: x у нас всегда нормальный (d + отступ ≥ C·s > 0). */
 int log2floor(float x) { return (floatBitsToInt(x) >> 23) - 127; }
 
+ivec3 g_of(uint j) {
+    return ivec3(int(j % uint(pc.grid.x)),
+                 int((j / uint(pc.grid.x)) % uint(pc.grid.y)),
+                 int(j / uint(pc.grid.x * pc.grid.y)));
+}
+
+uint idx_of(ivec3 g) {
+    return uint(g.x + g.y * pc.grid.x + g.z * pc.grid.x * pc.grid.y);
+}
+
+/* Метрика ячейки: до ближайшего угла габарита (правило середины на каждой оси)
+ * плюс отступ C·s. Порядок операций — как в CPU-модели, бит в бит. */
+float metric_at(ivec3 g) {
+    float s = pc.lo.w;
+    vec3 b0 = vec3(g) * s;
+    vec3 b1 = b0 + s;
+    vec3 corner = mix(b0, b1, lessThan(vec3(0.5) * (b0 + b1), pc.prm1.xyz));
+    vec3 e = pc.prm1.xyz - corner;
+    return sqrt(e.x * e.x + e.y * e.y + e.z * e.z) + pc.prm0.z * s;
+}
+
+/* ПРЕДЛОЖЕНИЕ чанка БЕЗ гейта: цель из формулы + гистерезис, смена на шаг.
+ * Своё предложение и предложения соседей считаются ОДНОЙ этой функцией —
+ * иначе гейт и решение разошлись бы на округлении. */
+int proposal_of(uint j, out float d_out) {
+    int cur = int(chunks[j].x);
+    float d = metric_at(g_of(j));
+    d_out = d;
+    int t = log2floor(d / pc.prm0.x);
+    int lmax = int(pc.hi.x);
+    t = t < 0 ? 0 : (t > lmax ? lmax : t);
+    int nu = cur;
+    if (t < cur && d < (1.0 - pc.prm0.y) * pow2i(uint(cur)) * pc.prm0.x) {
+        nu = cur - 1;
+    } else if (t > cur && d >= (1.0 + pc.prm0.y) * pow2i(uint(cur + 1)) * pc.prm0.x) {
+        nu = cur + 1;
+    }
+    return nu;
+}
+
 void main() {
     uint n = uint(pc.grid.w);
     uint i = gl_GlobalInvocationID.x;
@@ -68,39 +117,38 @@ void main() {
         stats[0] = n;
     }
 
-    ivec3 g = ivec3(int(i % uint(pc.grid.x)),
-                    int((i / uint(pc.grid.x)) % uint(pc.grid.y)),
-                    int(i / uint(pc.grid.x * pc.grid.y)));
-    float s = pc.lo.w;                 /* ребро ячейки в лист-единицах */
-    vec3 b0 = vec3(g) * s;
-    vec3 b1 = b0 + s;
-
-    /* Ближайший угол габарита — по правилу середины на каждой оси (тот же
-     * порядок и те же операции, что в CPU-модели). Метрика — с отступом C·s:
-     * без него лемма 2:1 не выполняется (контрпример в docs/plan-lod-gpu.md). */
-    vec3 corner = mix(b0, b1, lessThan(vec3(0.5) * (b0 + b1), pc.prm1.xyz));
-    vec3 e = pc.prm1.xyz - corner;
-    float d = sqrt(e.x * e.x + e.y * e.y + e.z * e.z) + pc.prm0.z * s;
-
+    ivec3 g = g_of(i);
+    float d;
+    int nu = proposal_of(i, d);
     uint cur = chunks[i].x;
     uint gen = chunks[i].y;
 
-    /* цель из формулы: показатель (d / h0) — при h0 = 1 деление точное;
-     * clamp к [0, Lmax] — арифметический, как в CPU-модели */
-    int t = log2floor(d / pc.prm0.x);
-    int lmax = int(pc.hi.x);
-    t = t < 0 ? 0 : (t > lmax ? lmax : t);
+    int cu = int(cur);
+    bool cut = nu != cu; /* хотел сменить уровень (до far/радиуса/бюджета) */
 
-    /* гистерезис и один шаг за задачу */
-    int nu = int(cur);
-    float delta = pc.prm0.y;
-    if (t < int(cur) && d < (1.0 - delta) * pow2i(cur)) {
-        nu = int(cur) - 1;
-    } else if (t > int(cur) && d >= (1.0 + delta) * pow2i(cur + 1u)) {
-        nu = int(cur) + 1;
+    /* ГЕЙТ: новый уровень обязан укладываться в ±1 и к текущему уровню соседа,
+     * и к его предложению. Иначе сосед, отставший из-за бюджета, разъедется с
+     * уже доехавшим на 2 (замер: cur=6 рядом с cur=8 при t=6 у обоих). */
+    bool gate = true;
+    for (int a = 0; a < 6; ++a) {
+        ivec3 nb = ivec3(a == 0 ? 1 : (a == 1 ? -1 : 0),
+                         a == 2 ? 1 : (a == 3 ? -1 : 0),
+                         a == 4 ? 1 : (a == 5 ? -1 : 0));
+        ivec3 gn = g + nb;
+        if (any(lessThan(gn, ivec3(0))) ||
+            any(greaterThanEqual(gn, ivec3(pc.grid.x, pc.grid.y, pc.grid.z)))) {
+            continue;
+        }
+        uint j = idx_of(gn);
+        float dj;
+        int pj = proposal_of(j, dj);
+        int cj = int(chunks[j].x);
+        if (abs(nu - cj) > 1 || abs(nu - pj) > 1) {
+            gate = false;
+        }
     }
 
-    bool cand = nu != int(cur);
+    bool cand = cut && gate;
     bool too_far = cand && d > pc.lo.x;
     if (too_far) {
         cand = false;
@@ -126,25 +174,32 @@ void main() {
 
     outw[i] = uvec4(inq ? uint(nu) : cur, gen + (inq ? 1u : 0u),
                     floatBitsToInt(d),
-                    (inq ? 1u : 0u) | ((cand && !inq) ? 2u : 0u));
+                    (inq ? 1u : 0u) | ((cut && !inq) ? 2u : 0u));
 
-    /* счётчики 2:1 по cur-уровням: пары +x/+y/+z, без двойного счёта */
+    /* счётчики 2:1 по cur-уровням: пары +x/+y/+z, шаг шага решётки — строка
+     * (1), слой (nx), массив (nx·ny); без двойного счёта. Шаг пары ОБЯЗАН
+     * совпадать с осью: x → 1, y → nx, z → nx·ny (иначе читается чанк из
+     * чужих координат и счётчик ловит «нарушения» самого себя). */
     if (g.x + 1 < pc.grid.x) {
-        uint dv = abs(int(cur) - int(chunks[i + uint(pc.grid.x)].x));
+        uint dv = abs(int(cur) - int(chunks[i + 1u].x));
         if (dv > 1u) {
             atomicAdd(stats[3], 1u);
         }
         atomicMax(stats[4], dv);
     }
     if (g.y + 1 < pc.grid.y) {
-        uint dv = abs(int(cur) - int(chunks[i + uint(pc.grid.y)].x));
+        /* Слой — это строка, а не слой: nx, не nx·ny. */
+        uint dv = abs(int(cur) - int(chunks[i + uint(pc.grid.x)].x));
         if (dv > 1u) {
             atomicAdd(stats[3], 1u);
         }
         atomicMax(stats[4], dv);
     }
     if (g.z + 1 < pc.grid.z) {
-        uint dv = abs(int(cur) - int(chunks[i + uint(pc.grid.z)].x));
+        /* Слой — это nx·ny, а не nx·ny·nz: с полным произведением шейдер
+         * читал чанк из другого конца массива и писал violations=124 при
+         * max_diff=8 (CPU-модель на тех же данных — 0 и 1). */
+        uint dv = abs(int(cur) - int(chunks[i + uint(pc.grid.x * pc.grid.y)].x));
         if (dv > 1u) {
             atomicAdd(stats[3], 1u);
         }

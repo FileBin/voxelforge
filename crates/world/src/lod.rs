@@ -10,6 +10,8 @@
 //! * гистерезис: уточнение при `d < (1−δ)·2^cur·h0`, огрубление при
 //!   `d ≥ (1+δ)·2^{cur+1}·h0` — пороги РАЗНЫЕ;
 //! * смена — на один уровень за задачу;
+//! * смена проходит ГЕЙТ НА СОСЕДЕЙ: новый уровень в ±1 и к текущему уровню
+//!   соседа, и к его предложению (без этого лаг очереди разводит соседей на 2);
 //! * бюджет: очередь ≤ budget (отбор по радиусу, без ключа сортировки);
 //! * `d > far` — в очередь не встаёт вовсе;
 //! * `gen/ready_gen`: задача несёт поколение; устаревшее — отбрасывается.
@@ -120,6 +122,67 @@ impl LodWorld {
         Self { dims, chunks: vec![[level, 0, 0, 0]; n] }
     }
 
+    fn coords(&self, i: usize) -> [i32; 3] {
+        let (nx, ny) = (self.dims[0] as usize, self.dims[1] as usize);
+        [
+            (i % nx) as i32,
+            ((i / nx) % ny) as i32,
+            (i / (nx * ny)) as i32,
+        ]
+    }
+
+    /// ПРЕДЛОЖЕНИЕ чанка БЕЗ гейта: формула + гистерезис, смена на один шаг.
+    /// Одна функция и для своего чанка, и для соседей — гейт ниже обязан
+    /// видеть ровно те же числа, что и решение (иначе разойдётся на округлении).
+    pub fn proposal(&self, i: usize, p: &LodSelParams) -> (i32, f32) {
+        let d = metric(p.cam, self.coords(i), p.cell, p.coff);
+        let cur = self.chunks[i][0] as i32;
+        let t = log2floor(d / p.h0).clamp(0, p.lmax as i32);
+        let mut nu = cur;
+        if t < cur && d < (1.0 - p.delta) * pow2i(cur as u32) * p.h0 {
+            nu = cur - 1;
+        } else if t > cur && d >= (1.0 + p.delta) * pow2i(cur as u32 + 1) * p.h0 {
+            nu = cur + 1;
+        }
+        (nu, d)
+    }
+
+    /// ГЕЙТ НА СОСЕДЕЙ: новый уровень обязан укладываться в ±1 и к текущему
+    /// уровню соседа, и к его предложению. Без него сосед, отставший из-за
+    /// бюджета, разъезжается с доехавшим на 2 уровня (замер полёта: cur=6
+    /// рядом с cur=8 при t=6 у обоих). Проверка симметрична и читает только
+    /// входные `chunks` — от порядка выдачи слотов не зависит.
+    pub fn gate_ok(&self, i: usize, nu: i32, p: &LodSelParams) -> bool {
+        let g = self.coords(i);
+        let (nx, ny) = (self.dims[0] as usize, self.dims[1] as usize);
+        for (step, nb) in [
+            (1i64, [1, 0, 0]),
+            (-1, [-1, 0, 0]),
+            (nx as i64, [0, 1, 0]),
+            (-(nx as i64), [0, -1, 0]),
+            ((nx * ny) as i64, [0, 0, 1]),
+            (-((nx * ny) as i64), [0, 0, -1]),
+        ] {
+            let gn = [g[0] + nb[0], g[1] + nb[1], g[2] + nb[2]];
+            if gn[0] < 0
+                || gn[1] < 0
+                || gn[2] < 0
+                || gn[0] >= self.dims[0] as i32
+                || gn[1] >= self.dims[1] as i32
+                || gn[2] >= self.dims[2] as i32
+            {
+                continue;
+            }
+            let j = (i as i64 + step) as usize;
+            let (pj, _) = self.proposal(j, p);
+            let cj = self.chunks[j][0] as i32;
+            if (nu - cj).abs() > 1 || (nu - pj).abs() > 1 {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Стартовые уровни = формула от камеры («дерево успокоено до полёта»).
     pub fn settle(&mut self, p: &LodSelParams) {
         let (nx, ny) = (self.dims[0] as usize, self.dims[1] as usize);
@@ -143,24 +206,17 @@ impl LodWorld {
         rep.out = vec![[0u32; 4]; n];
         rep.stats[0] = n as u32;
         for i in 0..n {
-            let g = [
-                (i % nx) as i32,
-                ((i / nx) % ny) as i32,
-                (i / (nx * ny)) as i32,
-            ];
-            let d = metric(p.cam, g, p.cell, p.coff);
+            let (nu, d) = self.proposal(i, p);
             let cur = self.chunks[i][0];
             let cgen = self.chunks[i][1];
 
-            let t = log2floor(d / p.h0).clamp(0, p.lmax as i32);
-            let mut nu = cur as i32;
-            if t < cur as i32 && d < (1.0 - p.delta) * pow2i(cur) {
-                nu = cur as i32 - 1;
-            } else if t > cur as i32 && d >= (1.0 + p.delta) * pow2i(cur + 1) {
-                nu = cur as i32 + 1;
-            }
-
-            let mut cand = nu != cur as i32;
+            /* Гейт на соседей — см. `gate_ok`: без него отставший по бюджету
+             * сосед разъезжается с доехавшим на 2 уровня. */
+            let mut cand = nu != cur as i32 && self.gate_ok(i, nu, p);
+            /* бит1 out-флагов — «кандидат, не попавший в очередь» (даль/радиус/
+             * бюджет). Запоминается ДО отсечки по far: дальний кандидат тоже
+             * обязан быть помечен (см. шапку lod_select.comp). */
+            let cut = cand;
             if cand && d > p.far {
                 cand = false;
                 rep.stats[7] += 1;
@@ -184,10 +240,11 @@ impl LodWorld {
                 if inq { nu as u32 } else { cur },
                 cgen + if inq { 1 } else { 0 },
                 d.to_bits(),
-                (if inq { 1 } else { 0 }) | if cand && !inq { 2 } else { 0 },
+                (if inq { 1 } else { 0 }) | if cut && !inq { 2 } else { 0 },
             ];
 
             /* счётчики 2:1 по cur-уровням: пары +x/+y/+z, без двойного счёта */
+            let g = self.coords(i);
             for &(step, on) in &[
                 (1usize, g[0] + 1 < self.dims[0] as i32),
                 (nx, g[1] + 1 < self.dims[1] as i32),
