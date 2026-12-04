@@ -1545,6 +1545,13 @@ pub const VF_STREAM_FRAME: u32 = 1;
 /// Контактов на тело. Было 24 — в плотной куче этого мало: часть контактов
 /// просто не попадала в список. Память: 64 тела x 64 контакта x 48 Б ≈ 200 КБ.
 pub const CAP: usize = 64;
+/// Импульсы солвера: на СЛОТ контакта два `vec4` (`imp[2·slot]` и
+/// `imp[2·slot+1]` в `solve_apply.comp`) — 32 байта. ОДНА константа на всё:
+/// аллокация тени `dbg_imp`, копия `dbg_copy` и чтение с CPU. Раньше три места
+/// считали по-разному (аллокация 32 Б/слот, копия 32, а чтение — 64), и чтение
+/// просило вдвое больше буфера: `vf_buffer_read` возвращал ERR(-2), а
+/// `check_status` ронял такт в потоке без unwind.
+pub const IMP_SLOT_BYTES: usize = 32;
 /// Размер записи тела на устройстве. СЧИТАЕТСЯ ИЗ СТРУКТУРЫ, а не числом:
 /// раскладка обязана совпадать с `Body` в `shaders/common.glsl` (std430,
 /// vec4-поля без зазоров), и единственное, что нельзя рассинхронизировать, —
@@ -3724,7 +3731,9 @@ impl GpuSim {
     /// Шаг-копию `imp` в host-visible тень (тот же `Step`, что дописывает
     /// `dbg_finalize` — одно определение на оба пути).
     fn dbg_copy_step(&self) -> Step {
-        let words = (self.n * CAP * 2) as u32;
+        /* Слова копии — `vec4` шейдера: 2 на слот контакта = 32 Б
+         * (`IMP_SLOT_BYTES`). Ровно столько же читает `read_impulses_dbg`. */
+        let words = (self.n * CAP * (IMP_SLOT_BYTES / 16)) as u32;
         let mut p = self.push(0.0, 0);
         p.prm0[0] = words as f32;
         Step {
@@ -7505,8 +7514,28 @@ impl GpuSim {
     /// скоростей тела A и партнёра B (`imp[2·slot]`, `imp[2·slot+1]` в
     /// `solve_apply.comp`), ровно в той раскладке, что лежала в буфере на
     /// конец такта. Только при включённом дебаггере.
+    ///
+    /// ЧИТАТЬ БОЛЬШЕ ТЕНИ НЕЛЬЗЯ, и паниковать здесь нельзя: поток такта идёт
+    /// без unwind, поэтому `check_status` на ERR(-2) убивает процесс целиком
+    /// (симптом у владельца: `[0xfffffffe] чтение за границей буфера` на
+    /// 4895-м такте). Запрос сверяется с ФАКТИЧЕСКИ выделенным размером тени
+    /// (`cap`, под который создан `dbg_imp`, а не текущее `n`); при
+    /// расхождении — пустой ответ и одна строка в лог, не паника.
     pub fn read_impulses_dbg(&self) -> Vec<[[f32; 3]; 2]> {
-        let mut raw = vec![0f32; self.n * CAP * 16];
+        let need = self.n.saturating_mul(CAP).saturating_mul(IMP_SLOT_BYTES);
+        let have = self.cap.saturating_mul(CAP).saturating_mul(IMP_SLOT_BYTES);
+        let Some(bytes) = dbg_imp_read_bytes(self.n, self.cap) else {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                println!("[dbg] read_impulses: skip (нужно {need} Б, буфер {have} Б)");
+            }
+            return Vec::new();
+        };
+        if bytes == 0 || self.dbg_imp.is_null() {
+            return Vec::new();
+        }
+        let mut raw = vec![0f32; bytes / 4];
         unsafe {
             check_status(
                 vf_buffer_read(
@@ -7514,16 +7543,18 @@ impl GpuSim {
                     self.dbg_imp,
                     0,
                     raw.as_mut_ptr() as *mut c_void,
-                    raw.len() * 4,
+                    bytes,
                 ),
                 "read_impulses_dbg",
             );
         }
-        let out: Vec<[[f32; 3]; 2]> = (0..self.n * CAP)
+        let per = IMP_SLOT_BYTES / 4; /* f32 на слот контакта: 2 vec4 */
+        let out: Vec<[[f32; 3]; 2]> = (0..raw.len() / per)
             .map(|k| {
+                let o = k * per;
                 [
-                    [raw[k * 16], raw[k * 16 + 1], raw[k * 16 + 2]],
-                    [raw[k * 16 + 4], raw[k * 16 + 5], raw[k * 16 + 6]],
+                    [raw[o], raw[o + 1], raw[o + 2]],
+                    [raw[o + 4], raw[o + 5], raw[o + 6]],
                 ]
             })
             .collect();
@@ -10467,6 +10498,19 @@ impl GpuSim {
         }
         Some(out)
     }
+}
+
+/// Сколько БАЙТ просит чтение импульсов под `n` слотов тел, если тень
+/// `dbg_imp` выделена под ёмкость `cap` (`cap·CAP·IMP_SLOT_BYTES`).
+///
+/// `None` — запрос больше фактически выделенной тени: читать нельзя
+/// (`vf_buffer_read` вернёт ERR(-2), а `check_status` уронит поток такта).
+/// `checked_mul` — не паранойя: переполнение `usize` дало бы «маленькое»
+/// число и ложное разрешение читать.
+fn dbg_imp_read_bytes(n: usize, cap: usize) -> Option<usize> {
+    let need = n.checked_mul(CAP)?.checked_mul(IMP_SLOT_BYTES)?;
+    let have = cap.checked_mul(CAP)?.checked_mul(IMP_SLOT_BYTES)?;
+    (need <= have).then_some(need)
 }
 
 #[cfg(test)]
