@@ -21,10 +21,55 @@ pub const MIN_TETS: usize = crate::config::DEFAULT_MIN_TETS;
 /// Сколько снарядов живёт одновременно; дальше самый старый уходит из мира.
 /// (Действующее число — `scene.conf: max_bullets`.)
 pub const MAX_BULLETS: usize = crate::config::DEFAULT_MAX_BULLETS;
-/// Срок жизни снаряда в тактах (8 с при 20 Гц). Снаряд, который не покинул
-/// ящик и не заснул, всё равно уходит по TTL — иначе слот занят навсегда.
-/// Срок — не «свойство мира», а защита от утечки слота, поэтому не в конфиге.
+/// Срок жизни снаряда в тактах (8 с при 20 Гц). **Боевое поведение**:
+/// снаряд, который не покинул ящик и не заснул, уходит по TTL — иначе слот
+/// занят навсегда. Срок — не «свойство мира», а защита от утечки слота,
+/// поэтому не в конфиге.
+///
+/// В ОТЛАДКЕ TTL НЕ ТИКАЕТ: пока дебаггер кадров включён, возраст снаряда
+/// не растёт вовсе (`BulletTtl`), иначе шары исчезают из сцены, пока
+/// владелец разбирается со стадиями. Выключение дебаггера возвращает
+/// удержанные такты — счётчик продолжает с прежнего значения.
 pub const BULLET_TTL_TICKS: u64 = crate::config::DEFAULT_BULLET_TTL_TICKS;
+
+/// Политика TTL снаряда вокруг отладки: пока дебаггер включён, срок не
+/// течёт; на выключении удержанные такты ВОЗВРАЩАЮТСЯ (сдвиг `born`), а не
+/// сбрасываются в ноль.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BulletTtl {
+    /// Такт, на котором дебаггер включили; `None` — TTL идёт.
+    hold_from: Option<u64>,
+}
+
+impl BulletTtl {
+    /// TTL идёт (дебаггер выключен).
+    pub fn ticking(&self) -> bool {
+        self.hold_from.is_none()
+    }
+
+    /// Дебаггер включили/выключили на такте `tick`. Возвращает, сколько
+    /// тактов удержано и подлежит возврату снарядам (сдвиг `born`); на
+    /// включении и на «уже в этом состоянии» — 0.
+    pub fn set_debug(&mut self, on: bool, tick: u64) -> u64 {
+        match (on, self.hold_from) {
+            (true, None) => {
+                self.hold_from = Some(tick);
+                0
+            }
+            (false, Some(from)) => {
+                self.hold_from = None;
+                tick.saturating_sub(from)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Истёк ли срок. Пока дебаггер держит TTL — НИКОГДА: снаряд не теряется
+    /// ни через TTL, ни через `BULLET_TTL_TICKS*3` тактов отладки.
+    pub fn expired(&self, tick: u64, born: u64) -> bool {
+        self.hold_from.is_none() && tick.saturating_sub(born) > BULLET_TTL_TICKS
+    }
+}
 /// База ГПСЧ раскалывания (`Lcg`): смещение осколков = `SPLIT_SEED ⊕ cracks`.
 /// Константа вынесена из места вызова, потому что её везёт снимок сцены.
 pub const SPLIT_SEED: u64 = 0xB17E_5EED;
@@ -908,6 +953,8 @@ pub struct Live {
     next_id: u64,
     /// Номер такта (растёт ровно на 1 за `step`): по нему считается TTL.
     ticks: u64,
+    /// TTL снарядов в отладке: пока дебаггер включён, срок не течёт.
+    ttl: BulletTtl,
     /// Свободные слоты внутри `bodies` (LIFO). Освобождается деспавном,
     /// занимается спавном — поэтому снаряд и осколок сразу получают слот
     /// обратно, а не упираются в ёмкость.
@@ -1260,6 +1307,7 @@ impl Live {
             ),
             next_id: 1 + (MAX_BODIES as u64),
             ticks: 0,
+            ttl: BulletTtl::default(),
             free_list: Vec::new(),
             frames: 0,
             bullets: std::collections::VecDeque::new(),
@@ -2287,6 +2335,18 @@ impl Live {
         self.gpu.dbg_bind(self.dbg.clone());
         let s = self.gpu.dbg_set(on);
         self.dbg.ctl.on.store(s, std::sync::atomic::Ordering::Relaxed);
+        /* TTL снарядов: включение дебаггера останавливает срок, выключение
+         * возвращает удержанные такты каждому живому снаряду (сдвиг `born`).
+         * Без этого владелец терял шары прямо во время разбора стадий, а
+         * обнуление счётчика продлило бы жизнь всем на полный срок. */
+        let released = self.ttl.set_debug(s, self.ticks);
+        if released > 0 {
+            for b in &mut self.bodies {
+                if b.alive && b.kind == Kind::Bullet {
+                    b.born = b.born.saturating_add(released).min(self.ticks);
+                }
+            }
+        }
         if !s {
             self.dbg.ctl.paused.store(false, std::sync::atomic::Ordering::Relaxed);
             self.dbg.ctl.view_back.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2616,8 +2676,12 @@ impl Live {
                 }
             }
             if b.kind == Kind::Bullet {
-                let age = self.ticks.saturating_sub(b.born);
-                if age > BULLET_TTL_TICKS {
+                /* TTL — БОЕВОЕ правило. Пока дебаггер включён, срок не течёт
+                 * вовсе (`BulletTtl`): шар не уходит из сцены, пока владелец
+                 * разбирает стадии. Выключение возвращает удержанные такты
+                 * сдвигом `born`, поэтому отсчёт продолжается с прежнего
+                 * значения, а не с нуля. */
+                if self.ttl.expired(self.ticks, b.born) {
                     kill.push((i, Despawn::Ttl));
                 } else if !self.gpu_collide && self.mirror[i].misc[1] > 0.5 {
                     /* Снаряд лёг и уснул — слот нужен следующему. Осколки не
@@ -5738,5 +5802,68 @@ mod inertia_tests {
         scene.slots = 7;
         let e = validate_scene(&scene).unwrap_err();
         assert!(e.contains("дыра в слотах"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod bullet_ttl_tests {
+    //! TTL снаряда вокруг отладки: в дебаггере срок НЕ течёт, после
+    //! выключения продолжается с прежнего значения. Приёмка владельца:
+    //! включили дебаггер → `BULLET_TTL_TICKS*3` тактов → снаряд жив;
+    //! выключили → через TTL он ушёл.
+    use super::*;
+
+    #[test]
+    fn debugger_holds_bullet_ttl_and_release_keeps_the_age() {
+        let mut ttl = BulletTtl::default();
+        // 40 тактов полёта до включения отладки — часть срока уже прожита.
+        let mut tick = 40u64;
+        let born = 0u64;
+        assert!(!ttl.expired(tick, born));
+        assert_eq!(ttl.set_debug(true, tick), 0);
+        // Три полных срока отладки: ни один такт не засчитан.
+        for _ in 0..BULLET_TTL_TICKS * 3 {
+            tick += 1;
+            assert!(!ttl.expired(tick, born), "TTL потёк при включённом дебаггере");
+        }
+        let released = ttl.set_debug(false, tick);
+        assert_eq!(released, BULLET_TTL_TICKS * 3, "удержано ровно столько тактов");
+        // Возврат удержанного — сдвиг `born`, а не сброс в ноль.
+        let born = born.saturating_add(released).min(tick);
+        assert_eq!(tick - born, 40, "возраст на выключении тот же, что до отладки");
+        // И доезжает ровно до TTL: не сразу и не через два срока.
+        for _ in 0..(BULLET_TTL_TICKS - 40) {
+            tick += 1;
+            assert!(!ttl.expired(tick, born));
+        }
+        tick += 1;
+        assert!(ttl.expired(tick, born), "после TTL снаряд обязан уйти");
+    }
+
+    #[test]
+    fn bullet_fired_while_debugging_gets_a_full_life_after_release() {
+        let mut ttl = BulletTtl::default();
+        let mut tick = 100u64;
+        ttl.set_debug(true, tick);
+        for _ in 0..50 {
+            tick += 1;
+        }
+        let born = tick; // выстрел в отладке
+        for _ in 0..BULLET_TTL_TICKS {
+            tick += 1;
+        }
+        assert!(!ttl.expired(tick, born), "в отладке снаряд не стареет");
+        let released = ttl.set_debug(false, tick);
+        let born = born.saturating_add(released).min(tick);
+        assert_eq!(tick - born, 0);
+        assert!(ttl.expired(tick + BULLET_TTL_TICKS + 1, born));
+    }
+
+    #[test]
+    fn battle_ttl_is_unchanged_without_the_debugger() {
+        let ttl = BulletTtl::default();
+        assert!(ttl.ticking());
+        assert!(!ttl.expired(BULLET_TTL_TICKS, 0));
+        assert!(ttl.expired(BULLET_TTL_TICKS + 1, 0));
     }
 }
