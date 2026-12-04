@@ -2349,52 +2349,64 @@ impl Live {
             .map(|(k, im)| (k as u32, im[0], im[1]))
             .collect();
         let ccd = self.gpu.read_impact_events();
-        let mut poses: Vec<DbgPose> = Vec::with_capacity(self.bodies.len());
-        for (i, b) in self.bodies.iter().enumerate() {
-            if !b.alive {
+        /* Позы — по ВСЕМУ диспатчу (`gpu.n`), а не по зеркалу CPU: в массиве
+         * тел есть слоты без записи в `bodies` (ЯЩИК МИРА — пол и стенки,
+         * `StaticShape::world_box`). Раньше такой слот выпадал из снимка, и
+         * КАЖДАЯ пара с ним оставалась без второго конца — одна линия-маяк и
+         * ни одного бокса на «полу». */
+        let mut poses: Vec<DbgPose> = Vec::with_capacity(snap.len());
+        for (i, g) in snap.iter().enumerate() {
+            let b = self.bodies.get(i);
+            if matches!(b, Some(b) if !b.alive) {
                 continue;
             }
-            let g = snap.get(i);
-            let (pos, quat, vel, ang, sleep) = match g {
-                Some(g) => (
-                    [g.pos_r[0], g.pos_r[1], g.pos_r[2]],
-                    g.quat,
-                    [g.vel_m[0], g.vel_m[1], g.vel_m[2]],
-                    [g.ang_i[0], g.ang_i[1], g.ang_i[2]],
-                    g.misc[1] > 0.5,
-                ),
-                None => {
-                    (
-                        [b.pos[0] as f32, b.pos[1] as f32, b.pos[2] as f32],
-                        [
-                            b.quat[0] as f32,
-                            b.quat[1] as f32,
-                            b.quat[2] as f32,
-                            b.quat[3] as f32,
-                        ],
-                        [b.vel[0] as f32, b.vel[1] as f32, b.vel[2] as f32],
-                        [0.0f32; 3],
-                        false,
-                    )
-                }
-            };
+            let pos = [g.pos_r[0], g.pos_r[1], g.pos_r[2]];
+            let vel = [g.vel_m[0], g.vel_m[1], g.vel_m[2]];
+            let quat = g.quat;
             let nan = !pos.iter().all(|v| v.is_finite())
                 || !vel.iter().all(|v| v.is_finite())
                 || !quat.iter().all(|v| v.is_finite());
-            let lb = b.local_box();
+            // Локальный габарит: у зеркала — точный OBB тела, у слота без
+            // зеркала — полуразмеры формы из самого буфера тел.
+            let (box_c, box_h) = match b {
+                Some(b) => {
+                    let lb = b.local_box();
+                    (lb.center, lb.half)
+                }
+                None => ([0.0; 3], [g.half_shape[0], g.half_shape[1], g.half_shape[2]]),
+            };
             poses.push(DbgPose {
                 slot: i as u32,
-                id: b.id,
+                id: b.map(|b| b.id).unwrap_or(0),
                 pos,
                 quat,
                 vel,
-                ang,
-                sleep,
+                ang: [g.ang_i[0], g.ang_i[1], g.ang_i[2]],
+                sleep: g.misc[1] > 0.5,
                 nan,
                 alive: true,
-                box_c: lb.center,
-                box_h: lb.half,
+                box_c,
+                box_h,
             });
+        }
+        if std::env::var_os("VF_DBG_PAIRS").is_some() && self.ticks % 25 == 0 {
+            let slots: Vec<u32> = poses.iter().map(|p| p.slot).collect();
+            let dead: Vec<(usize, bool, [f64; 3])> = self
+                .bodies
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| !b.alive)
+                .map(|(i, b)| (i, b.alive, b.pos))
+                .collect();
+            println!(
+                "[dbg] тик {}: тел {} gpu.n {} (мёртвых {:?}), слоты поз {:?}, пары {:?}",
+                self.ticks,
+                self.bodies.len(),
+                self.gpu.n,
+                dead,
+                slots,
+                pairs
+            );
         }
         let n_alive = poses.len() as u32;
         let n_sleep = poses.iter().filter(|p| p.sleep).count() as u32;
