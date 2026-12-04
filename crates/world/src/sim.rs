@@ -2179,6 +2179,11 @@ pub struct GpuSim {
     /// Стадия, до которой ОТПРАВЛЕНО в замороженном паузой такте; 0 — такт
     /// не начинался. Сбрасляется по завершении такта (см. gated-блок).
     dbg_done: usize,
+    /// Такт стоит на паузе дебаггера (в том числе ДО первой стадии: `dbg_done`
+    /// тогда ещё 0, и без этого флага хост считал такт «живым» и гнал его
+    /// каждый период — счётчик тактов рос, кольцо забивалось пустыми
+    /// записями, а бейдж показывал PLAY вместо PAUSE).
+    dbg_frozen_now: bool,
     /// Длина шагов того же замороженного такта: если хост перестроил
     /// список (геометрия поменялась под паузой), шаг не продолжается.
     dbg_n_all: usize,
@@ -3594,6 +3599,7 @@ impl GpuSim {
             dbg_hist_saved: false,
             dbg_shared: None,
             dbg_done: 0,
+            dbg_frozen_now: false,
             dbg_n_all: 0,
             ccd_claim,
             ccd_dbg,
@@ -3865,7 +3871,7 @@ impl GpuSim {
     /// номер такта, писать `VF_POSE_LOG` и читать статистику — всё это
     /// будет при разморозке одним полным тактом.
     pub fn dbg_frozen(&self) -> bool {
-        self.dbg_done != 0
+        self.dbg_frozen_now
     }
 
     /// Пауза вкл/выкл из кадра. При входе в паузу снимки прошлых стадий
@@ -3884,11 +3890,7 @@ impl GpuSim {
             // Снятая пауза: снимки стадий больше не актуальны — кадр их не рисует.
             shared.stages.lock().unwrap().clear();
         }
-        println!(
-            "[dbg] конвейер {}: такт из {} стадий",
-            if on { "на паузе" } else { "продолжен" },
-            if on { self.stage_table.len() } else { 0 }
-        );
+        println!("[dbg] {}", if on { "pause on" } else { "resume" });
         on
     }
 
@@ -5275,10 +5277,17 @@ impl GpuSim {
         let n_all = ds.len();
         let from = self.dbg_done.min(n_all);
         let gated = self.dbg_on && self.dbg_shared.as_ref().map_or(false, |s| s.ctl.paused());
+        /* Паузы больше нет — такт снова живой. Флаг снимается здесь, а не
+         * только по завершении такта: иначе размороженный такт, начатый с
+         * нулевой стадии, оставил бы `dbg_frozen_now` включённым навсегда. */
+        if !gated {
+            self.dbg_frozen_now = false;
+        }
         if self.dbg_done > 0 && self.dbg_n_all != n_all && gated {
             /* Геометрия перестроилась под паузой — список шагов другой,
              * шаг с прежнего индекса продолжаться не может. Хост увидит
              * это по unfreeze. */
+            self.dbg_frozen_now = true;
             return;
         }
         let run_to = if gated {
@@ -5323,10 +5332,12 @@ impl GpuSim {
             if self.dbg_done < n_all {
                 /* Такт заморожен на стадии: ни публикации, ни счёта тактов,
                  * ни чтения статистики — всё это придёт при разморозке. */
+                self.dbg_frozen_now = true;
                 return;
             }
             self.dbg_done = 0;
             self.dbg_n_all = 0;
+            self.dbg_frozen_now = false;
             submitted = true; // remainder/whole tick already dispatched above
         }
         if !submitted {

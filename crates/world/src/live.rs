@@ -2334,6 +2334,7 @@ impl Live {
     pub fn dbg_set(&mut self, on: bool) -> bool {
         self.gpu.dbg_bind(self.dbg.clone());
         let s = self.gpu.dbg_set(on);
+        let was_paused = self.dbg.ctl.paused();
         self.dbg.ctl.on.store(s, std::sync::atomic::Ordering::Relaxed);
         /* TTL снарядов: включение дебаггера останавливает срок, выключение
          * возвращает удержанные такты каждому живому снаряду (сдвиг `born`).
@@ -2351,6 +2352,11 @@ impl Live {
             self.dbg.ctl.paused.store(false, std::sync::atomic::Ordering::Relaxed);
             self.dbg.ctl.view_back.store(0, std::sync::atomic::Ordering::Relaxed);
             self.dbg.ctl.view_stage.store(-1, std::sync::atomic::Ordering::Relaxed);
+            /* F7 при выключении снимает паузу — и говорит об этом строкой,
+             * по которой приёмка видит возврат без скриншотов. */
+            if was_paused {
+                println!("[dbg] resume");
+            }
         }
         s
     }
@@ -2863,6 +2869,14 @@ impl Live {
 
         if self.gpu_collide {
             self.step_gpu(dt, substeps, iterations);
+            /* Пауза дебаггера: такт не продвинулся (сыграл только
+             * запрошенный шаг стадией). Номер такта — НЕ двигаем, иначе
+             * бейдж PAUSE показывал растущий счётчик, а после возврата
+             * такт прыгал на всё время паузы. */
+            if self.gpu.dbg_frozen() {
+                self.frames -= 1;
+                self.ticks -= 1;
+            }
             return;
         }
         let timing = std::env::var("VF_TIME").is_ok();

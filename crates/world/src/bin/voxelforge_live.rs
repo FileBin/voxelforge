@@ -70,6 +70,8 @@ struct VfInput {
     key_down: i32,
     key_left: i32,
     key_right: i32,
+    /// P — пауза/продолжить дебаггера (пробел остаётся выстрелом).
+    key_p: i32,
     shift: i32,
     ctrl: i32,
 }
@@ -917,10 +919,10 @@ fn snap_of(live: &Live, prev: &[([f64; 3], [f64; 4])]) -> Vec<BSnap> {
 }
 
 /// Клавиши дебаггера кадров (общий путь реальных клавиш и `VF_DBG_KEYS`):
-/// всё, кроме F3+D и входа в паузу, — атомики `DbgCtl`; только пауза
-/// конвейера доходит до `Live`. Каждое действие печатает `[dbg]`-строку —
-/// по ней приёмка сверяет такт/стадию/слой без скриншотов.
-/// Коды: `t` Tab, `>`/`<` стадии, `^`/`v` такт.
+/// всё, кроме F3+D и паузы, — атомики `DbgCtl`; пауза конвейера доходит до
+/// `Live`. Каждое действие печатает `[dbg]`-строку — по ней приёмка сверяет
+/// такт/стадию/слой без скриншотов.
+/// Коды: `p` пауза/продолжить, `t` Tab, `>`/`<` стадии, `^`/`v` такт.
 fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
     use std::sync::atomic::Ordering;
     let ctl = &d.ctl;
@@ -928,6 +930,13 @@ fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
         return;
     }
     match key {
+        /* ЯВНАЯ пауза: P переключает. Пробел остаётся выстрелом, а шаг
+         * стадией паузу больше не включает побочно. Строку `[dbg] pause
+         * on/resume` печатает сам такт (`GpuSim::dbg_pause`). */
+        'p' => {
+            let now = !ctl.paused();
+            sim.dbg_pause(now);
+        }
         't' => {
             let s = (ctl.layer_set() + 1) % 4;
             ctl.layer_set.store(s, Ordering::Relaxed);
@@ -937,10 +946,12 @@ fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
             );
         }
         '>' => {
-            /* Шаг стадией вперёд: первый → ставит конвейер на паузу,
-             * дальше — либо показ уже снятой стадии, либо ещё один шаг. */
+            /* Шаг стадией — ТОЛЬКО в паузе: пауза ставится явно клавишей P.
+             * Раньше первый → включал её побочно, и было непонятно, почему
+             * мир встал. Без паузы снимков стадий нет — говорим об этом. */
             if !ctl.paused() {
-                sim.dbg_pause(true);
+                println!("[dbg] > stage step needs the pause: press P first");
+                return;
             }
             let ns = d.stages.lock().map(|v| v.len()).unwrap_or(0);
             let cur = ctl.view_stage();
@@ -956,7 +967,7 @@ fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
         '<' => {
             let ns = d.stages.lock().map(|v| v.len()).unwrap_or(0);
             if ns == 0 {
-                println!("[dbg] < no stages recorded yet: press > first (pauses)");
+                println!("[dbg] < no stages recorded yet: press P, then > steps a stage");
                 return;
             }
             let cur = if ctl.view_stage() < 0 { ns as i64 - 1 } else { ctl.view_stage() };
@@ -2188,14 +2199,14 @@ fn main() {
      * командой (в потоковом режиме она сыграется до любой отрисовки). */
     if dbg_on {
         sim.dbg_set(true);
-        println!("[dbg] VF_DBG=1: debugger on (Tab layers, </> stage, ^/v tick)");
+        println!("[dbg] VF_DBG=1: debugger on (P pause, Tab layers, </> stage, ^/v tick)");
     }
     if boxes_on {
         println!("[boxes] включены из VF_DEBUG_BOXES=1: габариты тел и подписи id/вид");
     }
 
-    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, B боксы тел (F3+B), R сброс");
-    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, F5 снимок сцены, R сброс");
+    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, B боксы тел (F3+B), F7 дебаггер (P пауза), R сброс");
+    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, F5 снимок сцены, F7 дебаггер (P пауза), R сброс");
 
     let mut prev_lmb = 0;
     let mut pressed = false;
@@ -2405,8 +2416,17 @@ fn main() {
          * headless (`--frames`, без X) проверил, что кнопки реально двигают
          * такт/стадию/слой: в выводе появятся строки `[dbg] ...`. */
         if dbg_keys {
-            const SEQ: [(u64, char); 7] =
-                [(12, 't'), (16, '>'), (20, '>'), (24, '<'), (28, '^'), (32, 'v'), (36, '>')];
+            const SEQ: [(u64, char); 9] = [
+                (10, 'p'),
+                (12, 't'),
+                (16, '>'),
+                (20, '>'),
+                (24, '<'),
+                (28, '^'),
+                (32, 'v'),
+                (36, '>'),
+                (44, 'p'),
+            ];
             for (f, k) in SEQ {
                 if frame_no == f {
                     if let Some(d) = sim.dbg_handle() {
@@ -2431,7 +2451,7 @@ fn main() {
                 }
             }
             println!(
-                "[dbg] F7: debugger {} (Tab layers, </> stage, ^/v tick)",
+                "[dbg] F7: debugger {} (P pause, Tab layers, </> stage, ^/v tick)",
                 if dbg_on { "on" } else { "off" }
             );
         }
@@ -2442,6 +2462,10 @@ fn main() {
         }
         if dbg_on {
             if let Some(d) = sim.dbg_handle() {
+                /* P — явная пауза/продолжить. Пробел не трогаем: он выстрел. */
+                if input.key_p != 0 {
+                    dbg_key(&mut sim, &d, 'p');
+                }
                 if input.key_tab != 0 {
                     dbg_key(&mut sim, &d, 't');
                 }
