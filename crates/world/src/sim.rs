@@ -11581,3 +11581,63 @@ mod body_layout_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod dbg_imp_layout_tests {
+    /* Тень импульсов дебаггера: аллокация, копия `dbg_copy` и чтение с CPU
+     * обязаны считать слот контакта ОДНИМ числом байт. Разъезд уже был:
+     * чтение просило CAP*16 f32 (64 Б/слот) при тени в 32 Б/слот — на такте
+     * 4895 `vf_buffer_read` вернул ERR(-2), `check_status` запаниковал в
+     * потоке такта без unwind, и весь мир упал segfault'ом. Тесты держат
+     * размеры и то, что недопустимый запрос НЕ разрешается. */
+    use super::*;
+
+    /// Полная ёмкость укладывается в тень бит-в-бит: на слот контакта
+    /// 2 vec4 = 32 Б, ровно это копирует `dbg_copy` (`n*CAP*2` vec4).
+    #[test]
+    fn full_capacity_request_fits_shadow() {
+        for cap in [1usize, 2, 7, 64, 4096] {
+            let want = cap * CAP * IMP_SLOT_BYTES;
+            assert_eq!(dbg_imp_read_bytes(cap, cap), Some(want), "cap={cap}");
+            assert_eq!(
+                want / 16,
+                cap * CAP * 2,
+                "копия (vec4) и чтение разъехались, cap={cap}"
+            );
+            assert_eq!(want / IMP_SLOT_BYTES, cap * CAP);
+        }
+    }
+
+    /// Главный регресс: запрос больше тени не разрешается. Вызывающий на этом
+    /// возвращает пусто и печатает одну строку — паники в этом пути нет.
+    #[test]
+    fn oversized_request_is_skipped() {
+        let cap = 32usize;
+        assert_eq!(dbg_imp_read_bytes(cap + 1, cap), None);
+        assert_eq!(dbg_imp_read_bytes(cap * 2, cap), None);
+        assert_eq!(dbg_imp_read_bytes(usize::MAX, cap), None); /* переполнение */
+        /* Старая раскладка чтения (64 Б/слот) не влезала уже при n == cap —
+         * именно поэтому воспроизведение падало, а не «иногда». */
+        assert!(cap * CAP * 64 > cap * CAP * IMP_SLOT_BYTES);
+    }
+
+    /// Ёмкость выросла между тактами: `n`, влезающее в НОВУЮ тень, но не в
+    /// старую, — это `None` (пропуск), а не чтение за границей буфера.
+    #[test]
+    fn capacity_grew_between_ticks_is_safe() {
+        let (old_cap, new_cap) = (8usize, 16);
+        assert_eq!(
+            dbg_imp_read_bytes(old_cap, old_cap),
+            Some(old_cap * CAP * IMP_SLOT_BYTES)
+        );
+        assert_eq!(dbg_imp_read_bytes(old_cap + 1, old_cap), None);
+        assert_eq!(
+            dbg_imp_read_bytes(old_cap + 1, new_cap),
+            Some((old_cap + 1) * CAP * IMP_SLOT_BYTES)
+        );
+        assert_eq!(
+            dbg_imp_read_bytes(new_cap, new_cap),
+            Some(new_cap * CAP * IMP_SLOT_BYTES)
+        );
+    }
+}
