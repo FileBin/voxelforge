@@ -25,21 +25,52 @@ pub const MAX_LINES: usize = 4096;
 pub struct DbgLines {
     pub pts: Vec<f32>,
     pub cols: Vec<f32>,
+    /// Всего линий (примитивов) в кадре.
     pub n: usize,
+    /// Сколько из них — каркасы кубов (`wire`): у пары их 2, у слоя 1 — по телу.
+    pub boxes: usize,
+    /// Сколько — стрелки (`arrow`).
+    pub arrows: usize,
+    /// Сколько — точки-кресты (`dot`).
+    pub points: usize,
+    /// Центры нарисованных каркасов: тест сверяет, что боксы стоят в РАЗНЫХ местах.
+    pub centers: Vec<[f32; 3]>,
     pub hud: String,
     /// Слой показанной стадии (0 — показан весь такт из кольца).
     pub layer: u32,
+}
+
+impl DbgLines {
+    /// Сколько боксов стоят в РАЗНЫХ местах (допуск `tol`, м). Число боксов
+    /// без этого ничего не говорит: 20 каркасов в одной точке выглядят одним.
+    pub fn distinct_centers(&self, tol: f32) -> usize {
+        let mut uniq: Vec<[f32; 3]> = Vec::new();
+        for c in &self.centers {
+            let seen = uniq.iter().any(|u| {
+                let d = [u[0] - c[0], u[1] - c[1], u[2] - c[2]];
+                (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() <= tol
+            });
+            if !seen {
+                uniq.push(*c);
+            }
+        }
+        uniq.len()
+    }
 }
 
 struct Bld<'a> {
     pts: &'a mut Vec<f32>,
     cols: &'a mut Vec<f32>,
     n: usize,
+    boxes: usize,
+    arrows: usize,
+    points: usize,
+    centers: Vec<[f32; 3]>,
 }
 
 impl<'a> Bld<'a> {
     fn new(pts: &'a mut Vec<f32>, cols: &'a mut Vec<f32>) -> Self {
-        Self { pts, cols, n: 0 }
+        Self { pts, cols, n: 0, boxes: 0, arrows: 0, points: 0, centers: Vec::new() }
     }
 
     /// Одна линия. Переполнение — тихий сброс: форма на стороне окна
@@ -63,6 +94,7 @@ impl<'a> Bld<'a> {
 
     /// Каркас куба: 12 рёбер вокруг центра (`r` — полуразмер по осям).
     fn wire(&mut self, center: [f32; 3], r: [f32; 3], rgb: [f32; 3], alpha: f32) {
+        let n0 = self.n;
         let corner = |i: usize| -> [f32; 3] {
             [
                 center[0] + if i & 1 != 0 { r[0] } else { -r[0] },
@@ -78,16 +110,25 @@ impl<'a> Bld<'a> {
                 }
             }
         }
+        // Счётчик — по фактически нарисованному: нечисловой центр не льёт рёбер.
+        if self.n > n0 {
+            self.boxes += 1;
+            self.centers.push(center);
+        }
     }
 
     /// Точка: три коротких отрезка по осям — видна с любого ракурса.
     fn dot(&mut self, p: [f32; 3], r: f32, rgb: [f32; 3], alpha: f32) {
+        let n0 = self.n;
         for k in 0..3 {
             let mut a = p;
             let mut b = p;
             a[k] -= r;
             b[k] += r;
             self.line(a, b, rgb, alpha);
+        }
+        if self.n > n0 {
+            self.points += 1;
         }
     }
 
@@ -98,6 +139,7 @@ impl<'a> Bld<'a> {
         if len < 1e-6 || !len.is_finite() {
             return;
         }
+        let n0 = self.n;
         let to = [from[0] + v[0], from[1] + v[1], from[2] + v[2]];
         self.line(from, to, rgb, alpha);
         // «Пера» — назад под ~30° к любому вектору, перпендикулярному v.
@@ -123,6 +165,9 @@ impl<'a> Bld<'a> {
                 to[2] - d[2] * barb + s[2] * barb,
             ];
             self.line(to, back, rgb, alpha);
+        }
+        if self.n > n0 {
+            self.arrows += 1;
         }
     }
 }
@@ -192,6 +237,7 @@ fn boxes_from_poses(b: &mut Bld, poses: &[DbgPose]) {
             let r = rot(p.quat, lc);
             [p.pos[0] + r[0], p.pos[1] + r[1], p.pos[2] + r[2]]
         };
+        let n0 = b.n;
         for i in 0..8usize {
             for bit in [1usize, 2, 4] {
                 let j = i ^ bit;
@@ -199,6 +245,12 @@ fn boxes_from_poses(b: &mut Bld, poses: &[DbgPose]) {
                     b.line(wc(i), wc(j), rgb, a);
                 }
             }
+        }
+        // Повёрнутый каркас — тоже бокс: счётчик видов считает его наравне с
+        // осевым `wire`, иначе слой 1 в разбивке «0 boxes».
+        if b.n > n0 {
+            b.boxes += 1;
+            b.centers.push(obb_center(p));
         }
     }
 }
@@ -378,29 +430,35 @@ fn sleep_layer(b: &mut Bld, poses: &[DbgPose]) -> usize {
     slept
 }
 
-/// Пары (слой 3): линия центров своим цветом + полупрозрачный конец на
-/// каждом теле (габарит тела, врезанный в потолок).
+/// Пары (слой 3): линия центров своим цветом + каркас на КАЖДОМ теле пары,
+/// в ЕГО позе. Список дедуплицируется по `(min,max)` слотов: пара тел может
+/// лежать в буфере несколько раз (запись на ЧАСТЬ тела —
+/// `sdf_pairs_parts.comp`), а одна и та же линия дважды не нужна.
 fn pairs_layer(b: &mut Bld, poses: &[DbgPose], pairs: &[[u32; 2]]) -> usize {
     let mut drawn = 0;
+    let mut seen: Vec<[u32; 2]> = Vec::new();
     for pr in pairs {
-        let (pa, pb) = (pose_by_slot(poses, pr[0]), pose_by_slot(poses, pr[1]));
-        let Some(a) = pa else { continue };
-        let rgb = pair_color(pr[0], pr[1]);
-        let ca = obb_center(a);
-        match pb {
-            Some(bb) => {
-                let cb = obb_center(bb);
-                b.line(ca, cb, rgb, 0.9);
-                let r = end_radius(a);
-                b.wire(ca, [r; 3], rgb, 0.35);
-                let r = end_radius(bb);
-                b.wire(cb, [r; 3], rgb, 0.35);
+        let (lo, hi) = (pr[0].min(pr[1]), pr[0].max(pr[1]));
+        if pr[0] == pr[1] || seen.contains(&[lo, hi]) {
+            continue;
+        }
+        seen.push([lo, hi]);
+        let rgb = pair_color(lo, hi);
+        let (a, bb) = (pose_by_slot(poses, lo), pose_by_slot(poses, hi));
+        match (a, bb) {
+            (Some(a), Some(bb)) => {
+                b.line(obb_center(a), obb_center(bb), rgb, 0.9);
+                // Бокс — на КАЖДОМ конце, вокруг ЕГО центра: при 10 парах это
+                // до 20 боксов в разных местах, а не один общий у мирового нуля.
+                for p in [a, bb] {
+                    b.wire(obb_center(p), [end_radius(p); 3], rgb, 0.35);
+                }
             }
-            None => {
-                // Партнёр — статика или мёртвое тело: маяк хотя бы на одном.
-                let r = end_radius(a);
-                b.wire(ca, [r; 3], rgb, 0.5);
+            // Партнёр без позы (статика/мёртвое тело): маяк на живом конце.
+            (Some(p), None) | (None, Some(p)) => {
+                b.wire(obb_center(p), [end_radius(p); 3], rgb, 0.5);
             }
+            (None, None) => continue,
         }
         drawn += 1;
     }
@@ -448,9 +506,9 @@ pub fn draw_tick(t: &TraceTick, layer_set: u32) -> DbgLines {
         n_sleep,
         t.tick_ms
     );
-    let n = b.n;
+    let (n, boxes, arrows, points, centers) = (b.n, b.boxes, b.arrows, b.points, b.centers.clone());
     drop(b);
-    DbgLines { pts, cols, n, hud, layer: 0 }
+    DbgLines { pts, cols, n, boxes, arrows, points, centers, hud, layer: 0 }
 }
 
 /// Показать одну стадию замороженного такта: слой снимка + опорные позы
@@ -526,15 +584,19 @@ pub fn draw_stage(s: &StageSnap, anchors: &[DbgPose], layer_set: u32) -> DbgLine
         s.n_contacts.max(s.contacts.len() as u32),
         s.ms
     );
-    let n = b.n;
+    let (n, boxes, arrows, points, centers) = (b.n, b.boxes, b.arrows, b.points, b.centers.clone());
     drop(b);
-    DbgLines { pts, cols, n, hud, layer: s.layer }
+    DbgLines { pts, cols, n, boxes, arrows, points, centers, hud, layer: s.layer }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dbg::{DbgContact, DbgPose};
+
+    fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
 
     fn pose(slot: u32, x: f32) -> DbgPose {
         DbgPose {
@@ -582,6 +644,14 @@ mod tests {
         assert!(pairs_only.n > 0 && cons_only.n > 0);
         // Пары: линия + 2 каркаса по 12 рёбер = 25 линий минимум.
         assert!(pairs_only.n >= 25);
+        // Разбивка по видам: одна пара из двух тел — 2 бокса и ни одной стрелки.
+        assert_eq!(pairs_only.boxes, 2);
+        assert_eq!(pairs_only.arrows, 0);
+        assert_eq!(pairs_only.points, 0);
+        // Слой 1 рисует по боксу на живое тело (повёрнутый OBB — тоже бокс).
+        let geom = draw_tick(&sample_tick(), 3);
+        assert_eq!(geom.boxes, 2);
+        assert_eq!(all.boxes, 4, "слой 1 + слой 3 в наборе «всё»");
     }
 
     #[test]
@@ -641,6 +711,84 @@ mod tests {
         assert!(d.n >= 4); // крест + стрелка
         assert!(d.hud.contains("sdf_contact"));
         assert!(d.hud.contains("layer 5"));
+    }
+
+    #[test]
+    fn pairs_draw_one_box_per_body_in_its_own_pose() {
+        // 3 тела, 2 пары: у каждой пары — линия центров и бокс на КАЖДОМ конце.
+        let t = TraceTick {
+            poses: vec![pose(0, 0.0), pose(1, 1.0), pose(2, 2.0)],
+            pairs: vec![[0, 1], [1, 2]],
+            ..Default::default()
+        };
+        let d = draw_tick(&t, 1); // набор «только пары»
+        assert_eq!(d.boxes, 4, "по боксу на каждое тело каждой пары");
+        assert_eq!(d.n, 2 + 4 * 12, "2 линии центров + 4 каркаса по 12 рёбер");
+        assert_eq!(d.centers.len(), 4);
+        // Боксы стоят в позах тел, а не у мирового нуля: тело 1 — общий конец,
+        // его бокс законно повторяется на той же точке; остальные — разные.
+        let mut uniq: Vec<[f32; 3]> = Vec::new();
+        for c in &d.centers {
+            if !uniq.iter().any(|u| dist(*u, *c) <= 0.01) {
+                uniq.push(*c);
+            }
+        }
+        assert_eq!(uniq.len(), 3, "разных мест 3: центры 0, 1 (дважды), 2");
+        for i in 0..uniq.len() {
+            for j in i + 1..uniq.len() {
+                assert!(dist(uniq[i], uniq[j]) > 0.01, "центры боксов слиплись");
+            }
+        }
+        // Ни один бокс не висит в мировом нуле «сам по себе»: нулей ровно один
+        // — у тела 0, у которого поза и есть ноль.
+        assert_eq!(d.centers.iter().filter(|c| dist(**c, [0.0; 3]) <= 0.01).count(), 1);
+    }
+
+    #[test]
+    fn disjoint_pairs_have_four_distinct_box_centers() {
+        let t = TraceTick {
+            poses: vec![pose(0, 0.0), pose(1, 0.5), pose(2, 1.0), pose(3, 1.5)],
+            pairs: vec![[0, 1], [2, 3]],
+            ..Default::default()
+        };
+        let mut d = draw_tick(&t, 1);
+        assert_eq!(d.boxes, 4);
+        assert_eq!(d.n, 2 + 4 * 12);
+        d.centers.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap());
+        for w in d.centers.windows(2) {
+            assert!(dist(w[0], w[1]) > 0.01, "боксы разных тел совпали");
+        }
+    }
+
+    #[test]
+    fn duplicated_and_self_pairs_draw_once() {
+        // Запись на ЧАСТЬ тела даёт одну и ту же пару слотов несколько раз.
+        let t = TraceTick {
+            poses: vec![pose(0, 0.0), pose(1, 1.0), pose(2, 2.0)],
+            pairs: vec![[0, 1], [1, 0], [0, 1], [2, 2]],
+            ..Default::default()
+        };
+        let d = draw_tick(&t, 1);
+        assert_eq!(d.boxes, 2, "одна пара тел = 2 бокса, дубли частей не льют");
+        assert_eq!(d.n, 1 + 2 * 12);
+    }
+
+    #[test]
+    fn zero_half_shape_still_draws_a_visible_box() {
+        // half_shape в снимке может прийти нулями: бокс не должен вырождаться.
+        let mut p = pose(0, 0.0);
+        p.box_h = [0.0; 3];
+        let t = TraceTick {
+            poses: vec![p, pose(1, 1.0)],
+            pairs: vec![[0, 1]],
+            ..Default::default()
+        };
+        let d = draw_tick(&t, 1);
+        assert_eq!(d.boxes, 2);
+        // Хоть одна вершина бокса ушла от центра на минимальный радиус.
+        let c = d.centers[0];
+        let far = d.pts.chunks(3).any(|v| dist([v[0], v[1], v[2]], c) > 0.015);
+        assert!(far, "бокс вырожден в точку");
     }
 
     #[test]
