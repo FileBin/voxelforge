@@ -46,6 +46,7 @@ struct VfInput {
     lmb: i32,
     rmb: i32,
     lmb_pressed: i32,
+    rmb_pressed: i32,
     key_space: i32,
     key_r: i32,
     key_t: i32,
@@ -866,11 +867,17 @@ fn snap_of(live: &Live, prev: &[([f64; 3], [f64; 4])]) -> Vec<BSnap> {
         .enumerate()
         .map(|(i, b)| {
             let (pp, pq) = prev.get(i).copied().unwrap_or((b.pos, b.quat));
-            /* Коробка и состояние нужны ТОЛЬКО режиму F3+B: вне его ни
-             * обхода тетов, ни карты — обычный снимок не дорожает. */
-            let (box_half, box_center, asleep, nan) = if live.boxes_on {
+            /* Коробка нужна режиму F3+B и выбору мышью (F7): выбор бьёт по OBB
+             * тела, а он считается из локальных тетов. Состояние (сон/NaN) —
+             * только режиму боксов: это чтение снимка устройства. */
+            let need_box = live.boxes_on || live.dbg.ctl.on();
+            let (box_half, box_center, asleep, nan) = if need_box {
                 let lb = b.local_box();
-                let (s, n) = live.debug_state(b.id).unwrap_or((false, false));
+                let (s, n) = if live.boxes_on {
+                    live.debug_state(b.id).unwrap_or((false, false))
+                } else {
+                    (false, false)
+                };
                 (lb.half, lb.center, s, n)
             } else {
                 ([0.0; 3], [0.0; 3], false, false)
@@ -2251,12 +2258,27 @@ fn main() {
     }
 
     println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, B боксы тел (F3+B), F7 дебаггер (P пауза), R сброс");
-    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, F5 снимок сцены, F7 дебаггер (P пауза), R сброс");
+    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), ЛКМ выбрать тело (ПКМ/мимо — снять), пробел/F выстрел, T каркас, F3 стадии, F5 снимок сцены, F7 дебаггер (P пауза), R сброс");
 
     let mut prev_lmb = 0;
+    let mut prev_rmb = 0;
     let mut pressed = false;
     let mut press_x = 0.0f32;
     let mut press_y = 0.0f32;
+    let mut rmb_pressed = false;
+    let mut rmb_x = 0.0f32;
+    let mut rmb_y = 0.0f32;
+    /* Выбор тела мышью — ЧИСТЫЙ фильтр отрисовки: id не уходит ни в такт, ни
+     * в физику. None — показывать всё (поведение по умолчанию).
+     * VF_DBG_SEL=<id> — тот же выбор без мыши: headless-проверка фильтра
+     * (мышь в headless не кликает), физику не трогает. */
+    let mut sel_id: Option<u64> = std::env::var("VF_DBG_SEL")
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
+    if let Some(id) = sel_id {
+        println!("[pick] sel {id} (VF_DBG_SEL)");
+    }
+    let mut pick_at: Option<(f32, f32)> = None;
     let mut frames = 0u64;
     let mut frame_no = 0u64;
     let mut t0 = std::time::Instant::now();
@@ -2422,18 +2444,35 @@ fn main() {
             press_y = input.my;
             pressed = true;
         }
+        if input.rmb_pressed != 0 {
+            rmb_x = input.mx;
+            rmb_y = input.my;
+            rmb_pressed = true;
+        }
 
         let mut shoot = false;
-        // Выстрел кликом — только после НАСТОЯЩЕГО нажатия: без этого флага
-        // отпускениe кнопки, которую никто не нажимал, тоже давало выстрел.
+        /* Клик ЛКМ (нажал и отпустил почти на месте) — ВЫБОР ТЕЛА, а не
+         * выстрел: попадание по OBB под курсором. Порог движения тот же, что
+         * был у выстрела: зажал и повёл — это обзор камеры, а не клик.
+         * Клик по пустому месту снимает выбор (как и ПКМ). */
         if prev_lmb != 0 && input.lmb == 0 {
             let moved = (input.mx - press_x).abs() + (input.my - press_y).abs();
             if pressed && moved < 6.0 {
-                shoot = true;
+                pick_at = Some((input.mx, input.my));
+            }
+        }
+        if prev_rmb != 0 && input.rmb == 0 {
+            let moved = (input.mx - rmb_x).abs() + (input.my - rmb_y).abs();
+            if rmb_pressed && moved < 6.0 {
+                if sel_id.take().is_some() {
+                    println!("[pick] выбор снят (ПКМ): показываем всё");
+                }
             }
         }
         pressed = false;
+        rmb_pressed = false;
         prev_lmb = input.lmb;
+        prev_rmb = input.rmb;
         if input.key_space != 0 || input.key_f != 0 {
             shoot = true;
         }
@@ -2816,6 +2855,58 @@ fn main() {
         let vp = mul(proj, viewm);
         near = out.near.max(0.02);
         far = out.far.max(2.0);
+
+        /* ── ВЫБОР ТЕЛА МЫШЬЮ ──────────────────────────────────────────────
+         * Луч из глаза через пиксель курсора; попадание — ближайший OBB.
+         * Позы тел — те же интерполированные, что видит кадр (`frame_pose` +
+         * `out.alpha`), иначе выбор «мимо» на быстрых телах. Результат —
+         * только id для фильтра отрисовки: в такт он не уходит. */
+        if let Some((mx, my)) = pick_at.take() {
+            use voxelforge_world::dbg::DbgPose;
+            let tan = (1.05f32 * 0.5).tan();
+            let ndcx = 2.0 * mx / aw.max(1) as f32 - 1.0;
+            let ndcy = 2.0 * my / ah.max(1) as f32 - 1.0;
+            let f = cam.forward();
+            let r = cam.right();
+            let u = cross(r, f);
+            let dir = norm([
+                f[0] + r[0] * ndcx * tan * aspect - u[0] * ndcy * tan,
+                f[1] + r[1] * ndcx * tan * aspect - u[1] * ndcy * tan,
+                f[2] + r[2] * ndcx * tan * aspect - u[2] * ndcy * tan,
+            ]);
+            let mut poses: Vec<DbgPose> = Vec::with_capacity(out.bodies.len());
+            for (i, b) in out.bodies.iter().enumerate() {
+                if !b.alive {
+                    continue;
+                }
+                let (p, q) = frame_pose(b, out.alpha);
+                poses.push(DbgPose {
+                    slot: i as u32,
+                    id: b.id,
+                    pos: [p[0] as f32, p[1] as f32, p[2] as f32],
+                    quat: [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32],
+                    vel: [0.0; 3],
+                    ang: [0.0; 3],
+                    sleep: b.asleep,
+                    nan: b.nan,
+                    alive: true,
+                    box_c: b.box_center,
+                    box_h: b.box_half,
+                });
+            }
+            let hit = voxelforge_world::dbg_view::pick_body(&poses, eye, dir);
+            sel_id = hit;
+            match hit {
+                Some(id) => println!(
+                    "[pick] sel {id} · попадание ЛКМ ({},{} px, тел в кадре {})",
+                    mx as i32, my as i32, poses.len()
+                ),
+                None => println!(
+                    "[pick] мимо ({},{} px): выбор снят, показываем всё",
+                    mx as i32, my as i32
+                ),
+            }
+        }
         /* Кто в этом кадре есть и кого реально нарисовали: тело живое, а формы
          * в окне может не быть (её ещё не залили или её не отдали). Каркас (T)
          * мешей не рисует, поэтому в этом режиме кадр в счёт не идёт. */
@@ -3020,7 +3111,7 @@ fn main() {
             if dbg_on {
                 if let Some(d) = sim.dbg_handle() {
                     if d.ctl.on() {
-                        use voxelforge_world::dbg_view::draw_record;
+                        use voxelforge_world::dbg_view::draw_record_sel;
                         let back = (-d.ctl.view_back()).max(0) as usize;
                         let lset = if dbg_layer_only > 0 { 100 + dbg_layer_only } else { d.ctl.layer_set() };
                         let paused = d.ctl.paused();
@@ -3045,7 +3136,7 @@ fn main() {
                             /* Стадию показываем ТОЛЬКО на паузе: вне её кадр
                              * обязан идти за мешем, а не замерзать на записи. */
                             let stage = if paused { d.ctl.view_stage() } else { -1 };
-                            let dl = draw_record(&t, prev.as_ref(), alpha_view, lset, stage);
+                            let dl = draw_record_sel(&t, prev.as_ref(), alpha_view, lset, stage, sel_id);
                             let st = if stage >= 0 && (stage as usize) < t.stages.len() {
                                 Some(stage as usize)
                             } else {
@@ -3071,7 +3162,7 @@ fn main() {
                              * бокса — разные вещи; по сумме не видно, ПОЧЕМУ
                              * боксов на экране меньше, чем пар. */
                             println!(
-                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {}) alpha {:.3} | badge {} {}",
+                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {}) alpha {:.3} | badge {} {} | sel {}",
                                 dl.n,
                                 dl.boxes,
                                 dl.distinct_centers(0.01),
@@ -3086,7 +3177,8 @@ fn main() {
                                 stage_no.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
                                 alpha_view,
                                 if d.ctl.paused() { "PAUSE" } else { "PLAY" },
-                                d.last().map(|t| t.tick).unwrap_or(0)
+                                d.last().map(|t| t.tick).unwrap_or(0),
+                                sel_id.map(|v| v.to_string()).unwrap_or_else(|| "-".into())
                             );
                             if dbg_rgb_id < 0 {
                                 /* Форма один раз с потолком ёмкости; дальше

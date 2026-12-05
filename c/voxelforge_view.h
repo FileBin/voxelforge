@@ -17,7 +17,8 @@ typedef struct vf_input {
     float dx, dy;   // смещение с прошлого кадра
     float wheel;    // прокрутка за кадр
     int lmb, rmb;   // кнопки сейчас
-    int lmb_pressed;    // нажатие в этом кадре
+    int lmb_pressed;    // нажатие ЛКМ в этом кадре
+    int rmb_pressed;    // нажатие ПКМ в этом кадре (клик без движения = снять выбор)
     int key_space, key_r, key_t, key_f, key_f3, key_b, key_f5;
     int key_w, key_a, key_s, key_d, key_q, key_e;
     /* Дебаггер физических кадров (docs/plan-physics-debugger.md):

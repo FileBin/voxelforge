@@ -5,15 +5,18 @@
 #define _POSIX_C_SOURCE 199309L
 #include "voxelforge_view.h"
 #include "vf_font5x7.h"
+#include "vf_textwrap.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #define MAX_SHAPES 512
 #define MAX_SWAP 8
@@ -39,16 +42,32 @@ static double now_ms(void) {
 
 /* Оверлей стадий: не больше стольких строк и столько байт под его вершины.
  * Потолок держим с запасом: строка текста в 18 знаков при scale 2 — это
- * ~600 вершин, 16 строк — ~10 тыс. вершин, 240 КБ. Буфер 2 МБ заведомо выше. */
+ * ~600 вершин, 16 строк — ~10 тыс. вершин, 240 КБ. Буфер 8 МБ заведомо выше
+ * (см. арифметику у VF_UI_VBUF_BYTES). */
 #define VF_PERF_MAX_ROWS 24
 /* История работы кадра и такта для графиков: 120 кадров ≈ 2 с при 60 fps. */
 #define VF_HIST_MAX 120
-#define VF_UI_VBUF_BYTES (2u * 1024u * 1024u)
-/* Подписи боксов (F3+B) пишутся в ХВОСТ буфера оверлея: панель F3 и подписи
- * рисуются ДВУМЯ draw-вызовами из одного буфера, и общая голова значила бы,
- * что второй набор вершин затёр первый ещё до исполнения команд на GPU.
- * 36000 вершин — это 64 подписи по ~14 знаков при scale 1 с запасом. */
-#define VF_BOX_LABEL_VERTS 36000u
+/* Вершинный буфер оверлея, байт. Одна вершина — 6 float (pos2 + RGBA4), 24 Б.
+ *
+ * АРИФМЕТИКА ЁМКОСТИ (почему 8 МБ, а не 2): шрифт 5x7 рисует квад на каждую
+ * вертикальную серию бит; худший знак даёт 13 квадов, типичный — 7.1. Панель
+ * F3 в полном составе (шапка, 24 стадии, переносы по 56 колонок, тело/mesh/
+ * boxes/CCD/пары, фазы кадра) — до ~44 строк; худший кадр 44*56*13 = 32032
+ * квада = 192192 вершины. 2 МБ (87381 вершина) на такой кадр НЕ хватает —
+ * и это не «редкий случай», а именно самый информативный кадр. 8 МБ =
+ * 349525 вершин: шапка панели 253525, хвост под подписи 96000.
+ *
+ * ПОЧЕМУ ХВОСТ. Подписи боксов (F3+B) — отдельный draw из того же буфера.
+ * Раньше каждый UI-проход начинал с нуля (`ui_n = 0`), а команды кадра
+ * исполняются ПОСЛЕ записи всех вершин: панель F3 читала вершины, которые
+ * уже затёр следующий проход. На экране это «в углах мигает чужая
+ * геометрия» — отставшие на кадр квады панели/бейджа. Теперь проходы только
+ * ДОПИСЫВАЮТ буфер и каждый рисует со СВОЕГО смещения (base), а подписи —
+ * с точного хвоста (см. draw_box_labels). Ничья запись не задевает чужую. */
+#define VF_UI_VBUF_BYTES (8u * 1024u * 1024u)
+/* Потолок хвоста под подписи боксов: 96 тыс. вершин — 64 подписи по 15 знаков
+ * с 13-квадовым запасом на знак (64*15*13*6 = 74880) плюс подложки. */
+#define VF_BOX_LABEL_VERTS 96000u
 
 typedef struct gpu_shape {
     VkBuffer vbuf, ibuf;
@@ -132,7 +151,12 @@ struct vf_view {
     float *ui_ptr_fif[VF_FIF];  /* замапленные вершины по слотам */
     VkBuffer ui_buf;            /* буфер текущего слота (для bind) */
     float *ui_ptr;              /* то же, указатель текущего слота */
-    uint32_t ui_n;      /* вершин в буфере за этот кадр */
+    uint32_t ui_n;      /* вершин записано в буфер за этот кадр (растёт) */
+    uint32_t ui_base;   /* смещение текущего UI-прохода (его первая вершина) */
+    uint32_t ui_limit;  /* докуда проходу можно писать (граница его области) */
+    uint32_t ui_peak;   /* пик записанных вершин за кадр — для строки [ui] */
+    uint32_t ui_dropped;/* сколько квадов не влезло в область (должно быть 0) */
+    int ui_log;         /* печатать [ui] (VF_UI_LOG=1 или VF_DBG=1) */
     uint32_t ui_cap;    /* вершин максимум */
     vf_perf_row perf_rows[VF_PERF_MAX_ROWS];
     uint32_t perf_n;
@@ -1215,6 +1239,9 @@ vf_status vf_view_new(vf_view **out, vf_ctx *core, int w, int h, const char *tit
     }
     v->ui_ptr = v->ui_ptr_fif[0];
     v->ui_cap = VF_UI_VBUF_BYTES / (sizeof(float) * 6);
+    /* Строки [ui] — только по запросу (VF_UI_LOG=1) или вместе с дебаггером
+     * (VF_DBG=1): в обычном прогоне кадр не печатает ничего. */
+    v->ui_log = getenv("VF_UI_LOG") != NULL || getenv("VF_DBG") != NULL;
 
     // Порядок важен: конвейерам нужен render pass, а ему — формат swapchain.
     if (!make_depth(v)) return st(13, "depth");
@@ -1505,6 +1532,8 @@ int vf_view_poll(vf_view *v, vf_input *in) {
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             if (e.button.button == SDL_BUTTON_LEFT) in->lmb_pressed = 1;
+            /* ПКМ тоже: клик без движения снимает выбор тела (см. хост). */
+            if (e.button.button == SDL_BUTTON_RIGHT) in->rmb_pressed = 1;
             break;
         case SDL_EVENT_KEY_DOWN:
             switch (e.key.key) {
@@ -2080,6 +2109,13 @@ void vf_view_begin(vf_view *v, float r, float g, float b) {
     vkCmdSetScissor(v->cmd, 0, 1, &scissor);
     vkCmdBindDescriptorSets(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->lay_mesh, 0, 1, &v->dset, 0, NULL);
     v->recording = 1;
+    /* Вершины оверлея — заново на каждый кадр. Проходы кадра ДОПИСЫВАЮТ буфер
+     * (каждый со своей base), поэтому сброс здесь один и только здесь. */
+    v->ui_n = 0;
+    v->ui_base = 0;
+    v->ui_peak = 0;
+    v->ui_dropped = 0;
+    v->ui_limit = v->ui_cap;
 }
 
 /* Две очереди: семафоры ядра. tick — ждать перед кадром, frame — сигналить
@@ -2279,8 +2315,32 @@ void vf_view_draw_lines_rgb(vf_view *v, int32_t lines, const float *model,
 // знака — квад. Примитивов много, зато нет ни SDL_ttf, ни файлов шрифтов, и
 // оверлей работает везде, где работает окно.
 
+/* Одна строка диагностики UI — ОДНИМ write(2): C-поток кадра и Rust-поток
+ * такта пишут в один fd, и два разных stdio-буфера перемешивали байты
+ * (в логе появлялись обрезанные строки вроде «cap 34952»). */
+static void ui_logf(const char *fmt, ...) {
+    char buf[240];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1;
+        ssize_t w = write(STDOUT_FILENO, buf, len);
+        (void)w;
+    }
+}
+
 static void ui_quad(vf_view *v, float x, float y, float w, float h, const float *c) {
-    if (!v->ui_ptr || v->ui_n + 6 > v->ui_cap) return;
+    /* Граница — область ТЕКУЩЕГО прохода (ui_limit), а не конец буфера: так
+     * панель не может залезть в хвост подписей и наоборот. Не влезло —
+     * квад отбрасывается и считается (строка [ui] покажет drops > 0); мусорных
+     * вершин из-за переполнения не бывает в принципе. */
+    if (!v->ui_ptr || v->ui_n + 6 > v->ui_limit) {
+        if (v->ui_ptr) v->ui_dropped++;
+        return;
+    }
+    if (v->ui_n + 6 > v->ui_peak) v->ui_peak = v->ui_n + 6;
     float W = (float)v->extent.width, H = (float)v->extent.height;
     float x0 = 2.0f * x / W - 1.0f;
     float y0 = 2.0f * y / H - 1.0f;
@@ -2448,9 +2508,80 @@ static int ui_text_wrap(vf_view *v, float x, float y, float lh, float sc,
     return rows;
 }
 
+/* Начать UI-проход: его вершины пойдут С ТЕКУЩЕГО КОНЦА буфера, а не с нуля.
+ * Все проходы кадра (F3, F7, бейдж, подписи) живут в разных областях одного
+ * буфера, поэтому команда раннего прохода не читает вершины позднего: GPU
+ * исполняет draw'ы уже после записи всех вершин, и общий «нуль» означал бы,
+ * что панель F3 показывает то, что записал бейдж. */
+static uint32_t ui_begin(vf_view *v) {
+    v->ui_base = v->ui_n;
+    return v->ui_base;
+}
+
+/* Закрыть проход одним draw по ЕГО вершинам (firstVertex = base). */
+static void ui_finish(vf_view *v) {
+    uint32_t n = v->ui_n - v->ui_base;
+    if (!n) return;
+    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off);
+    vkCmdDraw(v->cmd, n, 1, v->ui_base, 0);
+}
+
+/* Сколько вершин займут подписи боксов на этом кадре — ТОЧНО, тем же
+ * подсчётом серий, что и ui_text. Нужен ДО отрисовки панелей: подписи идут в
+ * хвост буфера, и его начало (ui_cap - need) обязано быть выше конца головы,
+ * иначе панель и подписи подерутся за одни вершины. */
+static uint32_t ui_text_quads(const char *t) {
+    uint32_t q = 0;
+    for (; *t; t++) {
+        unsigned char ch = (unsigned char)*t;
+        if (ch < VF_FONT_FIRST || ch > VF_FONT_LAST) ch = '?';
+        const unsigned char *g = &vf_font5x7[(ch - VF_FONT_FIRST) * 5];
+        for (int col = 0; col < 5; col++) {
+            int row = 0;
+            while (row < 7) {
+                if ((g[col] >> row) & 1) {
+                    int run = 1;
+                    while (row + run < 7 && ((g[col] >> (row + run)) & 1)) run++;
+                    q++;
+                    row += run;
+                } else {
+                    row++;
+                }
+            }
+        }
+    }
+    return q;
+}
+
+/* Подпись целиком: фон-подложка + все знаки, в ВЕРШИНАХ (6 на квад). */
+static uint32_t ui_label_verts(const vf_box_label *l) {
+    return 6u * (1u + ui_text_quads(l->text));
+}
+
+/* Сколько вершин заберут подписи этого кадра и сколько подписей влезет в
+ * потолок хвоста VF_BOX_LABEL_VERTS. Больше потолка — лишние (самые дальние,
+ * хост отдаёт ближними первыми) не рисуются вовсе, а не льются в чужую
+ * область. */
+static uint32_t box_labels_need(vf_view *v, uint32_t *count) {
+    float W = (float)v->extent.width, H = (float)v->extent.height;
+    uint32_t need = 0, n = 0;
+    for (uint32_t i = 0; i < v->box_n; i++) {
+        const vf_box_label *l = &v->box_labs[i];
+        if (l->x < -24.0f || l->y < -24.0f || l->x > W + 24.0f || l->y > H + 24.0f) continue;
+        uint32_t q = ui_label_verts(l);
+        if (need + q > VF_BOX_LABEL_VERTS || need + q > v->ui_cap / 2u) break;
+        need += q;
+        n = i + 1;
+    }
+    if (count) *count = n;
+    return need;
+}
+
 static void draw_perf_overlay(vf_view *v) {
     if (!v->pipe_ui || !v->ui_ptr || !v->perf_show || !v->recording) return;
-    v->ui_n = 0;
+    ui_begin(v);
 
     const float bg[4] = {0.035f, 0.05f, 0.075f, 0.88f};
     const float title[4] = {0.78f, 0.86f, 1.0f, 1.0f};
@@ -2648,11 +2779,7 @@ static void draw_perf_overlay(vf_view *v) {
         /* Такт ещё не закрыт (мир спит или диагностику только включили) — это
          * не «нет данных», а именно «такт не приходил», и так и говорим. */
         ui_text(v, x0 + 12, yhead + lh, sc, head, "waiting for a physics tick");
-        vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
-        VkDeviceSize off0 = 0;
-        vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off0);
-        vkCmdDraw(v->cmd, v->ui_n, 1, 0, 0);
-        v->ui_n = 0;
+        ui_finish(v);
         return;
     }
     ui_text(v, x0 + 12, yhead, sc, head, "stage");
@@ -2790,11 +2917,7 @@ static void draw_perf_overlay(vf_view *v) {
         }
     }
 
-    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
-    VkDeviceSize off = 0;
-    vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off);
-    vkCmdDraw(v->cmd, v->ui_n, 1, 0, 0);
-    v->ui_n = 0;
+    ui_finish(v);
 }
 
 void vf_view_perf(vf_view *v, const vf_perf_row *rows, uint32_t n,
@@ -2940,7 +3063,7 @@ void vf_view_dbg_badge(vf_view *v, const char *text, int paused) {
 static void draw_dbg_badge(vf_view *v) {
     if (!v->dbg_badge_ok) return;
     if (!v->pipe_ui || !v->ui_ptr || !v->recording) return;
-    v->ui_n = 0;
+    ui_begin(v);
 
     const float sc = 2.0f, ch = 6.0f * sc, lh = 18.0f;
     const float bg_pause[4] = {0.72f, 0.08f, 0.10f, 0.90f};
@@ -2960,11 +3083,7 @@ static void draw_dbg_badge(vf_view *v) {
     ui_quad(v, x + w - 3.0f, y, 3.0f, h, edge);
     ui_text(v, x + 10.0f, y + 4.0f, sc, text, v->dbg_badge);
 
-    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
-    VkDeviceSize off = 0;
-    vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off);
-    vkCmdDraw(v->cmd, v->ui_n, 1, 0, 0);
-    v->ui_n = 0;
+    ui_finish(v);
 }
 
 void vf_view_dbg_line(vf_view *v, const char *line) {
@@ -2980,12 +3099,36 @@ void vf_view_dbg_line(vf_view *v, const char *line) {
 /* Панель дебаггера кадров (F7) — СВОЙ UI, к F3 отношения не имеет: рисуется
  * по флагу дебаггера (`dbg_ok`), а не по `perf_show`, своим фоном в НИЖНЕМ
  * ЛЕВОМ углу. При выключенном дебаггере хост присылает NULL — не видно ни
- * фона, ни текста. Строка переносится по пробелам, панель по ширине не
- * вылезает за экран. */
+ * фона, ни текста.
+ *
+ * ГЕОМЕТРИЯ ФИКСИРОВАНА КОНСТАНТАМИ, А НЕ ТЕКСТОМ. Раньше ширина бралась по
+ * самой длинной строке: числа (такт, мс, глубина) меняются каждый кадр —
+ * ширина «плыла», и правый/левый край фона полз по тексту. Теперь ширина и
+ * высота считаются ТОЛЬКО из размера окна и констант (колонки × шаг, число
+ * строк), поэтому два кадра с разными числами дают один и тот же
+ * прямоугольник. Текст переносится ВНУТРИ него: не влезло — "..." и конец
+ * строки. */
+#define DF_DBG_COLS 64
+#define DF_DBG_ROWS 6
+
+/* Прямоугольник F7: ТОЛЬКО из размера окна и констант. Ни текст, ни число
+ * строк не участвуют — иначе геометрия дрожала бы вместе с числами. */
+static void dbg_panel_rect(vf_view *v, float *x0, float *y0, float *w, float *h,
+                           int *cols) {
+    const float sc = 2.0f, lh = 18.0f, ch = 6.0f * sc;
+    vf_panel_geom g = vf_panel_geom_make((float)v->extent.width, (float)v->extent.height,
+                                         ch, lh, DF_DBG_COLS, DF_DBG_ROWS);
+    *x0 = g.x0;
+    *y0 = g.y0;
+    *w = g.w;
+    *h = g.h;
+    *cols = g.cols;
+}
+
 static void draw_dbg_overlay(vf_view *v) {
     if (!v->dbg_ok) return;
     if (!v->pipe_ui || !v->ui_ptr || !v->recording) return;
-    v->ui_n = 0;
+    ui_begin(v);
 
     const float sc = 2.0f, lh = 18.0f, ch = 6.0f * sc;
     const float bg[4]  = {0.02f, 0.05f, 0.04f, 0.92f};
@@ -2993,76 +3136,77 @@ static void draw_dbg_overlay(vf_view *v) {
     const float title[4] = {0.60f, 1.00f, 0.75f, 1.0f};
     const float text[4]  = {0.92f, 0.97f, 0.93f, 1.0f};
 
-    /* Перенос по пробелам: режем dbg_line на строки по DF_DBG_COLS колонок
-     * (словом в колонку не плюём — длинное слово режем посимвольно). */
-    #define DF_DBG_COLS 64
-    #define DF_DBG_ROWS 4
-    const char *row_of[DF_DBG_ROWS];
-    size_t row_len[DF_DBG_ROWS];
-    static char cut[sizeof(v->dbg_line)];
-    snprintf(cut, sizeof cut, "%.230s", v->dbg_line);
-    int nrows = 0;
-    size_t i = 0, start = 0, lastsp = 0, maxlen = 0;
-    for (;;) {
-        size_t span = i - start;
-        if (cut[i] == '\0' || span >= DF_DBG_COLS) {
-            size_t end = (cut[i] == '\0' || lastsp <= start) ? i : lastsp;
-            if (end == start) end = i;   /* одно длинное слово — резать посимвольно */
-            char save = cut[end];
-            cut[end] = '\0';
-            row_of[nrows] = &cut[start];
-            row_len[nrows] = end - start;
-            if (row_len[nrows] > maxlen) maxlen = row_len[nrows];
-            nrows++;
-            cut[end] = save;
-            if (nrows >= DF_DBG_ROWS || save == '\0' || end == start) break;
-            start = (save == ' ') ? end + 1 : end;
-            i = start;
-            lastsp = 0;
-            continue;
-        }
-        if (cut[i] == ' ') lastsp = i;
-        i++;
-    }
+    float x0, y0, w, ph;
+    int cols;
+    dbg_panel_rect(v, &x0, &y0, &w, &ph, &cols);
 
-    float w = 24.0f + (float)maxlen * ch;
-    float maxw = (float)v->extent.width - 20.0f;
-    if (w > maxw) w = maxw;
-    float ph = 2 * lh + lh * (float)nrows + 6.0f;
-    float x0 = 10.0f, y0 = (float)v->extent.height - ph - 10.0f;
+    /* Перенос по СЛОВАМ в фиксированную сетку строк. Строки — куски
+     * ИСХОДНОГО текста; буфер строк не правится, поэтому хвост одной строки
+     * не может напечататься в следующей. */
+    vf_wrap_row rows[DF_DBG_ROWS];
+    int nrows = vf_wrap_text(v->dbg_line, cols, DF_DBG_ROWS, rows);
+    int maxlen = 0;
+
+    /* Фон — ПЕРВЫМ и на всю фиксированную высоту: строки и заголовок лежат
+     * внутри него, а не поверх чужого фона. Ничего после текста в этой
+     * области не рисуется (подписи боксов идут в хвост буфера и рисуются
+     * отдельным проходом). */
     ui_quad(v, x0, y0, w, ph, bg);
     ui_quad(v, x0, y0, 3.0f, ph, edge);   /* левая кромка — «это дебаггер» */
     ui_text(v, x0 + 12, y0 + 4, sc, title, "PHYSICS DEBUG (F7)");
-    float y = y0 + 2.0f * lh;
     for (int r = 0; r < nrows; r++) {
-        ui_text(v, x0 + 12, y + 4, sc, text, row_of[r]);
-        y += lh;
+        char row[DF_DBG_COLS + 4];
+        int len = rows[r].len;
+        if (len > DF_DBG_COLS) len = DF_DBG_COLS;
+        memcpy(row, rows[r].p, (size_t)len);
+        if (rows[r].tail) {
+            memcpy(row + len, "...", 3);
+            len += 3;
+        }
+        row[len] = '\0';
+        if (len > maxlen) maxlen = len;
+        ui_text(v, x0 + 12, y0 + 2.0f * lh + lh * (float)r + 4, sc, text, row);
     }
 
-    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
-    VkDeviceSize off = 0;
-    vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off);
-    vkCmdDraw(v->cmd, v->ui_n, 1, 0, 0);
-    v->ui_n = 0;
+    /* Строка раскладки — по ней видно, что прямоугольник не зависит от чисел:
+     * два кадра с разными tick дают ОДИН И ТОТ ЖЕ `rect`. */
+    if (v->ui_log) {
+        ui_logf("[ui] F7 rect %.0f..%.0f %.0f..%.0f · строк %d · максимум %d px\n",
+                (double)x0, (double)(x0 + w), (double)y0, (double)(y0 + ph),
+                nrows, (int)(12.0f + (float)maxlen * ch));
+    }
+
+    ui_finish(v);
 }
 
 /* Подписи боксов: экранные координаты уже посчитал хост (он один знает
- * матрицу vp), окно только рисует их шрифтом 5x7. Вершины идут в ХВОСТ
- * буфера оверлея (см. VF_BOX_LABEL_VERTS) — панель F3 и подписи это два
- * разных draw-вызова из одного буфера, и общая голова означала бы, что один
- * набор вершин затирает другой ещё до исполнения команд. */
-static void draw_box_labels(vf_view *v) {
-    if (!v->box_n) return;
+ * матрицу vp), окно только рисует их шрифтом 5x7. Вершины идут в ТОЧНЫЙ
+ * ХВОСТ буфера оверлея: `base = cap - need`, где need посчитан заранее тем же
+ * счётом серий, что и отрисовка. Голова панелей ограничена `cap - need` (см.
+ * vf_view_end), поэтому подписи и панели не делят ни одной вершины — ни
+ * сейчас, ни при полном буфере: не влезло — не рисуется, а не портит чужое. */
+static uint32_t draw_box_labels(vf_view *v) {
+    if (!v->box_n) return 0;
     if (!v->pipe_ui || !v->ui_ptr || !v->recording) {
         v->box_n = 0;
-        return;
+        return 0;
     }
-    uint32_t base = v->ui_cap > VF_BOX_LABEL_VERTS + 1024u
-                        ? v->ui_cap - VF_BOX_LABEL_VERTS
-                        : 0u;
+    uint32_t count = 0;
+    uint32_t need = box_labels_need(v, &count);
+    if (!need || !count) {
+        v->box_n = 0;
+        return 0;
+    }
+    uint32_t base = v->ui_cap - need;
+    if (base < v->ui_n) {   /* голова не должна была сюда дойти — не портим */
+        v->box_n = 0;
+        return 0;
+    }
     v->ui_n = base;
+    v->ui_base = base;
+    v->ui_limit = v->ui_cap;
     const float W = (float)v->extent.width, H = (float)v->extent.height;
-    for (uint32_t i = 0; i < v->box_n; i++) {
+    for (uint32_t i = 0; i < count; i++) {
         const vf_box_label *l = &v->box_labs[i];
         /* За образом подпись не нужна; 24 px запаса — чтобы знак у самого края
          * дорисовывался, а не обрезался пополам. */
@@ -3075,15 +3219,10 @@ static void draw_box_labels(vf_view *v) {
         float c[4] = {l->r, l->g, l->b, 1.0f};
         ui_text(v, l->x, l->y, sc, c, l->text);
     }
-    uint32_t n = v->ui_n - base;
-    if (n) {
-        vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe_ui);
-        VkDeviceSize off = 0;
-        vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->ui_buf, &off);
-        vkCmdDraw(v->cmd, n, 1, base, 0);
-    }
-    v->ui_n = 0;
+    uint32_t used = v->ui_n - base;
+    ui_finish(v);
     v->box_n = 0;
+    return used;
 }
 
 /* BMP 32bpp снизу вверх — формат, который читают все: без PNG-библиотек и без
@@ -3128,14 +3267,26 @@ static int write_bmp(const char *path, uint32_t w, uint32_t h, const unsigned ch
 void vf_view_end(vf_view *v) {
     if (!v->recording) return;
     int slot = v->fif;
+    /* Подписи пишутся в ХВОСТ буфера. Сколько вершин им нужно — считаем ДО
+     * панелей: голова обязана остановиться ниже их области (и ниже на 1024
+     * вершины — зазор, чтобы [ui] честно показывал N < cap). */
+    uint32_t lab_count = 0;
+    uint32_t lab_need = v->box_n ? box_labels_need(v, &lab_count) : 0u;
+    v->ui_limit = v->ui_cap > lab_need + 1024u ? v->ui_cap - lab_need - 1024u : 0u;
     draw_perf_overlay(v);
     /* Панель дебаггера — отдельный проход по своему флагу, не часть F3. */
     draw_dbg_overlay(v);
     /* Бейдж PLAY/PAUSE — тот же UI-проход; выключенный дебаггер его не рисует. */
     draw_dbg_badge(v);
-    /* Подписи — ПОСЛЕ панели: обе стороны пишут в свои области буфера, но
-     * порядок фиксирован, чтобы панель никогда не легла поверх подписи. */
-    draw_box_labels(v);
+    /* Подписи — ПОСЛЕ панелей: своя область в хвосте буфера. */
+    uint32_t head_end = v->ui_n;
+    uint32_t lab_used = draw_box_labels(v);
+    if (v->ui_log || v->ui_dropped) {
+        ui_logf("[ui] verts %u / cap %u · head %u · labels %u · drops %u\n",
+                (unsigned)(head_end + lab_used), (unsigned)v->ui_cap,
+                (unsigned)head_end, (unsigned)lab_used, (unsigned)v->ui_dropped);
+    }
+    v->ui_n = 0;
     vkCmdEndRenderPass(v->cmd);
     /* СНИМОК: копия образа ДО показа. Render pass оставил образ в
      * PRESENT_SRC_KHR — переводим в TRANSFER_SRC и обратно: показ с чужим
