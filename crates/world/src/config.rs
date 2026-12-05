@@ -79,6 +79,11 @@ pub struct Physics {
     pub trace_max_pairs: usize,
     /// Контактов на такт в записи трейса; 0 — без лимита.
     pub trace_max_contacts: usize,
+    /// ПРОТОТИП «ЦЕНТР + МОМЕНТ»: пятно контакта пары свёрнуто в ОДНУ связь
+    /// в центре `c` с суммарным импульсом `J` и моментом от разброса `τ`
+    /// (`solve_contacts.comp`, бит 1024 `pc.hi.w`). `false` — прежний путь
+    /// по точкам, бит в бит. `manifold = points|center`, env `VF_MANIFOLD`.
+    pub manifold_center: bool,
 }
 
 impl Default for Physics {
@@ -106,6 +111,7 @@ impl Default for Physics {
             trace_ticks: 8,
             trace_max_pairs: 0,
             trace_max_contacts: 0,
+            manifold_center: false,
         }
     }
 }
@@ -333,6 +339,13 @@ fn apply_env(physics: &mut Physics, scene: &mut Scene) -> usize {
     pf!("iterations", iterations, u32);
     pf!("sleep_speed", sleep_speed, f32);
     pf!("sleep_time", sleep_time, f32);
+    /* Строковый флаг: `VF_MANIFOLD=center|points` перекрывает файл. */
+    if let Ok(v) = std::env::var("VF_MANIFOLD") {
+        if let Some(x) = manifold_flag(&v) {
+            physics.manifold_center = x;
+            n += 1;
+        }
+    }
     macro_rules! sf {
         ($key:literal, $field:ident, $ty:ty) => {
             if let Some(v) = env_num::<$ty>($key) {
@@ -426,6 +439,15 @@ fn vec3(path: &PathBuf, ln: usize, key: &str, v: &str) -> Option<[f64; 3]> {
     Some(out)
 }
 
+/// `manifold = points|center` → `bool` (center = true). Неизвестное — None.
+fn manifold_flag(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "center" | "centre" => Some(true),
+        "points" | "point" => Some(false),
+        _ => None,
+    }
+}
+
 fn apply_physics(path: &PathBuf, p: &mut Physics) -> (Option<PathBuf>, usize) {
     let Some(lines) = parse_file(path) else {
         return (None, 0);
@@ -474,6 +496,19 @@ fn apply_physics(path: &PathBuf, p: &mut Physics) -> (Option<PathBuf>, usize) {
             "trace_max_contacts" => num::<usize>(path, ln, &key, &v)
                 .map(|x| p.trace_max_contacts = x)
                 .is_some(),
+            "manifold" => match manifold_flag(&v) {
+                Some(x) => {
+                    p.manifold_center = x;
+                    true
+                }
+                None => {
+                    eprintln!(
+                        "[config] {}:{ln}: manifold = «{v}» — нужно points|center, беру встроенный дефолт",
+                        path.display()
+                    );
+                    false
+                }
+            },
             _ => {
                 eprintln!(
                     "[config] {}:{ln}: неизвестный ключ «{key}» — пропущен (physics)",
@@ -576,6 +611,12 @@ pub fn print_all() {
         ("iterations", p.iterations.to_string(), "шт", "итераций солвера на подшаг"),
         ("sleep_speed", fnum(p.sleep_speed as f64), "м/с", "масштаб порога сна"),
         ("sleep_time", fnum(p.sleep_time as f64), "с", "окно покоя"),
+        (
+            "manifold",
+            if p.manifold_center { "center" } else { "points" }.to_string(),
+            "—",
+            "пятно пары: одна связь «центр+момент» или точки (прототип)",
+        ),
     ];
     for (k, v, u, d) in ph {
         println!("  {k:<16} = {v:<10} {u:<8} # {d}");
@@ -662,6 +703,24 @@ mod tests {
         assert_eq!(s.plate_size, 1.12);
         assert!(s.plate_pos[1].is_nan(), "y плиты по умолчанию auto");
         assert_eq!((s.random_speed_min, s.random_speed_max), (16.0, 36.0));
+    }
+
+    #[test]
+    fn manifold_flag_is_points_by_default_and_parses_both() {
+        assert!(!Physics::default().manifold_center, "по умолчанию — points");
+        assert_eq!(manifold_flag("points"), Some(false));
+        assert_eq!(manifold_flag("points"), Some(false));
+        assert_eq!(manifold_flag(" CENTER "), Some(true));
+        assert_eq!(manifold_flag("bogus"), None);
+        let dir = std::env::temp_dir().join(format!("vf-conf-man-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("physics.conf");
+        std::fs::write(&f, "manifold = center\n").unwrap();
+        let mut p = Physics::default();
+        let (_, n) = apply_physics(&f, &mut p);
+        assert!(p.manifold_center);
+        assert_eq!(n, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

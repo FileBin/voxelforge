@@ -1168,6 +1168,7 @@ fn scene_plate() -> (Params, LiveBody, Vec<GpuBody>) {
         cell: sc.cell,
         restitution: ph.restitution,
         rest_static: ph.rest_static,
+        manifold_center: ph.manifold_center,
     };
 
     let mut body = LiveBody {
@@ -4740,6 +4741,9 @@ impl Live {
             cell: sc.params.cell,
             restitution: sc.params.restitution,
             rest_static: sc.params.rest_static,
+            /* Флаг прототипа — из ЖИВОГО конфига, а не из снимка: раскладку
+             * `ParamsRec` не трогаем (снимки остаются прежними). */
+            manifold_center: crate::config::physics().manifold_center,
         };
         let mut statics = crate::sim::StaticScene::default();
         for sb in &sc.statics {
