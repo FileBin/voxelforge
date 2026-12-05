@@ -651,6 +651,11 @@ enum Cmd {
     DbgSet(bool),
     /// Пробел дебаггера: конвейер встаёт/идёт между стадиями (←/→ шаг).
     DbgPause(bool),
+    /// ↑: «один такт вперёд и встать». Отдельная команда, потому что пауза
+    /// и шаг должны примениться в ПОТОКЕ такта одной транзакцией: `dbg_pause`
+    /// обнуляет `step_stage`, и запрос шага, отправленный следом из кадра,
+    /// мог прийти раньше самой паузы и быть стёртым.
+    DbgPauseStep,
     /// Остановить такт и подтвердить остановку. Пока такт стоит, он не трогает
     /// Vulkan: окно можно освобождать, не гоняя `vkDeviceWaitIdle` против его
     /// submit'а (валидатор: UNASSIGNED-Threading-MultipleThreads-Write).
@@ -941,20 +946,12 @@ fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
         '^' => {
             ctl.view_back.store(0, Ordering::Relaxed);
             ctl.view_stage.store(-1, Ordering::Relaxed);
-            if ctl.paused() {
-                /* Такт ЗАМОРОЖЕН между стадиями: `step_tick_fwd` читается
-                 * только живым конвейером, а замороженный выходит из такта
-                 * раньше (dbg_frozen). Поэтому двигаем конвейер САМИ — тем же
-                 * запросом «доиграть все стадии», что и ветка паузы в такте.
-                 * После доигровки такт публикуется и встаёт на паузе
-                 * следующего (новый такт получает ноль стадий). */
-                ctl.step_stage
-                    .fetch_add(voxelforge_world::dbg::STEP_ALL, Ordering::AcqRel);
-                println!("[dbg] ^ tick forward: play the frozen tick out, pause at the next one");
-            } else {
-                ctl.step_tick_fwd.fetch_add(1, Ordering::AcqRel);
-                println!("[dbg] ^ tick forward: finish the tick, then pause");
-            }
+            /* ОДНА команда на оба состояния: «встать и доиграть ровно один
+             * такт». Раньше вне паузы стрелка только ставила паузу (и мир
+             * просто замирал — «не мотает»), а в паузе просила доигровку
+             * отдельным запросом, который мог прийти раньше самой паузы. */
+            sim.dbg_pause_step();
+            println!("[dbg] ^ tick forward: one tick, then pause");
         }
         'v' => {
             let b = (-ctl.view_back()).max(0) as usize;
@@ -1081,6 +1078,15 @@ impl Sim {
                         }
                         Cmd::DbgPause(on) => {
                             live.dbg_pause(on);
+                        }
+                        Cmd::DbgPauseStep => {
+                            /* Один такт вперёд: встать, затем доиграть
+                             * замороженный такт целиком (публикация и
+                             * запись в кольцо — обычным хвостом). */
+                            if !live.dbg_paused() {
+                                live.dbg_pause(true);
+                            }
+                            live.dbg_step_all();
                         }
                         /* Остановка: подтверждаем и больше не трогаем Vulkan.
                          * Возвращение из замыкания уничтожает `Live` — уже
@@ -1389,6 +1395,20 @@ impl Sim {
             }
             Sim::Thread { tx, .. } => {
                 let _ = tx.send(Cmd::DbgPause(on));
+            }
+        }
+    }
+
+    /// «Один такт вперёд и встать» одной транзакцией: пауза и доигровка
+    /// замороженного такта применяются в потоке такта вместе.
+    fn dbg_pause_step(&mut self) {
+        match self {
+            Sim::Direct(l, _) => {
+                l.dbg_pause(true);
+                l.dbg_step_all();
+            }
+            Sim::Thread { tx, .. } => {
+                let _ = tx.send(Cmd::DbgPauseStep);
             }
         }
     }
