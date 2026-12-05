@@ -735,6 +735,11 @@ fn pose_hash(bodies: &[BSnap], value: u64, alpha: f32) -> u64 {
     h
 }
 
+/// `514,519` — id набора через запятую (для HUD и лога тинта).
+fn ids_join(ids: &[u64]) -> String {
+    ids.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")
+}
+
 /// Поза тела на кадр ровно так, как её считает шейдер меша. ЗАКОН ОДИН и
 /// живёт в `voxelforge_world::interp` (его же читают `view_mesh.vert`,
 /// `frame_read.comp` и оверлей дебаггера): линейная интерполяция позиции и
@@ -2233,23 +2238,44 @@ fn main() {
     let mut rmb_pressed = false;
     let mut rmb_x = 0.0f32;
     let mut rmb_y = 0.0f32;
-    /* Выбор тела мышью — ЧИСТЫЙ фильтр отрисовки: id не уходит ни в такт, ни
-     * в физику. None — показывать всё (поведение по умолчанию).
-     * VF_DBG_SEL=<id> — тот же выбор без мыши: headless-проверка фильтра
-     * (мышь в headless не кликает), физику не трогает. */
-    let mut sel_id: Option<u64> = std::env::var("VF_DBG_SEL")
+    /* НАБОР ВЫБРАННЫХ ТЕЛ — ЧИСТЫЙ фильтр отрисовки: id не уходят ни в такт,
+     * ни в физику. Пустой набор — показывать всё (поведение по умолчанию).
+     * Клик ЛКМ по телу ПЕРЕКЛЮЧАЕТ его в наборе (клик = toggle, набор
+     * накапливается), клик по пустому месту набор НЕ трогает, ПКМ — очищает.
+     * VF_DBG_SEL=<id[,id…]> — тот же набор без мыши: headless-проверка
+     * фильтра (мышь в headless не кликает), физику не трогает. */
+    let mut sel_ids: Vec<u64> = std::env::var("VF_DBG_SEL")
         .ok()
-        .and_then(|v| v.trim().parse().ok());
-    if let Some(id) = sel_id {
-        println!("[pick] sel {id} (VF_DBG_SEL)");
+        .map(|v| {
+            v.split(|c: char| c == ',' || c.is_whitespace())
+                .filter_map(|x| x.trim().parse::<u64>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    sel_ids.sort_unstable();
+    sel_ids.dedup();
+    if !sel_ids.is_empty() {
+        println!("[pick] sel {} (VF_DBG_SEL)", ids_join(&sel_ids));
     }
+    /* Тинт набора: сколько КАДРОВ меши красились (янтарный выбранный, синий
+     * сосед) и какой набор печатался последним. Строка `[dbg] tint …` — то,
+     * по чему приёмка видит числа, а не «на глаз». */
+    let mut tint_frames: u64 = 0;
+    let mut tint_logged: Vec<u64> = Vec::new();
+    /* Последний НЕПУСТОЙ набор соседей: к концу прогона тела засыпают, пар
+     * нет, и итоговая строка иначе сказала бы «neigh none» про набор, который
+     * только что красил соседей. */
+    let mut tint_neigh_seen: Vec<u64> = Vec::new();
     let mut pick_at: Option<(f32, f32)> = None;
     /* СИНТЕТИЧЕСКИЙ КЛИК ЧЕРЕЗ ВВОД (headless, где мыши нет). Подменяются те же
      * поля `VfInput`, которые заполнил бы `vf_view_poll`, — иначе проверялся бы
      * не путь события, а обход него (этим и маскировалась поломка: `pick_at`
      * ставился напрямую, а настоящий клик до выбора не доходил).
-     *   VF_PICK_AT="x,y"  — медленный клик: нажатие на 3-м кадре, отпускание на
-     *                       6-м (защёлка обязана пережить кадры);
+     *   VF_PICK_AT="x,y[;x,y…]" — медленный клик: нажатие на 3-м кадре,
+     *                        отпускание на 6-м (защёлка обязана пережить кадры);
+     *                        несколько точек через `;` — несколько кликов
+     *                        подряд (мультиселект: каждый переключает тело);
+     *   VF_PICK_SEQ="x,y;x,y" — то же явным именем;
      *   VF_CLICK_AT="x,y" — быстрый щелчок: нажатие и отпускание в ОДНОМ кадре
      *                       (случай, который теряло сравнение `prev_lmb`). */
     let parse_xy = |key: &str| -> Option<(f32, f32)> {
@@ -2257,7 +2283,21 @@ fn main() {
         let (a, b) = s.split_once(',')?;
         Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
     };
-    let pick_env: Option<(f32, f32)> = parse_xy("VF_PICK_AT");
+    /* Список кликов: `VF_PICK_SEQ` (явный) или `VF_PICK_AT` с `;`. */
+    let mut pick_clicks: Vec<(f32, f32)> = Vec::new();
+    for key in ["VF_PICK_SEQ", "VF_PICK_AT"] {
+        let Ok(s) = std::env::var(key) else { continue };
+        pick_clicks = s
+            .split(';')
+            .filter_map(|p| {
+                let (a, b) = p.split_once(',')?;
+                Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+            })
+            .collect();
+        if !pick_clicks.is_empty() {
+            break;
+        }
+    }
     let click_env: Option<(f32, f32)> = parse_xy("VF_CLICK_AT");
     /* VF_PICK_HOLD=N — сколько КАДРОВ держится синтетический клик (нажатие на
      * 3-м, отпускание на 3+N). Человеческий клик — это 100–250 мс, то есть
@@ -2268,6 +2308,9 @@ fn main() {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(3)
         .clamp(1, 240);
+    /* Шаг между кликами списка: зажать-отпустить плюс пауза, чтобы события
+     * двух кликов не наложились в одном кадре. */
+    let pick_step: u64 = pick_hold + 4;
     /* VF_PICK_SCAN="x0,y0,x1,y1,step[,кадр]" — перебор лучей по сетке
      * пикселей ОДИН раз (по умолчанию — в кадре клика, 6-м): мыши в headless
      * нет, а ответить на «попадает ли тело хоть где-то в своей проекции»
@@ -2447,15 +2490,17 @@ fn main() {
             cam.speed = save;
         }
         /* Синтетический клик: подмена полей ввода, ровно как их заполнил бы
-         * `vf_view_poll` (см. разбор полей у объявления `pick_env`). */
-        for (xy, down_at, up_at) in [
-            (pick_env.as_ref(), 3u64, 3 + pick_hold),
-            (click_env.as_ref(), 4, 4),
-        ] {
-            let Some((x, y)) = xy else { continue };
+         * `vf_view_poll` (см. разбор полей у объявления `pick_clicks`).
+         * Клики списка идут по кадрам: нажатие 3 + k·шаг, отпускание через
+         * `pick_hold`. Каждый клик проходит ПОЛНЫЙ путь события и сам решает,
+         * добавить или убрать тело (toggle). */
+        for (k, (x, y)) in pick_clicks.iter().enumerate() {
+            let down_at = 3 + k as u64 * pick_step;
+            let up_at = down_at + pick_hold;
             if frames == down_at {
                 println!(
-                    "[pick] синтетический клик: нажатие ({x},{y}) кадр {frames}, отпускание кадр {up_at}"
+                    "[pick] синтетический клик {}: нажатие ({x},{y}) кадр {frames}, отпускание кадр {up_at}",
+                    k + 1
                 );
                 input.mx = *x;
                 input.my = *y;
@@ -2471,6 +2516,15 @@ fn main() {
             /* Между кадрами кнопка зажата — так её видит опрос состояния. */
             if frames > down_at && frames < up_at {
                 input.lmb = 1;
+            }
+        }
+        if let Some((x, y)) = click_env {
+            if frames == 4 {
+                input.mx = x;
+                input.my = y;
+                input.lmb_pressed = 1;
+                input.lmb_released = 1;
+                input.lmb = 0;
             }
         }
         if input.lmb_pressed != 0 {
@@ -2504,10 +2558,9 @@ fn main() {
         }
         if input.rmb_released != 0 {
             let moved = (input.mx - rmb_x).abs() + (input.my - rmb_y).abs();
-            if rmb_pressed && moved < 6.0 {
-                if sel_id.take().is_some() {
-                    println!("[pick] выбор снят (ПКМ): показываем всё");
-                }
+            if rmb_pressed && moved < 6.0 && !sel_ids.is_empty() {
+                sel_ids.clear();
+                println!("[pick] набор очищен (ПКМ): показываем всё");
             }
         }
         /* ЗАЩЁЛКА НАЖАТИЯ ЖИВЁТ ДО ОТПУСКАНИЯ. Здесь стоял безусловный
@@ -3023,15 +3076,36 @@ fn main() {
                  * Нет снимка (нажатия не было в кадре) — текущие позы. */
                 let pick_poses = press_poses.take().unwrap_or_else(|| poses.clone());
                 let hit = voxelforge_world::dbg_view::pick_body(&pick_poses, eye, ray(mx, my));
-                sel_id = hit;
                 match hit {
-                    Some(id) => println!(
-                        "[pick] sel {id} · попадание ЛКМ ({},{} px, тел в кадре {})",
-                        mx as i32, my as i32, poses.len()
-                    ),
+                    Some(id) => {
+                        /* КЛИК = TOGGLE: по невыбранному — добавить, по уже
+                         * выбранному — убрать. Набор накапливается. */
+                        let added = match sel_ids.iter().position(|&x| x == id) {
+                            Some(pos) => {
+                                sel_ids.remove(pos);
+                                false
+                            }
+                            None => {
+                                sel_ids.push(id);
+                                sel_ids.sort_unstable();
+                                true
+                            }
+                        };
+                        println!(
+                            "[pick] sel {id} · {} ({},{} px, тел в кадре {}) · набор {} ({} тел)",
+                            if added { "добавлено ЛКМ" } else { "убрано ЛКМ" },
+                            mx as i32,
+                            my as i32,
+                            poses.len(),
+                            ids_join(&sel_ids),
+                            sel_ids.len()
+                        );
+                    }
                     None => println!(
-                        "[pick] мимо ({},{} px): выбор снят, показываем всё",
-                        mx as i32, my as i32
+                        "[pick] мимо ({},{} px): набор не меняется ({} тел)",
+                        mx as i32,
+                        my as i32,
+                        sel_ids.len()
                     ),
                 }
             }
@@ -3067,6 +3141,20 @@ fn main() {
             }
             march = Some((gate, out.mesh_gen));
         }
+        /* СОСЕДИ НАБОРА — СИНИМ ТИНТОМ МЕША (тот же путь, что янтарный тинт
+         * выбранного: `view_mesh.frag` берёт `base = tint.rgb`). Источник —
+         * последняя запись такта (пары ∪ контакты), сами выбранные исключены.
+         * Рамок у соседей НЕТ: счётчик `boxes` оверлея от выбора не растёт. */
+        let mut tint_neigh: Vec<u64> = Vec::new();
+        if !sel_ids.is_empty() {
+            if let Some(dsh) = sim.dbg_handle() {
+                tint_neigh = dsh.neighbors(&sel_ids);
+            }
+        }
+        if !tint_neigh.is_empty() {
+            tint_neigh_seen = tint_neigh.clone();
+        }
+        let mut tinted_any = false;
         unsafe {
             vf_view_camera(view, vp.as_ptr(), [eye[0], eye[1], eye[2], near].as_ptr(), near, far);
             vf_view_begin(view, 0.055, 0.07, 0.10);
@@ -3094,10 +3182,17 @@ fn main() {
                 /* ВЫБОР ВИДЕН ВСЕГДА. Подсветка не имеет права жить только в
                  * дебаггере: иначе ЛКМ менял внутреннее состояние, на экране не
                  * менялось ничего, и это читалось как «тела не выбираются».
-                 * Фильтр пар/контактов и OBB-рамка остаются за F7 (см. ниже) —
-                 * здесь только цвет тела. */
-                if sel_id == Some(b.id) {
-                    tint = [1.0, 0.86, 0.32, 1.0];
+                 * САМО ТЕЛО красится тинтом (а не рамкой): выбранное — янтарным,
+                 * его соседи по парам/контактам — синим. Фильтр пар/контактов и
+                 * OBB-рамка выбранного остаются за F7 (см. ниже). */
+                if sel_ids.contains(&b.id) {
+                    let c = voxelforge_world::dbg_view::SELECTED_TINT;
+                    tint = [c[0], c[1], c[2], 1.0];
+                    tinted_any = true;
+                } else if tint_neigh.contains(&b.id) {
+                    let c = voxelforge_world::dbg_view::NEIGHBOR_TINT;
+                    tint = [c[0], c[1], c[2], 1.0];
+                    tinted_any = true;
                 }
                 /* Меш: позу и сглаживание считает шейдер из буфера тел, а
                  * буферы берём из СНИМКА ЭТОГО КАДРА для опубликованного банка
@@ -3136,6 +3231,27 @@ fn main() {
                     let m = model_matrix(rpos, rquat);
                     vf_view_draw_lines(view, line_id, m.as_ptr(), [0.35, 0.42, 0.5, 0.0].as_ptr());
                 }
+            }
+            /* Кадр, в котором набор реально красил меши, — в счётчик строки
+             * `[dbg] tint …`. Печать — на СМЕНУ набора: каждый кадр печатать
+             * нельзя (в движущейся сцене соседи меняются постоянно). */
+            if tinted_any {
+                tint_frames += 1;
+            }
+            if tint_logged != sel_ids {
+                println!(
+                    "[dbg] tint sel {} amber · neigh {} blue · frames {}",
+                    ids_join(&sel_ids),
+                    if tint_neigh.is_empty() {
+                        "none".to_string()
+                    } else {
+                        ids_join(&tint_neigh)
+                    },
+                    tint_frames
+                );
+                tint_logged = sel_ids.clone();
+                tint_frames = 0;
+                tint_neigh_seen = tint_neigh.clone();
             }
             /* ── F3+B: габаритные боксы тел и подписи ──────────────────────
              * Боксы рисуются ПОСЛЕ сцены и БЕЗ проверки глубины: габарит
@@ -3273,15 +3389,16 @@ fn main() {
                             /* Стадию показываем ТОЛЬКО на паузе: вне её кадр
                              * обязан идти за мешем, а не замерзать на записи. */
                             let stage = if paused { d.ctl.view_stage() } else { -1 };
-                            let dl = draw_record_sel(&t, prev.as_ref(), alpha_view, lset, stage, sel_id);
+                            let dl = draw_record_sel(&t, prev.as_ref(), alpha_view, lset, stage, &sel_ids);
                             let st = if stage >= 0 && (stage as usize) < t.stages.len() {
                                 Some(stage as usize)
                             } else {
                                 None
                             };
-                            (dl, Some(t.tick), st)
+                            let f = voxelforge_world::dbg_view::filter_counts(&t, &sel_ids);
+                            (dl, Some(t.tick), st, f)
                         });
-                        if let Some((mut dl, tick_no, stage_no)) = built {
+                        if let Some((mut dl, tick_no, stage_no, filt)) = built {
                             /* Эталонная линия контроля отрисовки (VF_DBG_REF). */
                             if dbg_ref
                                 && dl.n < voxelforge_world::dbg_view::MAX_LINES
@@ -3299,7 +3416,7 @@ fn main() {
                              * бокса — разные вещи; по сумме не видно, ПОЧЕМУ
                              * боксов на экране меньше, чем пар. */
                             println!(
-                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {}) alpha {:.3} | badge {} {} | sel {}",
+                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {}) alpha {:.3} | badge {} {} | sel {} | filter {}",
                                 dl.n,
                                 dl.boxes,
                                 dl.distinct_centers(0.01),
@@ -3315,7 +3432,15 @@ fn main() {
                                 alpha_view,
                                 if d.ctl.paused() { "PAUSE" } else { "PLAY" },
                                 d.last().map(|t| t.tick).unwrap_or(0),
-                                sel_id.map(|v| v.to_string()).unwrap_or_else(|| "-".into())
+                                if sel_ids.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    format!("{} ({})", ids_join(&sel_ids), sel_ids.len())
+                                },
+                                match filt {
+                                    Some((kp, tp, kc, tc)) => format!("pairs {kp}/{tp} contacts {kc}/{tc}"),
+                                    None => "none".to_string(),
+                                }
                             );
                             if dbg_rgb_id < 0 {
                                 /* Форма один раз с потолком ёмкости; дальше
@@ -3664,6 +3789,29 @@ fn main() {
             t0 = std::time::Instant::now();
             frames = 0;
         }
+    }
+
+    /* ИТОГ ТИНТА НАБОРА одним числом: `sel … amber · neigh … blue · frames N`.
+     * Строка — про кадры, в которых меши реально красились; соседи считаны по
+     * последней записи такта (нужен VF_DBG=1 — кольцо пишется дебаггером). */
+    if !sel_ids.is_empty() || tint_frames > 0 {
+        let mut fin_neigh: Vec<u64> = tint_neigh_seen.clone();
+        if let Some(dsh) = sim.dbg_handle() {
+            let now = dsh.neighbors(&sel_ids);
+            if !now.is_empty() {
+                fin_neigh = now;
+            }
+        }
+        println!(
+            "[dbg] tint sel {} amber · neigh {} blue · frames {}",
+            ids_join(&sel_ids),
+            if fin_neigh.is_empty() {
+                "none".to_string()
+            } else {
+                ids_join(&fin_neigh)
+            },
+            tint_frames
+        );
     }
 
     if dbg_steps {

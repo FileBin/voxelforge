@@ -207,6 +207,19 @@ impl DbgShared {
         self.ring.lock().unwrap().back().cloned()
     }
 
+    /// Соседи набора по ПОСЛЕДНЕЙ записи: id тел по парам ∪ контактам, кроме
+    /// самих выбранных. Такт целиком НЕ копируется — читается под замком
+    /// кольца; нужен синему тинту мешей кадра (`dbg_view::neighbors_by_id`).
+    pub fn neighbors(&self, sel: &[u64]) -> Vec<u64> {
+        if sel.is_empty() {
+            return Vec::new();
+        }
+        let r = self.ring.lock().unwrap();
+        r.back()
+            .map(|t| crate::dbg_view::neighbors_by_id(t, sel))
+            .unwrap_or_default()
+    }
+
     pub fn len(&self) -> usize {
         self.ring.lock().unwrap().len()
     }
