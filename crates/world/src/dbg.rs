@@ -51,6 +51,12 @@ pub struct TraceTick {
     pub tick_ms: f32,
     pub substeps: u32,
     pub iterations: u32,
+    /// Номер ПУБЛИКАЦИИ, в банк которой лёг этот такт (`GpuSim::tick_bank.0`).
+    /// По нему кадр находит пару «прошлый такт → этот» в ТОМ ЖЕ банке: метка
+    /// публикации растёт ровно на 1, а номер такта — нет (замороженный такт
+    /// номера не двигает, а спавн/CCD добавляют submit'ы). Без этой связи
+    /// оверлей показывал свой такт, а меш — соседний, и объекты «дёргались».
+    pub pub_label: u64,
     pub poses: Vec<DbgPose>,
     /// Pairs of the LAST substep (spec: the pair list lives one substep).
     pub pairs: Vec<[u32; 2]>,
@@ -216,7 +222,43 @@ impl DbgShared {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Пара тактов, которую КАДР сейчас рисует: `(prev, cur)`.
+    ///
+    /// `cur` — такт N, `prev` — такт N−1. Оба взяты так, что кадр
+    /// интерполирует между ДВУМЯ ПОЛНЫМИ тактами одного банка: в двух
+    /// очередях — по метке публикации (`pub_label`, она растёт на 1 на
+    /// публикацию), в одной — по порядку кольца (там банка нет, кадр читает
+    /// буфер физики).
+    ///
+    /// Зачем: пока оверлей рисовал последний записанный такт как есть, а меш —
+    /// пару из банка, между кадрами они стояли в РАЗНЫХ тактах, и объекты
+    /// «дёргались вперёд-назад». Теперь оба конца пары — записи кольца, и
+    /// поза оверлея считается тем же `interp::pose_between`.
+    pub fn pair_for_frame(&self, pub_label: u64) -> Option<(TraceTick, TraceTick)> {
+        let r = self.ring.lock().unwrap();
+        if r.len() < 2 {
+            return None;
+        }
+        let cur = if pub_label != 0 {
+            // Метка публикации такта N; предыдущая публикация — N−1.
+            // Ищем метку `pub_label`; нет её (кольцо коротко / метка
+            // вытеснена) — падаем на порядок кольца.
+            r.iter().position(|t| t.pub_label == pub_label)
+                .or_else(|| r.iter().position(|t| t.pub_label == pub_label.saturating_sub(1)))
+        } else {
+            None
+        };
+        let i = cur.unwrap_or(r.len() - 1);
+        let i = i.max(1);
+        Some((r[i - 1].clone(), r[i].clone()))
+    }
 }
+
+/// Сколько стадий запрашивает `↑`/`→`, когда такт заморожен: «доиграй всё».
+/// Одно число на клавишу (`dbg_key`) и на такт — иначе запрос `↑` и запрос
+/// шага стадией разошлись бы по величине и по смыслу.
+pub const STEP_ALL: i32 = 100_000;
 
 /// Разложение записи пары на слота: шейдеры пишут `uvec2` как
 /// `(slot << PART_BITS) | номер части` (`shaders/common.glsl`, `part_pack`).
@@ -329,6 +371,29 @@ mod tests {
             assert_eq!(bits, PART_BITS, "PART_BITS Rust ≠ GLSL");
             assert_eq!(whole, PART_WHOLE, "PART_WHOLE Rust ≠ GLSL");
         }
+    }
+
+    #[test]
+    fn frame_pair_is_two_consecutive_publications_of_one_bank() {
+        let d = DbgShared::new(8, 0, 0);
+        for i in 1..=5u64 {
+            let mut t = tick(i);
+            t.pub_label = i + 10; // публикации идут +1, номер такта тоже
+            d.push(t);
+        }
+        // Кадр ждёт метку публикации 13 → это такт 3, пара (2,3).
+        let (prev, cur) = d.pair_for_frame(13).unwrap();
+        assert_eq!((prev.tick, cur.tick), (2, 3));
+        // Метки нет (одна очередь: pub_label == 0) — последние два такта кольца.
+        let (p2, c2) = d.pair_for_frame(0).unwrap();
+        assert_eq!((p2.tick, c2.tick), (4, 5));
+        // Одна запись — пары нет: интерполировать не между чем.
+        let single = DbgShared::new(8, 0, 0);
+        single.push(tick(1));
+        assert!(single.pair_for_frame(0).is_none());
+        // Метка вытеснена кольцом — не паникуем, берём свежие два такта.
+        let (p3, c3) = d.pair_for_frame(999).unwrap();
+        assert_eq!((p3.tick, c3.tick), (4, 5));
     }
 
     #[test]

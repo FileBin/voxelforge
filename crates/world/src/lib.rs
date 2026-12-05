@@ -24,6 +24,7 @@ pub mod collide;
 pub mod config;
 pub mod dbg;
 pub mod dbg_view;
+pub mod interp;
 pub mod live;
 pub mod loadlog;
 pub mod memlog;

@@ -1,5 +1,6 @@
 #version 450
 #include "common.glsl"
+#include "interp.glsl"
 
 /* Кадровый проход без окна: то, что делает вершинный шейдер окна, но
  * результатом в буфер.
@@ -24,8 +25,8 @@ void main() {
      * или меньше (и сон: Δp == 0) показывается целиком текущей позой, без
      * промежуточного mix. Иначе замеры расходились бы с тем, что рисует окно. */
     vec3 dpc = b[i].pos_r.xyz - b[i].prev_pos_r.xyz;
-    vec4 p = dot(dpc, dpc) <= 0.5e-3 * 0.5e-3 ? b[i].pos_r
-                                             : mix(b[i].prev_pos_r, b[i].pos_r, alpha);
+    vec4 p = dot(dpc, dpc) <= VF_PIN_D2 ? b[i].pos_r
+                                        : mix(b[i].prev_pos_r, b[i].pos_r, alpha);
     out_pos[i * 2u + 0u] = p;
     out_pos[i * 2u + 1u] = b[i].quat;
 }

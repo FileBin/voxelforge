@@ -5306,11 +5306,21 @@ impl GpuSim {
             self.dbg_frozen_now = false;
         }
         if self.dbg_done > 0 && self.dbg_n_all != n_all && gated {
-            /* Геометрия перестроилась под паузой — список шагов другой,
-             * шаг с прежнего индекса продолжаться не может. Хост увидит
-             * это по unfreeze. */
-            self.dbg_frozen_now = true;
-            return;
+            /* Геометрия перестроилась под паузой — список шагов другой, шаг с
+             * прежнего индекса продолжаться не может. Раньше здесь стоял
+             * `return` с `dbg_frozen = true`: счётчик `dbg_done` оставался
+             * больше нуля, список не совпадал НИКОГДА, и запрос `↑` (`→`) не
+             * читался вовсе — такт замирал навсегда. Начинаем список заново с
+             * нулевой стадии и снимки старых индексов выбрасываем, чтобы шаг
+             * стадией не показывал чужую. */
+            self.dbg_done = 0;
+            self.dbg_n_all = 0;
+            if let Some(s) = self.dbg_shared.as_ref() {
+                if let Ok(mut v) = s.stages.lock() {
+                    v.clear();
+                }
+                s.ctl.set_cur(0);
+            }
         }
         let run_to = if gated {
             let req = self.dbg_shared.as_ref().unwrap().ctl.take_step_stage().max(0) as usize;

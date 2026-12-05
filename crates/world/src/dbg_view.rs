@@ -698,6 +698,82 @@ pub fn draw_stage_with(
     out
 }
 
+/// Позы пары «прошлый такт → этот», посчитанные ОДНИМ законом кадра
+/// (`interp::pose_between`/`quat_between`). Слот ищется по номеру: тела в
+/// кольце лежат по слотам, и порядок между тактами сохраняется, но полагаться
+/// на него нельзя (тело могло исчезнуть).
+pub fn interp_poses(prev: Option<&TraceTick>, cur: &TraceTick, alpha: f32) -> Vec<DbgPose> {
+    cur.poses
+        .iter()
+        .map(|c| {
+            let p = prev.and_then(|t| pose_by_slot(&t.poses, c.slot));
+            let mut out = *c;
+            if let Some(p) = p {
+                out.pos = crate::interp::pose_between_f32(p.pos, c.pos, alpha);
+                out.quat = crate::interp::quat_between_f32(p.quat, c.quat, alpha);
+            }
+            out
+        })
+        .collect()
+}
+
+/// Показать такт кольца ТАК ЖЕ, как кадр показывает меши: позы — между двумя
+/// полными тактами одного банка, `alpha` — тот же, что ушёл в шейдер мешей.
+///
+/// Раньше оверлей брал позы записанного такта КАК ЕСТЬ, а меш — пару из банка
+/// с интерполяцией: между кадрами оверлей стоял в одном такте, тела — в
+/// другом, и объекты «дёргались вперёд-назад» тем сильнее, чем быстрее тело.
+pub fn draw_tick_interp(
+    cur: &TraceTick,
+    prev: Option<&TraceTick>,
+    alpha: f32,
+    layer_set: u32,
+) -> DbgLines {
+    let mut t = cur.clone();
+    t.poses = interp_poses(prev, cur, alpha);
+    let mut d = draw_tick(&t, layer_set);
+    if alpha < 0.999 && prev.is_some() {
+        d.hud.push_str(&format!(" alpha {alpha:.2}"));
+    }
+    d
+}
+
+/// Что кадр рисует В ПАУЗЕ. Основной путь — снимок выбранной стадии; но
+/// снимков может ещё НЕ БЫТЬ (пауза встала до первого шага стадией — так и
+/// бывает: `P` очищает список), и тогда кадр обязан показать ПОСЛЕДНИЙ ПОЛНЫЙ
+/// такт из кольца. Раньше в этой ветке возвращалось `None`, и оверлей
+/// ИСЧЕЗАЛ ЦЕЛИКОМ: снаружи это «на паузе пропали пары».
+pub fn draw_paused(
+    stages: &[StageSnap],
+    view_stage: i64,
+    pair: Option<(&TraceTick, &TraceTick)>,
+    layer_set: u32,
+    alpha: f32,
+) -> Option<DbgLines> {
+    if !stages.is_empty() {
+        let idx = if view_stage < 0 {
+            stages.len() - 1
+        } else {
+            (view_stage as usize).min(stages.len() - 1)
+        };
+        let s = &stages[idx];
+        let last = pair.map(|(_, cur)| cur);
+        let anchors: Vec<DbgPose> = last.map(|t| t.poses.clone()).unwrap_or_default();
+        let mut d = draw_stage_with(s, &anchors, layer_set, last);
+        if alpha < 0.999 {
+            d.hud.push_str(&format!(" alpha {alpha:.2}"));
+        }
+        return Some(d);
+    }
+    let (prev, cur) = pair?;
+    let mut d = draw_tick_interp(cur, Some(prev), alpha, layer_set);
+    d.hud.push_str(&format!(
+        " | pause: no stage recorded yet, showing the last full tick {}",
+        cur.tick
+    ));
+    Some(d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,5 +1035,91 @@ mod tests {
         let v = rot(q, [1.0, 0.0, 0.0]);
         let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         assert!((l - 1.0).abs() < 0.05);
+    }
+
+    // ── ПАУЗА БЕЗ ЗАПИСАННЫХ СТАДИЙ ────────────────────────────────────
+    //
+    // Жалоба владельца: «на паузе (P) пропадает оверлей пар — было видно,
+    // стало пусто». Причина: кадр в паузе рисовал ТОЛЬКО снимок стадии, а
+    // `P` список снимков очищает и до первого шага стадией он пуст — тогда
+    // кадр возвращал None и не рисовал НИЧЕГО.
+    #[test]
+    fn pause_without_a_recorded_stage_draws_the_last_full_tick() {
+        let cur = sample_tick(); // такт 7, две позы, одна пара
+        let mut prev = sample_tick();
+        prev.tick = 6;
+        let d = draw_paused(&[], -1, Some((&prev, &cur)), 1, 1.0)
+            .expect("пауза без стадий обязана нарисовать последний такт");
+        assert_eq!(d.boxes, 2, "у пары два конца — два бокса");
+        assert!(d.n >= 25, "линия пары + два каркаса: {} линий", d.n);
+        assert_eq!(d.arrows, 0, "набор «пары» стрелок не рисует");
+        assert!(d.hud.contains("tick 7"), "HUD не назвал показанный такт: {}", d.hud);
+        // Слой не сброшен: пауза не «гасит подсветку».
+        assert!(d.n > 0);
+    }
+
+    #[test]
+    fn pause_without_stages_and_without_a_ring_draws_nothing_instead_of_panicking() {
+        // Такта ещё нет вовсе (первый же кадр) — пусто, но без паники:
+        // кадр просто не рисует слой.
+        assert!(draw_paused(&[], -1, None, 0, 1.0).is_none());
+    }
+
+    #[test]
+    fn paused_stage_still_wins_over_the_ring_tick() {
+        let cur = sample_tick();
+        let snap = StageSnap {
+            stage: 4,
+            name: "sdf_pairs",
+            layer: 3,
+            poses: vec![pose(0, 0.0), pose(1, 2.0)],
+            pairs: vec![[0, 1]],
+            ..Default::default()
+        };
+        let d = draw_paused(&[snap], -1, Some((&cur, &cur)), 1, 1.0).unwrap();
+        assert!(d.hud.contains("stage 4"), "в паузе показан не снимок стадии: {}", d.hud);
+    }
+
+    // ── ОДИН ЗАКОН: оверлей = меш ──────────────────────────────────────
+    //
+    // Оверлей брал позы записанного такта как есть, а меш — пару из банка с
+    // alpha. Между кадрами они стояли в РАЗНЫХ позах: «объекты дёргаются».
+    #[test]
+    fn overlay_pose_is_exactly_the_mesh_pose_of_the_same_pair() {
+        let mut prev = sample_tick();
+        prev.tick = 6;
+        prev.poses[0] = pose(0, 0.0);
+        let mut cur = sample_tick();
+        cur.poses[0] = pose(0, 1.0);
+        for k in 0..=10 {
+            let a = k as f32 / 10.0;
+            let got = interp_poses(Some(&prev), &cur, a)[0].pos;
+            let want = crate::interp::pose_between([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], a);
+            assert!(
+                (got[0] as f64 - want[0]).abs() < 1e-6,
+                "alpha {a}: оверлей {} ≠ меш {}",
+                got[0],
+                want[0]
+            );
+        }
+    }
+
+    #[test]
+    fn a_resting_body_keeps_its_y_on_the_overlay_at_any_alpha() {
+        // Пара покоящегося тела: 0.1 мм за такт — меньше порога покоя.
+        let mut prev = sample_tick();
+        let mut cur = sample_tick();
+        prev.poses[1].pos = [1.0, 0.5, 0.0];
+        cur.poses[1].pos = [1.0001, 0.5001, 0.0];
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for k in 0..=100 {
+            let a = k as f32 / 100.0;
+            let y = interp_poses(Some(&prev), &cur, a)[1].pos[1];
+            lo = lo.min(y);
+            hi = hi.max(y);
+        }
+        let range_mm = (hi - lo) * 1000.0;
+        assert!(range_mm < 1e-6, "размах y оверлея {range_mm} мм (ждали 0.000)");
     }
 }

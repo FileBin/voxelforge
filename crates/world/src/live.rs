@@ -1938,19 +1938,16 @@ impl Live {
             }
             t.elapsed().as_secs_f32() * 1000.0
         };
-        /* Дебаггер кадров, ↑ (такт вперёд): сыграть такт целиком и встать
-         * на паузе следующего. Если пауза уже стоит — запросить ВСЕ
-         * оставшиеся стадии: замороженный такт доиграется (публикация,
-         * запись в кольцо — обычным хвостом) и следующий встанет на
-         * старте. Если конвейер идёт — встать на паузу сейчас: текущий
-         * такт уже отправлен целиком и доиграется сам. Выключенный
-         * дебаггер — одна проверка атомика. */
-        if self.dbg.ctl.on() && self.dbg.ctl.take_step_tick() > 0 {
-            if self.dbg.ctl.paused() {
-                self.dbg.ctl.step_stage.fetch_add(100_000, std::sync::atomic::Ordering::AcqRel);
-            } else {
-                self.gpu.dbg_pause(true);
-            }
+        /* Дебаггер кадров, ↑ (такт вперёд). ЗАМОРОЖЕННЫЙ такт этот сигнал не
+         * читает вовсе: `step()` возвращается на `dbg_frozen()` раньше этой
+         * точки, а сам `take_step_tick` стоял ЗДЕСЬ, то есть ниже раннего
+         * выхода — владелец жаловался «^ печатает, а мир не двигается».
+         * Поэтому в паузе клавиша двигает конвейер сама (`dbg_key`, тот же
+         * `step_stage += STEP_ALL`, что и ветка `paused` когда-то), а здесь
+         * остаётся ТОЛЬКО случай «дебаггер идёт»: такт уже отправлен целиком,
+         * поэтому ставим паузу — следующий такт встанет на своём старте. */
+        if self.dbg.ctl.on() && !self.dbg.ctl.paused() && self.dbg.ctl.take_step_tick() > 0 {
+            self.gpu.dbg_pause(true);
         }
         /* Пауза дебаггера по стадиям: такт заморожен посередине. Номер
          * такта не двигаем, поз/статистик не читаем, такт в кольцо не
@@ -2384,6 +2381,10 @@ impl Live {
     fn record_trace_tick(&mut self) {
         use crate::dbg::{DbgContact, DbgPose, TraceTick};
         let snap = self.gpu.read_bodies();
+        /* Тот же снимок — в CPU-зеркало: кадру нужна ПАРА «конец прошлого
+         * такта → конец этого», а не дважды устаревшее зеркало (иначе поза
+         * боксов/подписей идёт ступеньками раз в `CULL_PERIOD` тактов). */
+        self.sync_from(&snap);
         let dep = self.gpu.read_dep_shift();
         let cnt = self.gpu.read_sdf_dbg_counters();
         let pairs = self.gpu.read_sdf_pairs_dbg(self.dbg.trace_max_pairs);
@@ -2482,6 +2483,11 @@ impl Live {
             tick_ms: self.tick_wall_ms,
             substeps: self.substeps,
             iterations: self.iterations,
+            /* Метка ПУБЛИКАЦИИ этого такта: по ней кадр находит пару
+             * «прошлый публикованный такт → этот» в ТОМ ЖЕ банке. Номер
+             * такта для этого не годится: замороженный такт номера не
+             * двигает, а спавн и CCD добавляют в поток свои submit'ы. */
+            pub_label: self.gpu.tick_bank.0,
             poses,
             pairs,
             pairs_empty: cnt[3],
@@ -3421,6 +3427,18 @@ impl Live {
     /// не читает.
     fn sync_all(&mut self) {
         let snap = self.gpu.read_bodies();
+        self.sync_from(&snap);
+    }
+
+    /// Записать снимок устройства в CPU-зеркало и в позы тел. Отдельно от
+    /// `sync_all`, потому что дебаггер УЖЕ читает этот снимок в такте
+    /// (`record_trace_tick`): второй readback не нужен, а зеркало обязано
+    /// быть свежим — иначе кадр берёт пару `prev/pos` из УСТАРЕВШЕГО зеркала,
+    /// у неё `prev == pos` (правило покоя думает «стоит»), и поза боксов/
+    /// подписей прыгает раз в `CULL_PERIOD` тактов на накопленный путь
+    /// (замер: 5.4 мм за 100 кадров у покоящегося тела с включённым
+    /// дебаггером — ровно «объекты дёргаются»).
+    fn sync_from(&mut self, snap: &[crate::sim::GpuBody]) {
         let n = self.mirror.len().min(snap.len());
         self.mirror[..n].copy_from_slice(&snap[..n]);
         let m = self.bodies.len().min(snap.len());

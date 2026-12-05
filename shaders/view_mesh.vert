@@ -35,11 +35,11 @@ layout(location = 1) out vec3 vW;
  * там и дёргаются). Страйд обязан следовать за `Body` в common.glsl. */
 const int STRIDE = 11;
 
-/* Квадрат 0.5 мм и 1e-6 по 1-|dot(q_prev,q_cur)|: пороги правила покоя.
- * Совпадают с frame_read.comp и с CPU frame_pose() — глаз, боксы и замеры
- * видят одну и ту же позу. */
-const float VF_PIN_D2 = 0.5e-3 * 0.5e-3;
-const float VF_PIN_QD = 1e-6;
+/* Квадрат 0.5 мм и 1e-6 по 1-|dot(q_prev,q_cur)|: пороги правила покоя —
+ * из ОДНОГО файла `interp.glsl` (его же читает `frame_read.comp`, а числа
+ * сверяет тест `interp_law_matches_shader`). Глаз, боксы и замеры видят
+ * одну и ту же позу. */
+#include "interp.glsl"
 
 vec3 qrot(vec4 q, vec3 v) {
     vec3 u = q.yzw;

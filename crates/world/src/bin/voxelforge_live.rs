@@ -344,29 +344,6 @@ impl Fly {
     }
 }
 
-/// Интерполяция кватернионов (по короткой дуге) для сглаживания кадров.
-fn slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
-    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-    let b = if dot < 0.0 { [-b[0], -b[1], -b[2], -b[3]] } else { b };
-    let d = dot.abs().min(1.0);
-    let (sa, sb) = if d > 0.9995 {
-        (1.0 - t, t)
-    } else {
-        let th = d.acos();
-        let s = th.sin();
-        (((1.0 - t) * th).sin() / s, (t * th).sin() / s)
-    };
-    let q = [
-        a[0] * sa + b[0] * sb,
-        a[1] * sa + b[1] * sb,
-        a[2] * sa + b[2] * sb,
-        a[3] * sa + b[3] * sb,
-    ];
-    let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
-}
-
-
 // ───────────────────────── фоновая физика ─────────────────────────
 //
 // Симуляция живёт в своём потоке и публикует снимки, а главный поток только
@@ -788,33 +765,17 @@ fn pose_hash(bodies: &[BSnap], value: u64, alpha: f32) -> u64 {
     h
 }
 
-/// Поза тела на кадр ровно так, как её считает шейдер меша: линейная
-/// интерполяция позиции и slerp кватерниона между прошлым и текущим тактом.
-/// Бокс и подпись берут ТУ ЖЕ позу, иначе на быстром теле они отставали бы
-/// от меша на такт и «плавали».
+/// Поза тела на кадр ровно так, как её считает шейдер меша. ЗАКОН ОДИН и
+/// живёт в `voxelforge_world::interp` (его же читают `view_mesh.vert`,
+/// `frame_read.comp` и оверлей дебаггера): линейная интерполяция позиции и
+/// nlerp кватерниона с правилом покоя. Своей копии здесь быть не должно —
+/// копия уже расходилась (slerp без порога покоя) и один такт рисовался
+/// по-разному: меш гладко, бокс с подписью — своей формулой.
 fn frame_pose(b: &BSnap, alpha: f32) -> ([f64; 3], [f64; 4]) {
-    /* Правило покоя — то же, что в view_mesh.vert: сдвиг за такт в полмиллиметра
-     * или меньше показывается текущей позой целиком. Смешивать почти равные
-     * позы соседних тактов — значит рисовать покоящемуся телу «бег вперёд». */
-    let dp2 = (b.pos[0] - b.prev[0]).powi(2)
-        + (b.pos[1] - b.prev[1]).powi(2)
-        + (b.pos[2] - b.prev[2]).powi(2);
-    if dp2 <= (0.5e-3f64).powi(2) {
-        return (b.pos, b.quat);
-    }
-    if alpha < 0.999 {
-        let a = alpha as f64;
-        (
-            [
-                b.prev[0] + (b.pos[0] - b.prev[0]) * a,
-                b.prev[1] + (b.pos[1] - b.prev[1]) * a,
-                b.prev[2] + (b.pos[2] - b.prev[2]) * a,
-            ],
-            slerp(b.prevq, b.quat, a),
-        )
-    } else {
-        (b.pos, b.quat)
-    }
+    (
+        voxelforge_world::interp::pose_between(b.prev, b.pos, alpha),
+        voxelforge_world::interp::quat_between(b.prevq, b.quat, alpha),
+    )
 }
 
 /// Печать и строка F3 для снимка сцены: путь, тела, теты. Ошибка — тоже в
@@ -980,8 +941,20 @@ fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
         '^' => {
             ctl.view_back.store(0, Ordering::Relaxed);
             ctl.view_stage.store(-1, Ordering::Relaxed);
-            ctl.step_tick_fwd.fetch_add(1, Ordering::AcqRel);
-            println!("[dbg] ^ tick forward: finish the tick, then pause");
+            if ctl.paused() {
+                /* Такт ЗАМОРОЖЕН между стадиями: `step_tick_fwd` читается
+                 * только живым конвейером, а замороженный выходит из такта
+                 * раньше (dbg_frozen). Поэтому двигаем конвейер САМИ — тем же
+                 * запросом «доиграть все стадии», что и ветка паузы в такте.
+                 * После доигровки такт публикуется и встаёт на паузе
+                 * следующего (новый такт получает ноль стадий). */
+                ctl.step_stage
+                    .fetch_add(voxelforge_world::dbg::STEP_ALL, Ordering::AcqRel);
+                println!("[dbg] ^ tick forward: play the frozen tick out, pause at the next one");
+            } else {
+                ctl.step_tick_fwd.fetch_add(1, Ordering::AcqRel);
+                println!("[dbg] ^ tick forward: finish the tick, then pause");
+            }
         }
         'v' => {
             let b = (-ctl.view_back()).max(0) as usize;
@@ -2848,19 +2821,9 @@ fn main() {
                 }
                 if lines_on && line_id >= 0 {
                     /* Каркас тетраэдров — отладка: ему по-прежнему нужна
-                     * матрица, её считаем на CPU из того же снимка. */
-                    let (rpos, rquat) = if out.alpha < 0.999 {
-                        (
-                            [
-                                b.prev[0] + (b.pos[0] - b.prev[0]) * out.alpha as f64,
-                                b.prev[1] + (b.pos[1] - b.prev[1]) * out.alpha as f64,
-                                b.prev[2] + (b.pos[2] - b.prev[2]) * out.alpha as f64,
-                            ],
-                            slerp(b.prevq, b.quat, out.alpha as f64),
-                        )
-                    } else {
-                        (b.pos, b.quat)
-                    };
+                     * матрица, её считаем на CPU из того же снимка — ТЕМ ЖЕ
+                     * законом, что меш (`interp`), иначе каркас «плавает». */
+                    let (rpos, rquat) = frame_pose(b, out.alpha);
                     let m = model_matrix(rpos, rquat);
                     vf_view_draw_lines(view, line_id, m.as_ptr(), [0.35, 0.42, 0.5, 0.0].as_ptr());
                 }
@@ -2976,41 +2939,52 @@ fn main() {
             if dbg_on {
                 if let Some(d) = sim.dbg_handle() {
                     if d.ctl.on() {
-                        use voxelforge_world::dbg_view::{draw_stage_with, draw_tick};
+                        use voxelforge_world::dbg_view::{draw_paused, draw_tick_interp};
                         let back = (-d.ctl.view_back()).max(0) as usize;
                         let lset = if dbg_layer_only > 0 { 100 + dbg_layer_only } else { d.ctl.layer_set() };
-                        let built = if d.ctl.paused() {
-                            let ns = d.stages.lock().map(|v| v.len()).unwrap_or(0);
-                            if ns == 0 {
-                                None
-                            } else {
-                                let vs = d.ctl.view_stage();
-                                let idx =
-                                    if vs < 0 { ns - 1 } else { (vs as usize).min(ns - 1) };
-                                let snap =
-                                    d.stages.lock().ok().and_then(|v| v.get(idx).cloned());
-                                /* Подстраховка — ПОСЛЕДНИЙ записанный такт: у
-                                 * стадии может не быть данных её слоя (служебная
-                                 * стадия, пустые пары), и раньше это гасило всю
-                                 * подсветку. Теперь он рисуется приглушённо. */
-                                let last = d.last();
-                                let anchors: Vec<_> = last
-                                    .as_ref()
-                                    .map(|t| t.poses.clone())
-                                    .unwrap_or_default();
-                                snap.map(|s| {
-                                    (
-                                        draw_stage_with(&s, &anchors, lset, last.as_ref()),
-                                        None,
-                                        Some(s.stage),
-                                    )
-                                })
-                            }
+                        /* Пара тактов, которую кадр ВИДИТ: (prev, cur) одного
+                         * банка. Оверлей обязан интерполировать ровно её и тем
+                         * же alpha, что ушёл в шейдер мешей, иначе между
+                         * кадрами он стоит в другом такте, чем тела, и всё
+                         * «дёргается вперёд-назад».
+                         * `pub_tick` — метка ПУБЛИКАЦИИ того банка, который
+                         * кадр читает (в одной очереди — 0, тогда пара берётся
+                         * по порядку кольца). */
+                        let pair = d.pair_for_frame(out.pub_tick);
+                        /* Навигация по кольцу (`↓`, пауза) показывает
+                         * ЗАПИСЬ: alpha = 1, никаких полуинтерполяций —
+                         * шаг назад обязан дать ровно записанные числа. */
+                        let alpha_view = if d.ctl.paused() || back > 0 { 1.0 } else { out.alpha };
+                        let stages = if d.ctl.paused() {
+                            d.stages.lock().map(|v| v.clone()).unwrap_or_default()
                         } else {
-                            d.get_back(back).map(|t| {
-                                let tk = t.tick;
-                                (draw_tick(&t, lset), Some(tk), None)
-                            })
+                            Vec::new()
+                        };
+                        let pair_ref = pair.as_ref().map(|(p, c)| (p, c));
+                        let built = if d.ctl.paused() {
+                            draw_paused(&stages, d.ctl.view_stage(), pair_ref, lset, alpha_view)
+                                .map(|dl| {
+                                    let st = if stages.is_empty() {
+                                        None
+                                    } else {
+                                        let vs = d.ctl.view_stage();
+                                        Some(if vs < 0 {
+                                            stages.len() - 1
+                                        } else {
+                                            (vs as usize).min(stages.len() - 1)
+                                        })
+                                    };
+                                    (dl, pair.as_ref().map(|(_, c)| c.tick), st)
+                                })
+                        } else {
+                            match pair.as_ref() {
+                                Some((p, c)) => {
+                                    Some((draw_tick_interp(c, Some(p), alpha_view, lset), Some(c.tick), None))
+                                }
+                                None => d
+                                    .get_back(back)
+                                    .map(|t| (draw_tick_interp(&t, None, 1.0, lset), Some(t.tick), None)),
+                            }
                         };
                         if let Some((mut dl, tick_no, stage_no)) = built {
                             /* Эталонная линия контроля отрисовки (VF_DBG_REF). */
@@ -3030,7 +3004,7 @@ fn main() {
                              * бокса — разные вещи; по сумме не видно, ПОЧЕМУ
                              * боксов на экране меньше, чем пар. */
                             println!(
-                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {}) | badge {} {}",
+                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {}) alpha {:.3} | badge {} {}",
                                 dl.n,
                                 dl.boxes,
                                 dl.distinct_centers(0.01),
@@ -3043,6 +3017,7 @@ fn main() {
                                 },
                                 tick_no.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
                                 stage_no.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
+                                alpha_view,
                                 if d.ctl.paused() { "PAUSE" } else { "PLAY" },
                                 d.last().map(|t| t.tick).unwrap_or(0)
                             );
@@ -3096,8 +3071,19 @@ fn main() {
                             }
                         } else if let Ok(cs) =
                             std::ffi::CString::new("[dbg] waiting for the first recorded tick")
-                        
                         {
+                            /* Кольцо ещё пусто — рисовать нечего, но МОЛЧАТЬ
+                             * нельзя: пустой лог читается как «путь клавиш не
+                             * дошёл до обработчика» (см. спеку дебаггера). */
+                            println!(
+                                "[dbg] draw 0 lines: no recorded tick yet (layer set {}, badge {})",
+                                if dbg_layer_only > 0 {
+                                    format!("only {dbg_layer_only}")
+                                } else {
+                                    format!("{}", d.ctl.layer_set())
+                                },
+                                if d.ctl.paused() { "PAUSE" } else { "PLAY" }
+                            );
                             vf_view_dbg_line(view, cs.as_ptr());
                             dbg_hud_shown = true;
                         }
@@ -3201,8 +3187,8 @@ fn main() {
                 let mut fl = VfFrameLog::default();
                 if vf_view_frame_log(view, &mut fl) != 0 {
                     /* Самое быстрое тело кадра: по нему видно, ровно ли идёт
-                     * поза на экране. Поза — ровно выражение шейдера
-                     * mix(prev, cur, alpha) по паре ИЗ БАНКА этого кадра. */
+                     * поза на экране. Поза — та же функция `frame_pose`, что
+                     * у боксов, меша и оверлея (один закон `interp`). */
                     let mut tr: Option<(u64, [f32; 3], f64)> = None;
                     for b in out.bodies.iter().filter(|b| b.alive) {
                         let d = [
@@ -3212,21 +3198,34 @@ fn main() {
                         ];
                         let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                         if tr.map_or(true, |t| l > t.2) {
-                            let a = out.alpha as f64;
-                            let p = [
-                                (b.prev[0] + d[0] * a) as f32,
-                                (b.prev[1] + d[1] * a) as f32,
-                                (b.prev[2] + d[2] * a) as f32,
-                            ];
+                            let p = frame_pose(b, out.alpha).0;
+                            let p = [p[0] as f32, p[1] as f32, p[2] as f32];
                             tr = Some((b.id, p, l));
                         }
                     }
                     let (tid, tp) = tr.map_or((0, [0.0f32; 3]), |t| (t.0, t.1));
+                    /* ПОКОЯЩЕЕСЯ тело кадра: минимальный сдвиг за такт. По нему
+                     * меряется «покой не дрожит» ЧИСЛОМ: размах его Y за кадры
+                     * при гуляющем alpha обязан быть 0.000 мм. */
+                    let mut rest: Option<(u64, f32, f32)> = None;
+                    for b in out.bodies.iter().filter(|b| b.alive) {
+                        let d = [
+                            b.pos[0] - b.prev[0],
+                            b.pos[1] - b.prev[1],
+                            b.pos[2] - b.prev[2],
+                        ];
+                        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() as f32;
+                        if rest.map_or(true, |r| l < r.2) {
+                            let y = frame_pose(b, out.alpha).0[1] as f32;
+                            rest = Some((b.id, y, l));
+                        }
+                    }
+                    let (rid, ry, rdp) = rest.map_or((0, 0.0f32, 0.0f32), |r| r);
                     println!(
                         "[frame] {} mode={} bank={} value={} gen={}->{} ordered={} \
                          prep={:.2} fence={:.2} acq={:.2} rec={:.2} sub={:.2} pres={:.2} \
                          ivl={:.2} alpha={:.3} hash={:016x} tick={} march={} \
-                         id={} p={:.4},{:.4},{:.4}",
+                         id={} p={:.4},{:.4},{:.4} rest={} ry={:.6} rdp={:.5} py={:.6}",
                         frame_no,
                         if fl.present_mode == 0 { "fifo" } else { "mailbox" },
                         fl.bank,
@@ -3248,7 +3247,18 @@ fn main() {
                         tid,
                         tp[0],
                         tp[1],
-                        tp[2]
+                        tp[2],
+                        rid,
+                        ry,
+                        rdp,
+                        rest.map(|r| {
+                            out.bodies
+                                .iter()
+                                .find(|b| b.id == r.0)
+                                .map(|b| b.prev[1] as f32)
+                                .unwrap_or(0.0)
+                        })
+                        .unwrap_or(0.0)
                     );
                 }
             }
