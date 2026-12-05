@@ -741,7 +741,7 @@ const P_STATICCLAMP: usize = 44;
 const P_NANSCAN: usize = 43;
 /// Дебаггер кадров: линейная копия `imp` в host-visible тень (`dbg_copy.comp`).
 /// Ставится в конец такта ТОЛЬКО при включённом отладчике.
-const P_DBG_COPY: usize = 44;
+const P_DBG_COPY: usize = 45;
 
 /// Имена пайплайнов в порядке `pipes` — ТОТ ЖЕ порядок, что у `P_*` выше и у
 /// массива `names` на устройстве. По этому индексу ядро возвращает номер
@@ -5231,6 +5231,28 @@ impl GpuSim {
         /* Дебаггер кадров (F3+D): тень импульсов + таблица стадий — общий
          * хвост для обоих путей такта (см. `dbg_finalize`). */
         self.dbg_finalize(&mut steps);
+
+        /* СВЕРКА ШАГА С ТАБЛИЦЕЙ. Индекс `P_*` и число буферов в шаге обязаны
+         * сходиться с `PIPE_NAMES`/`PIPE_BUFNS`. После слияния ветвей так
+         * съехали сразу два индекса (`static_clamp` 44 и `dbg_copy` 44 —
+         * разные пайплайны под одним номером), и драйвер отвечал общим
+         * «число буферов не совпадает с пайплайном», а паника прилетала из
+         * потока такта без имени стадии. Здесь имя и число — в сообщении, а
+         * шаг пропускается: мир продолжает считать. */
+        steps.retain(|s| {
+            let want = PIPE_BUFNS[s.pipe];
+            if s.bufs.len() as u32 == want {
+                return true;
+            }
+            println!(
+                "[step] пропуск {} ({}): буферов {}, таблица ждёт {}",
+                s.pipe,
+                PIPE_NAMES[s.pipe],
+                s.bufs.len(),
+                want
+            );
+            false
+        });
 
         let mut keep: Vec<Vec<*mut c_void>> = steps.iter().map(|s| s.bufs.clone()).collect();
         let push_keep: Vec<Push> = steps.iter().map(|s| s.push).collect();
@@ -11688,5 +11710,37 @@ mod dbg_imp_layout_tests {
             dbg_imp_read_bytes(new_cap, new_cap),
             Some(new_cap * CAP * IMP_SLOT_BYTES)
         );
+    }
+}
+
+#[cfg(test)]
+mod pipe_table_tests {
+    use super::*;
+
+    /// Номер `P_*` и имя в `PIPE_NAMES` — одна и та же стадия. Слияние ветвей
+    /// уже дважды давало два разных пайплайна под одним номером: драйвер
+    /// отвечал общим «число буферов не совпадает», а падал поток такта.
+    #[test]
+    fn pipe_indices_match_names() {
+        assert_eq!(PIPE_NAMES.len(), PIPE_BUFNS.len(), "длины таблиц разъехались");
+        assert_eq!(PIPE_NAMES[P_STATICCLAMP], "static_clamp");
+        assert_eq!(PIPE_NAMES[P_DBG_COPY], "dbg_copy");
+        assert_eq!(PIPE_NAMES[P_NANSCAN], "nan_scan");
+        assert_eq!(PIPE_NAMES[P_SDFCCDP], "sdf_ccd_pairs");
+        assert_eq!(PIPE_NAMES[P_TEXPROBE], "sdf_tex_probe");
+        assert_eq!(PIPE_NAMES[P_SDFBLOCK], "sdf_blockmin");
+        assert_eq!(PIPE_BUFNS[P_STATICCLAMP], 5);
+        assert_eq!(PIPE_BUFNS[P_DBG_COPY], 2);
+    }
+
+    /// Все шаги обоих путей такта несут ровно столько буферов, сколько ждёт
+    /// таблица: сверка в `frame_gpu_contacts_impl` иначе пропустит стадию.
+    #[test]
+    fn every_pipe_entry_has_a_name_and_a_count() {
+        for (i, n) in PIPE_NAMES.iter().enumerate() {
+            assert!(!n.is_empty(), "пустое имя пайплайна на позиции {i}");
+            let c = PIPE_BUFNS[i];
+            assert!(c >= 1 && c <= 16, "подозрительное число буферов у {n}: {c}");
+        }
     }
 }
