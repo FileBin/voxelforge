@@ -557,7 +557,7 @@ fn merge(into: &mut DbgLines, other: DbgLines) {
     }
 }
 
-/// Показать одну стадию замороженного такта: слой снимка + опорные позы
+/// Показать одну стадию ЗАПИСАННОГО такта: слой снимка + опорные позы
 /// (свои, если снимок их несёт, — иначе позы последнего записанного такта).
 pub fn draw_stage(s: &StageSnap, anchors: &[DbgPose], layer_set: u32) -> DbgLines {
     draw_stage_with(s, anchors, layer_set, None)
@@ -738,40 +738,30 @@ pub fn draw_tick_interp(
     d
 }
 
-/// Что кадр рисует В ПАУЗЕ. Основной путь — снимок выбранной стадии; но
-/// снимков может ещё НЕ БЫТЬ (пауза встала до первого шага стадией — так и
-/// бывает: `P` очищает список), и тогда кадр обязан показать ПОСЛЕДНИЙ ПОЛНЫЙ
-/// такт из кольца. Раньше в этой ветке возвращалось `None`, и оверлей
-/// ИСЧЕЗАЛ ЦЕЛИКОМ: снаружи это «на паузе пропали пары».
-pub fn draw_paused(
-    stages: &[StageSnap],
-    view_stage: i64,
-    pair: Option<(&TraceTick, &TraceTick)>,
-    layer_set: u32,
+/// Что кадр рисует из ЗАПИСАННОГО такта: `stage < 0` — весь такт по общему
+/// закону интерполяции; `stage >= 0` — снимок стадии этого же такта (чистое
+/// чтение записи). Снимков может не быть (стадия без данных или тень
+/// кончилась) — тогда честно рисуем такт целиком.
+pub fn draw_record(
+    cur: &TraceTick,
+    prev: Option<&TraceTick>,
     alpha: f32,
-) -> Option<DbgLines> {
-    if !stages.is_empty() {
-        let idx = if view_stage < 0 {
-            stages.len() - 1
-        } else {
-            (view_stage as usize).min(stages.len() - 1)
-        };
-        let s = &stages[idx];
-        let last = pair.map(|(_, cur)| cur);
-        let anchors: Vec<DbgPose> = last.map(|t| t.poses.clone()).unwrap_or_default();
-        let mut d = draw_stage_with(s, &anchors, layer_set, last);
+    layer_set: u32,
+    stage: i64,
+) -> DbgLines {
+    if stage >= 0 && (stage as usize) < cur.stages.len() {
+        let s = &cur.stages[stage as usize];
+        let mut d = draw_stage_with(s, &cur.poses, layer_set, Some(cur));
         if alpha < 0.999 {
             d.hud.push_str(&format!(" alpha {alpha:.2}"));
         }
-        return Some(d);
+        return d;
     }
-    let (prev, cur) = pair?;
-    let mut d = draw_tick_interp(cur, Some(prev), alpha, layer_set);
-    d.hud.push_str(&format!(
-        " | pause: no stage recorded yet, showing the last full tick {}",
-        cur.tick
-    ));
-    Some(d)
+    let mut d = draw_tick_interp(cur, prev, alpha, layer_set);
+    if stage >= 0 && cur.stages.is_empty() {
+        d.hud.push_str(" | no stage data recorded");
+    }
+    d
 }
 
 #[cfg(test)]
@@ -1037,47 +1027,45 @@ mod tests {
         assert!((l - 1.0).abs() < 0.05);
     }
 
-    // ── ПАУЗА БЕЗ ЗАПИСАННЫХ СТАДИЙ ────────────────────────────────────
+    // ── ЗАПИСЬ СТАДИЙ: чистое чтение, без «доиграть до стадии» ──────────
     //
-    // Жалоба владельца: «на паузе (P) пропадает оверлей пар — было видно,
-    // стало пусто». Причина: кадр в паузе рисовал ТОЛЬКО снимок стадии, а
-    // `P` список снимков очищает и до первого шага стадией он пуст — тогда
-    // кадр возвращал None и не рисовал НИЧЕГО.
+    // Жалоба владельца: «на паузе пропадает оверлей пар». Теперь пауза — это
+    // просто остановка хоста: кадр всегда рисует последнюю ЗАПИСЬ такта, и
+    // без данных стадии он её не теряет.
     #[test]
-    fn pause_without_a_recorded_stage_draws_the_last_full_tick() {
+    fn a_recorded_tick_draws_without_any_stage() {
         let cur = sample_tick(); // такт 7, две позы, одна пара
         let mut prev = sample_tick();
         prev.tick = 6;
-        let d = draw_paused(&[], -1, Some((&prev, &cur)), 1, 1.0)
-            .expect("пауза без стадий обязана нарисовать последний такт");
+        let d = draw_record(&cur, Some(&prev), 1.0, 1, -1);
         assert_eq!(d.boxes, 2, "у пары два конца — два бокса");
         assert!(d.n >= 25, "линия пары + два каркаса: {} линий", d.n);
         assert_eq!(d.arrows, 0, "набор «пары» стрелок не рисует");
         assert!(d.hud.contains("tick 7"), "HUD не назвал показанный такт: {}", d.hud);
-        // Слой не сброшен: пауза не «гасит подсветку».
-        assert!(d.n > 0);
     }
 
     #[test]
-    fn pause_without_stages_and_without_a_ring_draws_nothing_instead_of_panicking() {
-        // Такта ещё нет вовсе (первый же кадр) — пусто, но без паники:
-        // кадр просто не рисует слой.
-        assert!(draw_paused(&[], -1, None, 0, 1.0).is_none());
+    fn an_empty_record_draws_nothing_instead_of_panicking() {
+        let t = TraceTick::default();
+        assert_eq!(draw_record(&t, None, 1.0, 0, -1).n, 0);
     }
 
     #[test]
-    fn paused_stage_still_wins_over_the_ring_tick() {
-        let cur = sample_tick();
-        let snap = StageSnap {
+    fn a_recorded_stage_wins_over_the_whole_tick() {
+        let mut cur = sample_tick();
+        cur.stages = vec![StageSnap {
             stage: 4,
             name: "sdf_pairs",
             layer: 3,
             poses: vec![pose(0, 0.0), pose(1, 2.0)],
             pairs: vec![[0, 1]],
             ..Default::default()
-        };
-        let d = draw_paused(&[snap], -1, Some((&cur, &cur)), 1, 1.0).unwrap();
-        assert!(d.hud.contains("stage 4"), "в паузе показан не снимок стадии: {}", d.hud);
+        }];
+        let d = draw_record(&cur, None, 1.0, 1, 0);
+        assert!(d.hud.contains("stage 4"), "показан не снимок стадии: {}", d.hud);
+        // Запись выбрана, а не «доиграна»: та же стадия снова даёт тот же HUD.
+        let d2 = draw_record(&cur, None, 1.0, 1, 0);
+        assert_eq!(d.hud, d2.hud);
     }
 
     // ── ОДИН ЗАКОН: оверлей = меш ──────────────────────────────────────

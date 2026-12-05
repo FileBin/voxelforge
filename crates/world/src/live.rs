@@ -1938,24 +1938,9 @@ impl Live {
             }
             t.elapsed().as_secs_f32() * 1000.0
         };
-        /* Дебаггер кадров, ↑ (такт вперёд). ЗАМОРОЖЕННЫЙ такт этот сигнал не
-         * читает вовсе: `step()` возвращается на `dbg_frozen()` раньше этой
-         * точки, а сам `take_step_tick` стоял ЗДЕСЬ, то есть ниже раннего
-         * выхода — владелец жаловался «^ печатает, а мир не двигается».
-         * Поэтому в паузе клавиша двигает конвейер сама (`dbg_key`, тот же
-         * `step_stage += STEP_ALL`, что и ветка `paused` когда-то), а здесь
-         * остаётся ТОЛЬКО случай «дебаггер идёт»: такт уже отправлен целиком,
-         * поэтому ставим паузу — следующий такт встанет на своём старте. */
-        if self.dbg.ctl.on() && !self.dbg.ctl.paused() && self.dbg.ctl.take_step_tick() > 0 {
-            self.gpu.dbg_pause(true);
-        }
-        /* Пауза дебаггера по стадиям: такт заморожен посередине. Номер
-         * такта не двигаем, поз/статистик не читаем, такт в кольцо не
-         * пишется — при разморозке всё это сделает один полный такт, и
-         * `VF_POSE_LOG` не увидит разорванного такта. */
-        if self.gpu.dbg_frozen() {
-            return;
-        }
+        /* Хвост такта — обычный. Пауза дебаггера живёт в ХОСТЕ: пока она
+         * стоит, хост просто не зовёт `step()`, поэтому такт не знает о
+         * дебаггере и не может «догнать» пропущенное. */
         /* Фазы такта по требованию: «отправка» — настоящий submit, а не
          * остаток времени до него (раньше печаталось ДО отправки). */
         if prof {
@@ -2329,39 +2314,19 @@ impl Live {
         self.dbg.ctl.paused()
     }
 
-    /// Доиграть замороженный такт целиком и встать на паузе следующего:
-    /// один шаг `^`. `STEP_ALL` много больше числа стадий такта, поэтому
-    /// замороженный конвейер проходит все оставшиеся и упирается в ноль.
-    pub fn dbg_step_all(&self) {
-        self.dbg
-            .ctl
-            .step_stage
-            .fetch_add(crate::dbg::STEP_ALL, std::sync::atomic::Ordering::AcqRel);
-    }
-
-    /// Включить/выключить дебаггер кадров (F3+D). Флаг живёт в двух местах:
-    /// у такта (`GpuSim` — паузы между стадиями, таблица стадий, гистограмма
-    /// пар) и в общем управлении (`DbgCtl` — читает кадр). Выключение гасит
-    /// паузу, чтобы поток такта не остался ждать навсегда.
+    /// Включить/выключить дебаггер кадров (F7). Флаг живёт в двух местах:
+    /// у такта (`GpuSim` — запись стадий и гистограмма пар) и в общем
+    /// управлении (`DbgCtl` — читает кадр). Выключение снимает паузу, чтобы
+    /// хост-цикл не остался стоять навсегда.
     pub fn dbg_set(&mut self, on: bool) -> bool {
-        self.gpu.dbg_bind(self.dbg.clone());
         let s = self.gpu.dbg_set(on);
         let was_paused = self.dbg.ctl.paused();
         self.dbg.ctl.on.store(s, std::sync::atomic::Ordering::Relaxed);
-        /* TTL снарядов: включение дебаггера останавливает срок, выключение
-         * возвращает удержанные такты каждому живому снаряду (сдвиг `born`).
-         * Без этого владелец терял шары прямо во время разбора стадий, а
-         * обнуление счётчика продлило бы жизнь всем на полный срок. */
-        let released = self.ttl.set_debug(s, self.ticks);
-        if released > 0 {
-            for b in &mut self.bodies {
-                if b.alive && b.kind == Kind::Bullet {
-                    b.born = b.born.saturating_add(released).min(self.ticks);
-                }
-            }
-        }
+        /* TTL снарядов НЕ трогаем: пауза теперь = хост не зовёт `step()`,
+         * поэтому срок жизни оружия идёт по тактам и без «заморозки срока».
+         * Прежняя остановка TTL меняла мир от включения дебаггера. */
         if !s {
-            self.dbg.ctl.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.dbg.ctl.set_paused(false);
             self.dbg.ctl.view_back.store(0, std::sync::atomic::Ordering::Relaxed);
             self.dbg.ctl.view_stage.store(-1, std::sync::atomic::Ordering::Relaxed);
             /* F7 при выключении снимает паузу — и говорит об этом строкой,
@@ -2373,14 +2338,18 @@ impl Live {
         s
     }
 
-    /// Пробел в паузе дебаггера: конвейер встаёт/идёт (шаг стадией — →).
+    /// Пауза/продолжить. Это ХОСТОВЫЙ флаг: такт его не читает, хост-цикл
+    /// просто не зовёт `step()`. Возвращает новое состояние.
     pub fn dbg_pause(&mut self, on: bool) -> bool {
-        self.gpu.dbg_pause(on)
-    }
-
-    /// Таблица стадий последнего такта (пусто при выключенном дебаггере).
-    pub fn dbg_stages(&self) -> &[crate::sim::StageInfo] {
-        self.gpu.dbg_stages()
+        if !self.dbg.ctl.on() {
+            return false;
+        }
+        self.dbg.ctl.set_paused(on);
+        if on {
+            self.dbg.ctl.view_stage.store(-1, std::sync::atomic::Ordering::Relaxed);
+        }
+        println!("[dbg] {}", if on { "pause on" } else { "resume" });
+        on
     }
 
     /// Общая ссылка на состояние дебаггера (кадр забирает её себе).
@@ -2396,10 +2365,11 @@ impl Live {
     fn record_trace_tick(&mut self) {
         use crate::dbg::{DbgContact, DbgPose, TraceTick};
         let snap = self.gpu.read_bodies();
-        /* Тот же снимок — в CPU-зеркало: кадру нужна ПАРА «конец прошлого
-         * такта → конец этого», а не дважды устаревшее зеркало (иначе поза
-         * боксов/подписей идёт ступеньками раз в `CULL_PERIOD` тактов). */
-        self.sync_from(&snap);
+        /* НЕ трогаем CPU-зеркало: дебаггер — наблюдатель. Прежний `sync_from`
+         * здесь двигал `bodies`/`mirror` на такт раньше, и включение F7
+         * меняло пробуждение по контакту и позы боксов — ровно то, чего быть
+         * не должно. Пару «конец прошлого такта → конец этого» кадр берёт из
+         * самого кольца. */
         let dep = self.gpu.read_dep_shift();
         let cnt = self.gpu.read_sdf_dbg_counters();
         let pairs = self.gpu.read_sdf_pairs_dbg(self.dbg.trace_max_pairs);
@@ -2431,6 +2401,9 @@ impl Live {
             .map(|(k, im)| (k as u32, im[0], im[1]))
             .collect();
         let ccd = self.gpu.read_impact_events();
+        /* СНИМКИ СТАДИЙ — из записи текущего такта: копии в тень уже сделаны
+         * в том же submit'е, такт закрыт. Никакого «доиграть до стадии». */
+        let stages = self.gpu.take_stage_snaps();
         /* Позы — по ВСЕМУ диспатчу (`gpu.n`), а не по зеркалу CPU: в массиве
          * тел есть слоты без записи в `bodies` (ЯЩИК МИРА — пол и стенки,
          * `StaticShape::world_box`). Раньше такой слот выпадал из снимка, и
@@ -2513,7 +2486,7 @@ impl Live {
             impulses: impulses_all,
             dep,
             ccd,
-            stages: Vec::new(),
+            stages,
         };
         /* [dbg]-строка: число объектов по КАЖДОМУ слою 1–10 — по ней
          * приёмка сверяет слои без скриншотов (в jail grim даёт чёрный кадр). */
@@ -2890,14 +2863,6 @@ impl Live {
 
         if self.gpu_collide {
             self.step_gpu(dt, substeps, iterations);
-            /* Пауза дебаггера: такт не продвинулся (сыграл только
-             * запрошенный шаг стадией). Номер такта — НЕ двигаем, иначе
-             * бейдж PAUSE показывал растущий счётчик, а после возврата
-             * такт прыгал на всё время паузы. */
-            if self.gpu.dbg_frozen() {
-                self.frames -= 1;
-                self.ticks -= 1;
-            }
             return;
         }
         let timing = std::env::var("VF_TIME").is_ok();

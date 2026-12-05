@@ -581,6 +581,10 @@ struct Shared {
     tick: f32,
     t_pub: f64,
     t_pub_at: std::time::Instant,
+    /// Мир стоит на паузе дебаггера (хостовый флаг; такт его не читает).
+    /// Кадр по нему держит alpha = 1: и меш, и оверлей показывают ОДИН
+    /// зафиксированный такт, пока мир не двинется.
+    paused: bool,
     /// Такт считается прямо сейчас. Кадр ждёт его окончания: пока такт в
     /// полёте, позы в буфере меняются, и alpha от опубликованного снимка
     /// уже не соответствует паре prev→cur на устройстве.
@@ -649,13 +653,13 @@ enum Cmd {
     /// такте (`GpuSim::dbg_set` включает гистограмму пар и таблицу стадий),
     /// поэтому команда уходит в поток, а не крутится атомиком в кадре.
     DbgSet(bool),
-    /// Пробел дебаггера: конвейер встаёт/идёт между стадиями (←/→ шаг).
+    /// Пауза дебаггера: ХОСТОВЫЙ флаг (такт его не читает). Пока он стоит,
+    /// поток такта просто не зовёт `step()`, а `acc` обнуляется — догона
+    /// после снятия паузы нет.
     DbgPause(bool),
-    /// ↑: «один такт вперёд и встать». Отдельная команда, потому что пауза
-    /// и шаг должны примениться в ПОТОКЕ такта одной транзакцией: `dbg_pause`
-    /// обнуляет `step_stage`, и запрос шага, отправленный следом из кадра,
-    /// мог прийти раньше самой паузы и быть стёртым.
-    DbgPauseStep,
+    /// ↑: «один такт вперёд и встать». Поток такта выполняет РОВНО ОДИН
+    /// `step()` и остаётся на паузе.
+    DbgStep,
     /// Остановить такт и подтвердить остановку. Пока такт стоит, он не трогает
     /// Vulkan: окно можно освобождать, не гоняя `vkDeviceWaitIdle` против его
     /// submit'а (валидатор: UNASSIGNED-Threading-MultipleThreads-Write).
@@ -692,6 +696,9 @@ struct SnapOut {
     pending: Vec<(u64, MeshData)>,
     tick: f32,
     alpha: f32,
+    /// Мир на паузе дебаггера: кадр держит alpha = 1, меш и оверлей
+    /// показывают один зафиксированный такт.
+    paused: bool,
     shots: usize,
     cracks: usize,
     shards: usize,
@@ -913,43 +920,43 @@ fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
                 ["all", "pairs only", "contacts only", "statics only"][s as usize]
             );
         }
-        '>' => {
-            /* Шаг стадией — ТОЛЬКО в паузе: пауза ставится явно клавишей P.
-             * Раньше первый → включал её побочно, и было непонятно, почему
-             * мир встал. Без паузы снимков стадий нет — говорим об этом. */
+        '>' | '<' => {
+            /* ←/→ — ПРОСМОТР ЗАПИСАННЫХ стадий такта, который кадр видит
+             * сейчас. Никакого «доиграть до стадии»: снимки уже лежат в
+             * записи кольца (они сняты на границах стадий обычного такта). */
             if !ctl.paused() {
-                println!("[dbg] > stage step needs the pause: press P first");
+                println!("[dbg] stage view needs the pause: press P first");
                 return;
             }
-            let ns = d.stages.lock().map(|v| v.len()).unwrap_or(0);
-            let cur = ctl.view_stage();
-            if cur >= 0 && (cur as usize) + 1 < ns {
-                ctl.view_stage.store(cur + 1, Ordering::Relaxed);
-                println!("[dbg] > stage {cur} (of {} recorded, showing the record)", ns - 1);
-            } else {
-                ctl.view_stage.store(-1, Ordering::Relaxed);
-                ctl.request_stage();
-                println!("[dbg] > play one more stage ({ns} recorded)");
-            }
-        }
-        '<' => {
-            let ns = d.stages.lock().map(|v| v.len()).unwrap_or(0);
+            let back = (-ctl.view_back()).max(0) as usize;
+            let ns = d.get_back(back).map(|t| t.stages.len()).unwrap_or(0);
             if ns == 0 {
-                println!("[dbg] < no stages recorded yet: press P, then > steps a stage");
+                println!("[dbg] no stages recorded yet");
                 return;
             }
-            let cur = if ctl.view_stage() < 0 { ns as i64 - 1 } else { ctl.view_stage() };
-            let nxt = (cur - 1).max(0);
+            let last = ns as i64 - 1;
+            let cur = ctl.view_stage();
+            let cur = if cur < 0 {
+                if key == '>' {
+                    -1
+                } else {
+                    last
+                }
+            } else {
+                cur.min(last)
+            };
+            let nxt = if key == '>' {
+                (cur + 1).min(last)
+            } else {
+                (cur - 1).max(0)
+            };
             ctl.view_stage.store(nxt, Ordering::Relaxed);
-            println!("[dbg] < stage {nxt} of {} (back is the record, not a recompute)", ns - 1);
+            println!("[dbg] {key} stage {nxt} of {last} (recorded, pure read)");
         }
         '^' => {
             ctl.view_back.store(0, Ordering::Relaxed);
             ctl.view_stage.store(-1, Ordering::Relaxed);
-            /* ОДНА команда на оба состояния: «встать и доиграть ровно один
-             * такт». Раньше вне паузы стрелка только ставила паузу (и мир
-             * просто замирал — «не мотает»), а в паузе просила доигровку
-             * отдельным запросом, который мог прийти раньше самой паузы. */
+            /* Пауза (если ещё не стояли) + РОВНО ОДИН шаг такта в хосте. */
             sim.dbg_pause_step();
             println!("[dbg] ^ tick forward: one tick, then pause");
         }
@@ -1005,6 +1012,7 @@ impl Sim {
             tick,
             t_pub: 0.0,
             t_pub_at: std::time::Instant::now(),
+            paused: false,
             in_tick: false,
             split: live.gpu.queues().4,
             interval: 0.0,
@@ -1048,8 +1056,9 @@ impl Sim {
              * поток ждал `tick` (50 мс на 20 Гц) до первого шага, и первые
              * кадры показывали мир ДО физики — «старт пустой, пока не
              * выстрелишь». Задолженность ровно в один такт, не больше. */
-            let mut acc = tick;
-            let mut paused = false;
+            let mut pacer = voxelforge_world::dbg::TickPacer::new(tick);
+            /* Остановка потока перед выходом (`Cmd::Pause`) — не пауза мира. */
+            let mut halted = false;
             /* Снимок ПРОШЛОГО такта для двух очередей: кадр читает банк
              * прошлой публикации, и тела в нём — оттуда же. */
             let mut held_bodies: Option<Vec<BSnap>> = None;
@@ -1075,24 +1084,35 @@ impl Sim {
                          * живут в потоке такта; печать — в самих методах. */
                         Cmd::DbgSet(on) => {
                             live.dbg_set(on);
+                            /* Выключение F7 снимает паузу внутри `Live` —
+                             * ритм хоста обязан это увидеть. */
+                            pacer.set_paused(live.dbg_paused());
                         }
                         Cmd::DbgPause(on) => {
+                            /* Пауза — ХОСТОВАЯ: такт её не читает. Накопитель
+                             * обнуляется на входе и на выходе, поэтому после
+                             * снятия нет ни одного догоняющего такта. */
                             live.dbg_pause(on);
+                            sh.lock().unwrap().paused = on;
+                            pacer.set_paused(on);
+                            last = std::time::Instant::now();
                         }
-                        Cmd::DbgPauseStep => {
-                            /* Один такт вперёд: встать, затем доиграть
-                             * замороженный такт целиком (публикация и
-                             * запись в кольцо — обычным хвостом). */
+                        Cmd::DbgStep => {
+                            /* Ровно один такт и снова стоять. Это делает
+                             * ХОСТ: один вызов `step()` ниже, никакой
+                             * «доигровки стадий». */
                             if !live.dbg_paused() {
                                 live.dbg_pause(true);
+                                sh.lock().unwrap().paused = true;
                             }
-                            live.dbg_step_all();
+                            pacer.set_paused(true);
+                            pacer.request_step();
                         }
                         /* Остановка: подтверждаем и больше не трогаем Vulkan.
                          * Возвращение из замыкания уничтожает `Live` — уже
                          * после того, как главный поток отпустил окно. */
                         Cmd::Pause => {
-                            paused = true;
+                            halted = true;
                             let _ = ack_tx.send(());
                         }
                         Cmd::Quit => return,
@@ -1104,13 +1124,26 @@ impl Sim {
                         }
                     }
                 }
-                if paused {
+                if halted {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                }
+                /* ПАУЗА ДЕБАГГЕРА — ЗДЕСЬ. Мир стоит, кадр продолжает
+                 * рисовать последний опубликованный банк. Накопитель не
+                 * копится: `TickPacer` обнуляет его на входе и на выходе,
+                 * поэтому после снятия нет ни одного догоняющего такта.
+                 * Шаг `^` — ровно один `step()` и снова стоять. */
+                if pacer.paused && !pacer.due() {
+                    last = std::time::Instant::now();
                     std::thread::sleep(std::time::Duration::from_millis(1));
                     continue;
                 }
                 let now = std::time::Instant::now();
-                let dt = now.duration_since(last).as_secs_f32().clamp(0.0005, 0.25);
-                last = now;
+                if !pacer.paused {
+                    let dt = now.duration_since(last).as_secs_f32().clamp(0.0005, 0.25);
+                    last = now;
+                    pacer.advance(dt);
+                }
                 let mut fresh: Vec<(u64, MeshData)> = Vec::new();
                 /* Геометрию отдаём окну СРАЗУ и безусловно. Раньше этот
                  * обход стоял ТОЛЬКО внутри «мир проснулся»: спящий мир не
@@ -1138,20 +1171,22 @@ impl Sim {
                  * событие копится до следующего выстрела и применяется
                  * пачкой. `awake()` остался там, где ему место, — в оверлее и
                  * статистике. */
-                acc += dt;
                 let mut steps = 0;
-                while acc >= tick && steps < 2 {
+                while steps < 2 && pacer.due() {
                     /* Бюджет такта: пауза ДО submit'а. Такт и так ждёт
                      * закрытия предыдущего, поэтому простой GPU между
                      * тактами равен ровно этой паузе — окно композитору
-                     * получается гарантированное. Флаги не заданы — ноль. */
-                    let pause = sh
-                        .lock()
-                        .unwrap()
-                        .load
-                        .pause_before_tick(live.tick_busy_ms(), tick * 1000.0);
-                    if !pause.is_zero() {
-                        std::thread::sleep(pause);
+                     * получается гарантированное. Флаги не заданы — ноль.
+                     * Шаг из паузы бюджет не трогает. */
+                    if !pacer.paused {
+                        let pause = sh
+                            .lock()
+                            .unwrap()
+                            .load
+                            .pause_before_tick(live.tick_busy_ms(), tick * 1000.0);
+                        if !pause.is_zero() {
+                            std::thread::sleep(pause);
+                        }
                     }
                     sh.lock().unwrap().in_tick = true;
                     let prev: Vec<([f64; 3], [f64; 4])> =
@@ -1296,15 +1331,15 @@ impl Sim {
                     if !live.last_log.is_empty() {
                         g.log = std::mem::take(&mut live.last_log);
                     }
-                    acc -= tick;
+                    pacer.consumed();
                     steps += 1;
                 }
                 /* Долг по такту ограничен одним периодом. Прежний гейт при
-                 * сне сбрасывал `acc` в ноль вместе с самим миром; теперь
+                 * сне сбрасывал накопитель в ноль вместе с самим миром; теперь
                  * сбрасывается только долг сверх периода, иначе тяжёлый такт
                  * (раскол, просадка драйвера) навечно переводит поток в
-                 * режим «два догоняющих такта на проход». */
-                acc = acc.min(tick);
+                 * режим «два догоняющих такта на проход». В паузе долг — ноль. */
+                pacer.settle();
                 if let Some(line) = load_line {
                     println!("{line}");
                 }
@@ -1399,16 +1434,18 @@ impl Sim {
         }
     }
 
-    /// «Один такт вперёд и встать» одной транзакцией: пауза и доигровка
-    /// замороженного такта применяются в потоке такта вместе.
+    /// «Один такт вперёд и встать». Всё делает ХОСТ: ставит паузу и просит
+    /// ровно один шаг. Поток такта исполняет его одним `step()`.
     fn dbg_pause_step(&mut self) {
         match self {
             Sim::Direct(l, _) => {
-                l.dbg_pause(true);
-                l.dbg_step_all();
+                if !l.dbg_paused() {
+                    l.dbg_pause(true);
+                }
+                l.dbg.ctl.request_step();
             }
             Sim::Thread { tx, .. } => {
-                let _ = tx.send(Cmd::DbgPauseStep);
+                let _ = tx.send(Cmd::DbgStep);
             }
         }
     }
@@ -1529,11 +1566,20 @@ impl Sim {
         match self {
             Sim::Direct(l, held) => {
                 if scripted {
-                    l.step(tick, substeps, iterations);
-                    /* То же в скриптовом режиме: боксы берут позы с устройства
-                     * каждый такт, иначе они отстают от тел. */
-                    if l.boxes_on {
-                        l.refresh_poses();
+                    /* Пауза — хостовый флаг: пока стоит, шага нет. `^` даёт
+                     * ровно один шаг и снова стоит. */
+                    let step_now = if l.dbg_paused() {
+                        l.dbg.ctl.take_step()
+                    } else {
+                        true
+                    };
+                    if step_now {
+                        l.step(tick, substeps, iterations);
+                        /* То же в скриптовом режиме: боксы берут позы с
+                         * устройства каждый такт, иначе они отстают. */
+                        if l.boxes_on {
+                            l.refresh_poses();
+                        }
                     }
                 }
                 let prev: Vec<([f64; 3], [f64; 4])> = l.bodies.iter().map(|b| (b.pos, b.quat)).collect();
@@ -1582,6 +1628,7 @@ impl Sim {
                     pending,
                     tick,
                     alpha: 1.0,
+                    paused: l.dbg_paused(),
                     shots: l.shots,
                     cracks: l.cracks,
                     shards: l.shards_made,
@@ -1674,7 +1721,7 @@ impl Sim {
                  * номиналом), когда интерполяция заведомо врёт. */
                 let overdue = std::env::var("VF_NO_INTERP").is_ok()
                     || step > g.tick * 1.25;
-                let alpha = if overdue || step <= 0.0 {
+                let alpha = if overdue || step <= 0.0 || g.paused {
                     1.0
                 } else {
                     (g.t_pub_at.elapsed().as_secs_f32() / step).clamp(0.0, 1.0)
@@ -1692,6 +1739,7 @@ impl Sim {
                     pending: std::mem::take(&mut g.pending),
                     tick: g.tick,
                     alpha,
+                    paused: g.paused,
                     shots: g.shots,
                     cracks: g.cracks,
                     shards: g.shards,
@@ -2424,7 +2472,20 @@ fn main() {
                 (36, '>'),
                 (44, 'p'),
             ];
-            for (f, k) in SEQ {
+            /* VF_DBG_SEQ="10:p,20:^,60:p" — свой сценарий клавиш по кадрам.
+             * Нужен проверкам: пауза надолго, затем N нажатий `^` — по логу
+             * поз видно, что тактов ровно N и мир между ними стоит. */
+            let seq: Vec<(u64, char)> = match std::env::var("VF_DBG_SEQ") {
+                Ok(s) => s
+                    .split(',')
+                    .filter_map(|kv| {
+                        let (f, k) = kv.split_once(':')?;
+                        Some((f.trim().parse().ok()?, k.trim().chars().next()?))
+                    })
+                    .collect(),
+                Err(_) => SEQ.to_vec(),
+            };
+            for (f, k) in seq {
                 if frame_no == f {
                     if let Some(d) = sim.dbg_handle() {
                         dbg_key(&mut sim, &d, k);
@@ -2959,53 +3020,39 @@ fn main() {
             if dbg_on {
                 if let Some(d) = sim.dbg_handle() {
                     if d.ctl.on() {
-                        use voxelforge_world::dbg_view::{draw_paused, draw_tick_interp};
+                        use voxelforge_world::dbg_view::draw_record;
                         let back = (-d.ctl.view_back()).max(0) as usize;
                         let lset = if dbg_layer_only > 0 { 100 + dbg_layer_only } else { d.ctl.layer_set() };
+                        let paused = d.ctl.paused();
                         /* Пара тактов, которую кадр ВИДИТ: (prev, cur) одного
-                         * банка. Оверлей обязан интерполировать ровно её и тем
-                         * же alpha, что ушёл в шейдер мешей, иначе между
-                         * кадрами он стоит в другом такте, чем тела, и всё
-                         * «дёргается вперёд-назад».
-                         * `pub_tick` — метка ПУБЛИКАЦИИ того банка, который
-                         * кадр читает (в одной очереди — 0, тогда пара берётся
-                         * по порядку кольца). */
+                         * банка. Оверлей интерполирует ровно её и тем же
+                         * `alpha`, что ушёл в шейдер мешей. */
                         let pair = d.pair_for_frame(out.pub_tick);
-                        /* Навигация по кольцу (`↓`, пауза) показывает
-                         * ЗАПИСЬ: alpha = 1, никаких полуинтерполяций —
-                         * шаг назад обязан дать ровно записанные числа. */
-                        let alpha_view = if d.ctl.paused() || back > 0 { 1.0 } else { out.alpha };
-                        let stages = if d.ctl.paused() {
-                            d.stages.lock().map(|v| v.clone()).unwrap_or_default()
+                        /* На паузе и при шаге назад показываем ЗАПИСЬ: alpha
+                         * = 1, ровно записанные числа. */
+                        let alpha_view = if paused || back > 0 { 1.0 } else { out.alpha };
+                        let tickrec = if back > 0 {
+                            d.get_back(back)
                         } else {
-                            Vec::new()
+                            pair.as_ref().map(|(_, c)| c.clone())
                         };
-                        let pair_ref = pair.as_ref().map(|(p, c)| (p, c));
-                        let built = if d.ctl.paused() {
-                            draw_paused(&stages, d.ctl.view_stage(), pair_ref, lset, alpha_view)
-                                .map(|dl| {
-                                    let st = if stages.is_empty() {
-                                        None
-                                    } else {
-                                        let vs = d.ctl.view_stage();
-                                        Some(if vs < 0 {
-                                            stages.len() - 1
-                                        } else {
-                                            (vs as usize).min(stages.len() - 1)
-                                        })
-                                    };
-                                    (dl, pair.as_ref().map(|(_, c)| c.tick), st)
-                                })
-                        } else {
-                            match pair.as_ref() {
-                                Some((p, c)) => {
-                                    Some((draw_tick_interp(c, Some(p), alpha_view, lset), Some(c.tick), None))
-                                }
-                                None => d
-                                    .get_back(back)
-                                    .map(|t| (draw_tick_interp(&t, None, 1.0, lset), Some(t.tick), None)),
-                            }
-                        };
+                        let built = tickrec.map(|t| {
+                            let prev = if back > 0 {
+                                d.get_back(back + 1)
+                            } else {
+                                pair.as_ref().map(|(p, _)| p.clone())
+                            };
+                            /* Стадию показываем ТОЛЬКО на паузе: вне её кадр
+                             * обязан идти за мешем, а не замерзать на записи. */
+                            let stage = if paused { d.ctl.view_stage() } else { -1 };
+                            let dl = draw_record(&t, prev.as_ref(), alpha_view, lset, stage);
+                            let st = if stage >= 0 && (stage as usize) < t.stages.len() {
+                                Some(stage as usize)
+                            } else {
+                                None
+                            };
+                            (dl, Some(t.tick), st)
+                        });
                         if let Some((mut dl, tick_no, stage_no)) = built {
                             /* Эталонная линия контроля отрисовки (VF_DBG_REF). */
                             if dbg_ref

@@ -7,12 +7,14 @@
 // в host-visible тень, ровно тем же списком стадий, что и остальное (см.
 // `stage_infos` в sim.rs). С выключенным дебаггером шага в списке нет.
 //
-// Блоки: 256 на измерение; слово (vec4) i копируется, когда i < prm0.x.
+// Блоки: 256 на измерение; слово (4 байта) i копируется, когда i < prm0.x.
+// Слова по 4 байта, а не vec4: списки контактов и пары не обязаны быть
+// кратны 16 байтам, а тень дебаггера копирует произвольные размеры.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) buffer Dst { vec4 dst[]; };
-layout(std430, set = 0, binding = 1) buffer Src { readonly vec4 src[]; };
+layout(std430, set = 0, binding = 0) buffer Dst { uint dst[]; };
+layout(std430, set = 0, binding = 1) buffer Src { readonly uint src[]; };
 
 layout(push_constant) uniform Push
 {

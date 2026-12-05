@@ -11,7 +11,7 @@
 //!   and flags.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One body's pose inside a tick record. `slot` is the slot number (same as
@@ -53,9 +53,9 @@ pub struct TraceTick {
     pub iterations: u32,
     /// Номер ПУБЛИКАЦИИ, в банк которой лёг этот такт (`GpuSim::tick_bank.0`).
     /// По нему кадр находит пару «прошлый такт → этот» в ТОМ ЖЕ банке: метка
-    /// публикации растёт ровно на 1, а номер такта — нет (замороженный такт
-    /// номера не двигает, а спавн/CCD добавляют submit'ы). Без этой связи
-    /// оверлей показывал свой такт, а меш — соседний, и объекты «дёргались».
+    /// публикации растёт ровно на 1, а номер такта — нет (CCD и спавн
+    /// добавляют свои submit'ы). Без этой связи оверлей показывал свой такт,
+    /// а меш — соседний, и объекты «дёргались».
     pub pub_label: u64,
     pub poses: Vec<DbgPose>,
     /// Pairs of the LAST substep (spec: the pair list lives one substep).
@@ -106,27 +106,27 @@ pub struct StageSnap {
     pub n_contacts: u32,
 }
 
-/// Control flags: the frame writes, the tick thread reads at every stage
-/// boundary. Atomics — so that a debugger that is off costs the tick one `load`.
+/// Control flags. EVERYTHING here is host-level observation/command: the
+/// physics tick never reads a single one of them. `paused` and `step` are
+/// consumed by the tick HOST loop (not by the physics), `view_*`/`layer_set`
+/// by the frame. Atomics — a debugger that is off costs the frame one load.
 #[derive(Default)]
 pub struct DbgCtl {
     pub on: AtomicBool,
-    /// Pause the pipeline after a stage (space / entering a step).
+    /// World is paused. Set/cleared by the tick host loop; while set the host
+    /// simply does not call `step()`. Physics does not know this flag.
     pub paused: AtomicBool,
-    /// Accumulated stage-step requests: +1 forward, -1 back (frame).
-    pub step_stage: AtomicI32,
-    /// +1 — finish the tick and pause at the next one (up arrow).
-    pub step_tick_fwd: AtomicI32,
-    /// The stage index the pipeline is currently sitting at.
-    pub cur_stage: AtomicUsize,
+    /// One tick forward request (`^`): the host performs EXACTLY one `step()`
+    /// and stays paused. Consumed by the tick host loop / direct frame path.
+    pub step_req: AtomicBool,
     /// Which ring tick the frame shows: 0 — the last recorded one,
     /// -1 .. -(trace_ticks-1) — back through the ring (down arrow).
     pub view_back: AtomicI32,
     /// Layer set (Tab): 0 — all, 1 — pairs only, 2 — contacts only,
     /// 3 — statics/geometry only.
     pub layer_set: AtomicU32,
-    /// Stage selected by the frame for display (left/right arrows);
-    /// -1 — the last played one.
+    /// Stage of the displayed tick's record selected by the frame (left/right
+    /// arrows); -1 — the whole recorded tick.
     pub view_stage: AtomicI64,
 }
 
@@ -137,21 +137,16 @@ impl DbgCtl {
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
-    pub fn take_step_stage(&self) -> i32 {
-        self.step_stage.swap(0, Ordering::AcqRel)
+    pub fn set_paused(&self, on: bool) {
+        self.paused.store(on, Ordering::Release);
     }
-    pub fn take_step_tick(&self) -> i32 {
-        self.step_tick_fwd.swap(0, Ordering::AcqRel)
+    /// The frame asks for one tick forward (`^`).
+    pub fn request_step(&self) {
+        self.step_req.store(true, Ordering::Release);
     }
-    /// The frame asks to play one more stage (right arrow while paused).
-    pub fn request_stage(&self) {
-        self.step_stage.fetch_add(1, Ordering::AcqRel);
-    }
-    pub fn cur(&self) -> usize {
-        self.cur_stage.load(Ordering::Relaxed)
-    }
-    pub fn set_cur(&self, k: usize) {
-        self.cur_stage.store(k, Ordering::Relaxed);
+    /// Take the pending step request (true at most once per request).
+    pub fn take_step(&self) -> bool {
+        self.step_req.swap(false, Ordering::AcqRel)
     }
     pub fn view_back(&self) -> i32 {
         self.view_back.load(Ordering::Relaxed)
@@ -168,12 +163,10 @@ impl DbgCtl {
 /// single writer, the frame is the reader.
 pub struct DbgShared {
     pub ctl: DbgCtl,
-    /// Ring of recorded ticks (the head is evicted by `trace_ticks`).
+    /// Ring of recorded ticks (the head is evicted by `trace_ticks`). Every
+    /// recorded tick carries its own stage snapshots — viewing a stage is a
+    /// pure read of the record, there is no "play up to stage".
     pub ring: Mutex<VecDeque<TraceTick>>,
-    /// Snapshots of the CURRENT (paused-freeze) scene-tick: written only
-    /// while step-paused, the frame reads them for left/right arrows.
-    /// Outside the pause — empty.
-    pub stages: Mutex<Vec<StageSnap>>,
     pub trace_ticks: usize,
     pub trace_max_pairs: usize,
     pub trace_max_contacts: usize,
@@ -185,7 +178,6 @@ impl DbgShared {
         Arc::new(DbgShared {
             ctl: DbgCtl::default(),
             ring: Mutex::new(VecDeque::with_capacity(depth)),
-            stages: Mutex::new(Vec::new()),
             trace_ticks: depth,
             trace_max_pairs: max_pairs,
             trace_max_contacts: max_contacts,
@@ -255,10 +247,67 @@ impl DbgShared {
     }
 }
 
-/// Сколько стадий запрашивает `↑`/`→`, когда такт заморожен: «доиграй всё».
-/// Одно число на клавишу (`dbg_key`) и на такт — иначе запрос `↑` и запрос
-/// шага стадией разошлись бы по величине и по смыслу.
-pub const STEP_ALL: i32 = 100_000;
+/// Хостовый ритм такта: накопитель, пауза и «ровно один шаг».
+///
+/// Это ЧИСТО хостовая логика — такт физики её не видит. Поэтому её можно
+/// проверить числами без GPU: пауза не копит время, после снятия нет догона,
+/// каждое нажатие `^` даёт ровно один такт.
+pub struct TickPacer {
+    pub tick: f32,
+    pub acc: f32,
+    pub paused: bool,
+    step: bool,
+}
+
+impl TickPacer {
+    pub fn new(tick: f32) -> Self {
+        /* Первый такт — сразу: иначе старт «пустой», пока не пройдёт период. */
+        Self { tick, acc: tick, paused: false, step: false }
+    }
+    /// Вход/выход из паузы ОБНУЛЯЕТ накопитель: время, простоявшее в паузе,
+    /// не становится долгом, который потом «догоняется» пачкой тактов.
+    pub fn set_paused(&mut self, on: bool) {
+        if on != self.paused {
+            self.paused = on;
+            self.acc = 0.0;
+            self.step = false;
+        }
+    }
+    pub fn request_step(&mut self) {
+        self.step = true;
+    }
+    /// Прошло `dt` секунд. В паузе накопитель не растёт вовсе.
+    pub fn advance(&mut self, dt: f32) {
+        if !self.paused {
+            self.acc += dt;
+        }
+    }
+    /// Пора ли запускать ещё один такт (на паузе — только по `^`).
+    pub fn due(&self) -> bool {
+        if self.paused {
+            self.step
+        } else {
+            self.acc >= self.tick
+        }
+    }
+    /// Такт запущен: списать время или израсходовать `^`.
+    pub fn consumed(&mut self) {
+        if self.paused {
+            self.step = false;
+            self.acc = 0.0;
+        } else {
+            self.acc -= self.tick;
+        }
+    }
+    /// Конец оборота: в паузе долг нулевой, иначе — не больше периода.
+    pub fn settle(&mut self) {
+        if self.paused {
+            self.acc = 0.0;
+        } else {
+            self.acc = self.acc.min(self.tick);
+        }
+    }
+}
 
 /// Разложение записи пары на слота: шейдеры пишут `uvec2` как
 /// `(slot << PART_BITS) | номер части` (`shaders/common.glsl`, `part_pack`).
@@ -405,5 +454,60 @@ mod tests {
         for l in 1..=10 {
             assert!((0..=3).any(|s| layer_allowed(s, l)), "layer {l} lost");
         }
+    }
+
+    /// Пауза 2 секунды: накопитель не растёт, после снятия — НОЛЬ догоняющих
+    /// тактов. Числа: за 2 с при 20 Гц «набежало бы» 40 тактов, получаем 0,
+    /// а первый такт после снятия — ровно один, по периоду.
+    #[test]
+    fn a_two_second_pause_catches_up_with_zero_ticks() {
+        let mut p = TickPacer::new(0.05);
+        assert!(p.due());
+        p.consumed(); // первый такт сразу
+        p.set_paused(true);
+        let mut ticks = 0;
+        for _ in 0..240 {
+            p.advance(1.0 / 120.0); // 2 с по кадрам
+            if p.due() {
+                ticks += 1;
+                p.consumed();
+            }
+            p.settle();
+        }
+        assert_eq!(ticks, 0, "пауза выдала {ticks} тактов вместо 0");
+        assert_eq!(p.acc, 0.0);
+        p.set_paused(false);
+        // Сразу после снятия — ни одного такта: долга нет.
+        assert!(!p.due(), "после паузы мир догнал {} тактов", p.acc / p.tick);
+        // Период прошёл — ровно один, без пачки.
+        p.advance(0.05);
+        assert!(p.due());
+        p.consumed();
+        assert!(!p.due(), "после одного такта второй взялся из ниоткуда");
+    }
+
+    /// `^` пять раз — ровно пять тактов, между нажатиями мир стоит.
+    #[test]
+    fn five_step_presses_are_exactly_five_ticks() {
+        let mut p = TickPacer::new(0.05);
+        p.set_paused(true);
+        let mut ticks = 0;
+        for _ in 0..5 {
+            p.request_step();
+            let mut per_press = 0;
+            while p.due() {
+                ticks += 1;
+                per_press += 1;
+                p.consumed();
+                if per_press > 1 {
+                    break;
+                }
+            }
+            assert_eq!(per_press, 1, "одно нажатие ^ дало {per_press} тактов");
+            p.advance(1.0); // между нажатиями прошла «секунда»
+            p.settle();
+            assert!(!p.due(), "мир поехал сам между нажатиями");
+        }
+        assert_eq!(ticks, 5);
     }
 }
