@@ -2222,6 +2222,14 @@ fn main() {
     let mut pressed = false;
     let mut press_x = 0.0f32;
     let mut press_y = 0.0f32;
+    /* ПОЗЫ НА МОМЕНТ НАЖАТИЯ. Клик человека — 100–250 мс; шар летит 26 м/с,
+     * то есть зажатие успевает увести его на метры. Выбор обязан решаться по
+     * тому, что было ПОД КУРСОРОМ В НАЖАТИЕ, а не в отпускание: иначе шар
+     * «не выбирается» вовсе (к отпусканию под курсором уже пол/плита), а
+     * неподвижные осколки и кубы — выбираются. Снимок берётся один раз, в
+     * кадре нажатия, и живёт до отпускания. */
+    let mut want_press_poses = false;
+    let mut press_poses: Option<Vec<voxelforge_world::dbg::DbgPose>> = None;
     let mut rmb_pressed = false;
     let mut rmb_x = 0.0f32;
     let mut rmb_y = 0.0f32;
@@ -2251,6 +2259,33 @@ fn main() {
     };
     let pick_env: Option<(f32, f32)> = parse_xy("VF_PICK_AT");
     let click_env: Option<(f32, f32)> = parse_xy("VF_CLICK_AT");
+    /* VF_PICK_HOLD=N — сколько КАДРОВ держится синтетический клик (нажатие на
+     * 3-м, отпускание на 3+N). Человеческий клик — это 100–250 мс, то есть
+     * много кадров; на быстром теле (шар 26 м/с) за них успевает уехать всё,
+     * и выбор обязан решаться по позе НАЖАТИЯ, а не отпускания. */
+    let pick_hold: u64 = std::env::var("VF_PICK_HOLD")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(3)
+        .clamp(1, 240);
+    /* VF_PICK_SCAN="x0,y0,x1,y1,step[,кадр]" — перебор лучей по сетке
+     * пикселей ОДИН раз (по умолчанию — в кадре клика, 6-м): мыши в headless
+     * нет, а ответить на «попадает ли тело хоть где-то в своей проекции»
+     * можно только им. Кадр задаётся, когда тело надо поймать позже (шар
+     * после полёта). */
+    let pick_scan: Option<((f32, f32, f32, f32), f32)> = std::env::var("VF_PICK_SCAN")
+        .ok()
+        .and_then(|s| {
+            let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() >= 5 && v[4] > 0.0).then(|| ((v[0], v[1], v[2], v[3]), v[4]))
+        });
+    let pick_scan_frame: u64 = std::env::var("VF_PICK_SCAN")
+        .ok()
+        .and_then(|s| s.split(',').nth(5).and_then(|x| x.trim().parse().ok()))
+        .unwrap_or(6);
+    /* Перебор — ОДИН раз, в том же кадре, где клик (VF_PICK_AT жмёт на 3-м,
+     * отпускает на 6-м). Иначе сетка считалась бы каждый кадр. */
+    let mut pick_scan_pending = pick_scan.is_some();
     let mut frames = 0u64;
     let mut frame_no = 0u64;
     let mut t0 = std::time::Instant::now();
@@ -2414,7 +2449,7 @@ fn main() {
         /* Синтетический клик: подмена полей ввода, ровно как их заполнил бы
          * `vf_view_poll` (см. разбор полей у объявления `pick_env`). */
         for (xy, down_at, up_at) in [
-            (pick_env.as_ref(), 3u64, 6u64),
+            (pick_env.as_ref(), 3u64, 3 + pick_hold),
             (click_env.as_ref(), 4, 4),
         ] {
             let Some((x, y)) = xy else { continue };
@@ -2442,6 +2477,10 @@ fn main() {
             press_x = input.mx;
             press_y = input.my;
             pressed = true;
+            /* Снимок поз — в ЭТОМ кадре, ниже (`out` уже посчитан). Старый
+             * снимок не переживает новое нажатие. */
+            want_press_poses = true;
+            press_poses = None;
         }
         if input.rmb_pressed != 0 {
             rmb_x = input.mx;
@@ -2872,20 +2911,28 @@ fn main() {
          * Луч из глаза через пиксель курсора; попадание — ближайший OBB.
          * Позы тел — те же интерполированные, что видит кадр (`frame_pose` +
          * `out.alpha`), иначе выбор «мимо» на быстрых телах. Результат —
-         * только id для фильтра отрисовки: в такт он не уходит. */
-        if let Some((mx, my)) = pick_at.take() {
+         * только id для фильтра отрисовки: в такт он не уходит.
+         *
+         * `VF_PICK_SCAN="x0,y0,x1,y1,step[,кадр]"` — тот же луч, но по СЕТКЕ
+         * пикселей, без выбора: печатает, на каких пикселях и какое тело
+         * ловится. Нужен приёмке: мышью в headless не кликнуть, а вопрос
+         * «попадает ли тело ХОТЬ ГДЕ-ТО в своей проекции» решается только
+         * перебором (выбор при этом не меняется — наблюдатель). */
+        if pick_at.is_some() || pick_scan_pending || want_press_poses {
             use voxelforge_world::dbg::DbgPose;
             let tan = (1.05f32 * 0.5).tan();
-            let ndcx = 2.0 * mx / aw.max(1) as f32 - 1.0;
-            let ndcy = 2.0 * my / ah.max(1) as f32 - 1.0;
             let f = cam.forward();
             let r = cam.right();
             let u = cross(r, f);
-            let dir = norm([
-                f[0] + r[0] * ndcx * tan * aspect - u[0] * ndcy * tan,
-                f[1] + r[1] * ndcx * tan * aspect - u[1] * ndcy * tan,
-                f[2] + r[2] * ndcx * tan * aspect - u[2] * ndcy * tan,
-            ]);
+            let ray = |mx: f32, my: f32| -> [f32; 3] {
+                let ndcx = 2.0 * mx / aw.max(1) as f32 - 1.0;
+                let ndcy = 2.0 * my / ah.max(1) as f32 - 1.0;
+                norm([
+                    f[0] + r[0] * ndcx * tan * aspect - u[0] * ndcy * tan,
+                    f[1] + r[1] * ndcx * tan * aspect - u[1] * ndcy * tan,
+                    f[2] + r[2] * ndcx * tan * aspect - u[2] * ndcy * tan,
+                ])
+            };
             let mut poses: Vec<DbgPose> = Vec::with_capacity(out.bodies.len());
             for (i, b) in out.bodies.iter().enumerate() {
                 if !b.alive {
@@ -2906,17 +2953,87 @@ fn main() {
                     box_h: b.box_half,
                 });
             }
-            let hit = voxelforge_world::dbg_view::pick_body(&poses, eye, dir);
-            sel_id = hit;
-            match hit {
-                Some(id) => println!(
-                    "[pick] sel {id} · попадание ЛКМ ({},{} px, тел в кадре {})",
-                    mx as i32, my as i32, poses.len()
-                ),
-                None => println!(
-                    "[pick] мимо ({},{} px): выбор снят, показываем всё",
-                    mx as i32, my as i32
-                ),
+            if let Some((scan, step)) =
+                pick_scan.filter(|_| pick_scan_pending && frame_no >= pick_scan_frame)
+            {
+                pick_scan_pending = false;
+                /* Габариты — в строку: «мимо везде» и «габарит 2 см» — разные
+                 * болезни, и по одному счётчику их не различить. */
+                let boxes: Vec<String> = poses
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "id{} c({:.3},{:.3},{:.3}) h({:.3},{:.3},{:.3})",
+                            p.id, p.box_c[0], p.box_c[1], p.box_c[2], p.box_h[0], p.box_h[1], p.box_h[2]
+                        )
+                    })
+                    .collect();
+                println!(
+                    "[pick] scan frame {frame_no}: bodies {}: {}",
+                    poses.len(),
+                    boxes.join(" | ")
+                );
+                let (x0, y0, x1, y1) = scan;
+                let mut hits: Vec<(i32, i32, u64)> = Vec::new();
+                let mut per_id: std::collections::BTreeMap<u64, (usize, i32, i32, i32, i32)> =
+                    Default::default();
+                let mut my = y0;
+                while my <= y1 {
+                    let mut mx = x0;
+                    while mx <= x1 {
+                        if let Some(id) = voxelforge_world::dbg_view::pick_body(&poses, eye, ray(mx, my)) {
+                            let e = per_id
+                                .entry(id)
+                                .or_insert((0, mx as i32, my as i32, mx as i32, my as i32));
+                            e.0 += 1;
+                            e.1 = e.1.min(mx as i32);
+                            e.2 = e.2.min(my as i32);
+                            e.3 = e.3.max(mx as i32);
+                            e.4 = e.4.max(my as i32);
+                            if hits.len() < 40 {
+                                hits.push((mx as i32, my as i32, id));
+                            }
+                        }
+                        mx += step;
+                    }
+                    my += step;
+                }
+                let ids: Vec<String> = per_id
+                    .iter()
+                    .map(|(id, (n, x0, y0, x1, y1))| format!("{id}:{n} x{x0}..{x1} y{y0}..{y1}"))
+                    .collect();
+                println!(
+                    "[pick] scan {}x{} px step {} → hits {}: {}",
+                    (x1 - x0) as i32,
+                    (y1 - y0) as i32,
+                    step,
+                    hits.len(),
+                    if ids.is_empty() { "none".into() } else { ids.join(" ") }
+                );
+                for (mx, my, id) in hits.iter().take(8) {
+                    println!("[pick] scan hit ({mx},{my}) → {id}");
+                }
+            }
+            if want_press_poses {
+                want_press_poses = false;
+                press_poses = Some(poses.clone());
+            }
+            if let Some((mx, my)) = pick_at.take() {
+                /* Поза НАЖАТИЯ, а не отпускания (см. объявление press_poses).
+                 * Нет снимка (нажатия не было в кадре) — текущие позы. */
+                let pick_poses = press_poses.take().unwrap_or_else(|| poses.clone());
+                let hit = voxelforge_world::dbg_view::pick_body(&pick_poses, eye, ray(mx, my));
+                sel_id = hit;
+                match hit {
+                    Some(id) => println!(
+                        "[pick] sel {id} · попадание ЛКМ ({},{} px, тел в кадре {})",
+                        mx as i32, my as i32, poses.len()
+                    ),
+                    None => println!(
+                        "[pick] мимо ({},{} px): выбор снят, показываем всё",
+                        mx as i32, my as i32
+                    ),
+                }
             }
         }
         /* Кто в этом кадре есть и кого реально нарисовали: тело живое, а формы

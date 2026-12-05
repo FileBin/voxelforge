@@ -297,14 +297,21 @@ fn highlight_selected(b: &mut Bld, poses: &[DbgPose], sel_slot: Option<u32>) {
 }
 
 /// Импульсы (слой 6): стрелки Δv у центров тел A и B слота контакта;
-/// длина ∝ |Δv| (коэффициент — показ, не физика).
-fn impulses_layer(b: &mut Bld, t: &TraceTick, layer_on: bool) -> usize {
+/// длина ∝ |Δv| (коэффициент — показ, не физика). `sel_slot` — только
+/// импульсы выбранного тела: в режиме контактов стрелки чужих пар читались
+/// как «контакты всех тел сразу».
+fn impulses_layer(b: &mut Bld, t: &TraceTick, layer_on: bool, sel_slot: Option<u32>) -> usize {
     if !layer_on {
         return 0;
     }
     let mut drawn = 0;
     for (k, im) in t.impulses.iter().enumerate() {
         let a = k / CAP;
+        if let Some(s) = sel_slot {
+            if a as u32 != s {
+                continue;
+            }
+        }
         let pa = pose_by_slot(&t.poses, a as u32);
         for (side, dv) in [(0usize, im[0]), (1usize, im[1])] {
             let mag = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
@@ -331,12 +338,18 @@ fn impulses_layer(b: &mut Bld, t: &TraceTick, layer_on: bool) -> usize {
 
 /// Сдвиг депенетрации (слой 7): стрелка от центра тела на величину
 /// сдвига ×30 (миллиметры не видно в натуральную величину); красная при
-/// сдвиге > 5 мм — коррекция упёрлась в потолок.
-fn dep_layer(b: &mut Bld, poses: &[DbgPose], dep: &[[f32; 4]]) -> usize {
+/// сдвиге > 5 мм — коррекция упёрлась в потолок. `sel_slot` — только
+/// выбранное тело (см. `impulses_layer`).
+fn dep_layer(b: &mut Bld, poses: &[DbgPose], dep: &[[f32; 4]], sel_slot: Option<u32>) -> usize {
     let mut drawn = 0;
     for (i, d) in dep.iter().enumerate() {
         if d[3] <= 0.5 {
             continue;
+        }
+        if let Some(s) = sel_slot {
+            if i as u32 != s {
+                continue;
+            }
         }
         let Some(p) = pose_by_slot(poses, i as u32) else { continue };
         let mag = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
@@ -352,16 +365,25 @@ fn dep_layer(b: &mut Bld, poses: &[DbgPose], dep: &[[f32; 4]]) -> usize {
 
 /// CCD (слой 8): событие — точка касания, нормаль удара, метла от позы
 /// тела вдоль v·dt·t (если поза тела известна).
-fn ccd_layer(b: &mut Bld, poses: &[DbgPose], ccd: &[[f32; 12]], layer_on: bool) -> usize {
+fn ccd_layer(b: &mut Bld, poses: &[DbgPose], ccd: &[[f32; 12]], layer_on: bool, sel_slot: Option<u32>) -> usize {
     if !layer_on {
         return 0;
     }
     let rgb = [1.0, 0.45, 0.15];
     for e in ccd {
-        // ev0 = (энергия, тело, партнёр, t), ev1 = (нормаль, глубина),
-        // ev2 = (точка касания, |импульс|) — тот же расклад, что у impact.
+        /* ev0 = (энергия, тело, партнёр, t), ev1 = (нормаль, глубина),
+         * ev2 = (точка касания, |импульс|) — тот же расклад, что у impact. */
         let n = [e[4], e[5], e[6]];
         let p = [e[8], e[9], e[10]];
+        /* Событие — у ПАРЫ: при выбранном теле остаются только его удары
+         * (о любой конец). */
+        if let Some(s) = sel_slot {
+            let (bd, pr) = (e[1], e[2]);
+            let hit_sel = (bd.is_finite() && bd as u32 == s) || (pr.is_finite() && pr as u32 == s);
+            if !hit_sel {
+                continue;
+            }
+        }
         let t_hit = e[3].clamp(0.0, 1.0);
         b.dot(p, 0.04 + 0.06 * t_hit, rgb, 1.0);
         b.arrow(p, [n[0] * 0.2, n[1] * 0.2, n[2] * 0.2], rgb, 1.0);
@@ -467,7 +489,62 @@ fn sel_keeps_pair(pr: &[u32; 2], sel_slot: Option<u32>) -> bool {
 fn sel_keeps_contact(c: &crate::dbg::DbgContact, sel_slot: Option<u32>) -> bool {
     match sel_slot {
         None => true,
+        // `other` — слот партнёра (у статики его нет: −1), `a` — владелец
+        // списка. Контакт остаётся, только если выбор на ЛЮБОМ из концов.
         Some(s) => c.a == s || c.other == s as i32,
+    }
+}
+
+/// Сколько контактов остаётся после фильтра выбора (без выбора — все).
+/// Число идёт в HUD: по нему приёмка видит, что фильтр сработал
+/// (`contacts 1` на сцене с двумя контактами разных пар при `sel N`).
+fn contacts_kept(contacts: &[crate::dbg::DbgContact], sel_slot: Option<u32>) -> usize {
+    contacts.iter().filter(|c| sel_keeps_contact(c, sel_slot)).count()
+}
+
+/// ЦВЕТ СОСЕДЕЙ ВЫБРАННОГО ТЕЛА. Выбранное — янтарное (`highlight_selected`),
+/// его соседи по парам и контактам — синие: видно, «с чем» взаимодействует
+/// выбранное, и это НЕ путается с его собственной рамкой.
+pub const NEIGHBOR_RGB: [f32; 3] = [0.25, 0.45, 1.0];
+
+/// Синие рамки СОСЕДЕЙ выбранного тела (тела из `slots`, кроме самого
+/// выбранного). Без выбора не рисует ничего.
+fn neighbor_wire(b: &mut Bld, poses: &[DbgPose], slots: &[u32], sel_slot: Option<u32>) {
+    let Some(sel) = sel_slot else { return };
+    let mut done: Vec<u32> = Vec::new();
+    for &slot in slots {
+        if slot == sel || done.contains(&slot) {
+            continue;
+        }
+        let Some(p) = pose_by_slot(poses, slot) else { continue };
+        if !p.alive || p.nan {
+            continue;
+        }
+        done.push(slot);
+        b.wire(obb_center(p), [end_radius(p); 3], NEIGHBOR_RGB, 0.9);
+    }
+}
+
+/// Соседи выбранного тела ПО ПАРАМ: второй конец каждой пары с ним.
+fn pair_neighbors(pairs: &[[u32; 2]], sel: u32, out: &mut Vec<u32>) {
+    for pr in pairs {
+        if pr[0] == sel {
+            out.push(pr[1]);
+        } else if pr[1] == sel {
+            out.push(pr[0]);
+        }
+    }
+}
+
+/// Соседи выбранного тела ПО КОНТАКТАМ: второй конец каждого его контакта
+/// (у статики партнёра нет: `other` = −1).
+fn contact_neighbors(contacts: &[crate::dbg::DbgContact], sel: u32, out: &mut Vec<u32>) {
+    for c in contacts {
+        if c.a == sel && c.other >= 0 {
+            out.push(c.other as u32);
+        } else if c.other == sel as i32 {
+            out.push(c.a);
+        }
     }
 }
 
@@ -476,6 +553,12 @@ fn sel_keeps_contact(c: &crate::dbg::DbgContact, sel_slot: Option<u32>) -> bool 
 /// лежать в буфере несколько раз (запись на ЧАСТЬ тела —
 /// `sdf_pairs_parts.comp`), а одна и та же линия дважды не нужна.
 /// `sel_slot` — показывать только пары с этим телом (None — все).
+///
+/// ПРИ ВЫБОРЕ каркасы концов здесь НЕ рисуются: соседи выбранного получают
+/// ЯВНО СИНЮЮ рамку в `draw_tick_sel` (`NEIGHBOR_RGB`), а не случайный цвет
+/// пары — раньше «подсвечивало синим всех соседей, хоть это даже не за что»,
+/// и было не понять, кто сосед, а кто просто попал в кадр. Итог: выбранное —
+/// янтарное, его соседи по парам — синие, остальные тела чистые.
 fn pairs_layer(b: &mut Bld, poses: &[DbgPose], pairs: &[[u32; 2]], sel_slot: Option<u32>) -> usize {
     let mut drawn = 0;
     let mut seen: Vec<[u32; 2]> = Vec::new();
@@ -495,13 +578,17 @@ fn pairs_layer(b: &mut Bld, poses: &[DbgPose], pairs: &[[u32; 2]], sel_slot: Opt
                 b.line(obb_center(a), obb_center(bb), rgb, 0.9);
                 // Бокс — на КАЖДОМ конце, вокруг ЕГО центра: при 10 парах это
                 // до 20 боксов в разных местах, а не один общий у мирового нуля.
-                for p in [a, bb] {
-                    b.wire(obb_center(p), [end_radius(p); 3], rgb, 0.35);
-                }
+                if sel_slot.is_none() {
+                        for p in [a, bb] {
+                            b.wire(obb_center(p), [end_radius(p); 3], rgb, 0.35);
+                        }
+                    }
             }
             // Партнёр без позы (статика/мёртвое тело): маяк на живом конце.
             (Some(p), None) | (None, Some(p)) => {
-                b.wire(obb_center(p), [end_radius(p); 3], rgb, 0.5);
+                if sel_slot.is_none() {
+                    b.wire(obb_center(p), [end_radius(p); 3], rgb, 0.5);
+                }
             }
             (None, None) => continue,
         }
@@ -536,17 +623,31 @@ pub fn draw_tick_sel(t: &TraceTick, layer_set: u32, sel: Option<u64>) -> DbgLine
             deep_mm = pen * 1000.0;
         }
     }
-    let n_imp = impulses_layer(&mut b, t, on(6));
+    let n_imp = impulses_layer(&mut b, t, on(6), sel_slot);
     if on(7) {
-        dep_layer(&mut b, &t.poses, &t.dep);
+        dep_layer(&mut b, &t.poses, &t.dep, sel_slot);
     }
-    let n_ccd = ccd_layer(&mut b, &t.poses, &t.ccd, on(8));
+    let n_ccd = ccd_layer(&mut b, &t.poses, &t.ccd, on(8), sel_slot);
     if on(9) {
         integrate_layer(&mut b, &t.poses);
     }
     // Сон был вызван вне on(10): в наборах «пары»/«контакты» из него
     // текли штыри, и послойный счётчик (`VF_DBG_LAYER`) показывал не слой.
     let n_sleep = if on(10) { sleep_layer(&mut b, &t.poses) } else { 0 };
+    /* СОСЕДИ ВЫБРАННОГО — СИНИМ. Источник — включённый слой: набор «пары» даёт
+     * соседей по парам, «контакты» — по контактам, «всё» — объединение
+     * (дубли снимает `neighbor_wire`). Соседи рисуются ДО янтарной рамки,
+     * чтобы выбранное всегда было сверху. */
+    if let Some(s) = sel_slot {
+        let mut neigh: Vec<u32> = Vec::new();
+        if on(3) {
+            pair_neighbors(&t.pairs, s, &mut neigh);
+        }
+        if on(5) {
+            contact_neighbors(&t.contacts, s, &mut neigh);
+        }
+        neighbor_wire(&mut b, &t.poses, &neigh, sel_slot);
+    }
     /* Выбранное тело — поверх слоёв и независимо от набора Tab. */
     highlight_selected(&mut b, &t.poses, sel_slot);
     let mut hud = format!(
@@ -555,7 +656,7 @@ pub fn draw_tick_sel(t: &TraceTick, layer_set: u32, sel: Option<u64>) -> DbgLine
         t.poses.len(),
         t.pairs.len(),
         t.pairs_dropped,
-        t.contacts.len(),
+        contacts_kept(&t.contacts, sel_slot),
         n_imp,
         n_ccd,
         n_sleep,
@@ -754,13 +855,13 @@ pub fn draw_stage_with_sel(
                 poses: poses.to_vec(),
                 ..Default::default()
             };
-            impulses_layer(&mut b, &t, true);
+            impulses_layer(&mut b, &t, true, sel_slot);
         }
         7 => {
-            dep_layer(&mut b, poses, &s.dep);
+            dep_layer(&mut b, poses, &s.dep, sel_slot);
         }
         8 => {
-            ccd_layer(&mut b, poses, &s.ccd, true);
+            ccd_layer(&mut b, poses, &s.ccd, true, sel_slot);
         }
         9 => {
             integrate_layer(&mut b, poses);
@@ -769,6 +870,17 @@ pub fn draw_stage_with_sel(
             sleep_layer(&mut b, poses);
         }
         _ => {}
+    }
+    /* Соседи выбранного — синим и на снимке стадии: источник ровно тот слой,
+     * что показывает снимок (пары → соседи по парам, контакты → по контактам). */
+    if let Some(sl) = sel_slot {
+        let mut neigh: Vec<u32> = Vec::new();
+        if s.layer == 3 {
+            pair_neighbors(&s.pairs, sl, &mut neigh);
+        } else if s.layer == 5 {
+            contact_neighbors(&s.contacts, sl, &mut neigh);
+        }
+        neighbor_wire(&mut b, poses, &neigh, sel_slot);
     }
     /* Выбранное тело подсвечиваем и на снимке стадии; если выбор был, а тела
      * в этой записи нет — HUD это скажет. */
@@ -831,7 +943,11 @@ pub fn draw_stage_with_sel(
         s.layer,
         poses.len(),
         s.n_pairs.max(s.pairs.len() as u32),
-        s.n_contacts.max(s.contacts.len() as u32),
+        if sel_slot.is_some() {
+            contacts_kept(&s.contacts, sel_slot) as u32
+        } else {
+            s.n_contacts.max(s.contacts.len() as u32)
+        },
         s.ms,
         note
     );
@@ -1301,20 +1417,81 @@ mod tests {
         assert_eq!(id, Some(501), "ближнее тело должно побеждать: {id:?}");
     }
 
+    /// Есть ли в кадре линия ровно такого цвета (проверка «синих» соседей).
+    fn has_color(d: &DbgLines, rgb: [f32; 3]) -> bool {
+        d.cols.chunks_exact(4).any(|c| {
+            (c[0] - rgb[0]).abs() < 1e-3 && (c[1] - rgb[1]).abs() < 1e-3 && (c[2] - rgb[2]).abs() < 1e-3
+        })
+    }
+
+    /// Сколько линий нарисовано ровно таким цветом.
+    fn count_color(d: &DbgLines, rgb: [f32; 3]) -> usize {
+        d.cols
+            .chunks_exact(4)
+            .filter(|c| {
+                (c[0] - rgb[0]).abs() < 1e-3 && (c[1] - rgb[1]).abs() < 1e-3 && (c[2] - rgb[2]).abs() < 1e-3
+            })
+            .count()
+            / 2
+    }
+
     #[test]
     fn pair_filter_keeps_only_pairs_of_the_selected_body() {
         let t = three_bodies(); // id = слот + 500: слот 0 → 500, слот 1 → 501
         let all = draw_tick(&t, 1); // набор «пары»: 2 линии + 4 каркаса по 12
         assert_eq!(all.n, 2 + 4 * 12);
+        assert_eq!(all.boxes, 4, "без выбора каркас есть на концах КАЖДОЙ пары");
+        assert!(
+            !has_color(&all, NEIGHBOR_RGB),
+            "без выбора синих соседей быть не может"
+        );
         /* Подсветка выбранного — 2 рамки по 12 рёбер, не слой данных. */
         let hl = 2 * 12;
         let sel_mid = draw_tick_sel(&t, 1, Some(501)); // тело 1 — в обеих парах
-        assert_eq!(sel_mid.boxes, 4 + 2, "обе пары + две рамки подсветки");
-        assert_eq!(sel_mid.n, all.n + hl);
+        /* Соседи тела 1 — это тела 0 и 2: два СИНИХ каркаса + янтарная
+         * подсветка. Каждый сосед — ровно 12 синих рёбер. */
+        assert_eq!(
+            count_color(&sel_mid, NEIGHBOR_RGB),
+            2 * 12,
+            "соседи выбранного обязаны быть подсвечены СИНИМ"
+        );
+        assert_eq!(sel_mid.boxes, 2 + 2, "два синих каркаса + две рамки выбранного");
+        assert_eq!(sel_mid.n, 2 + 2 * 12 + hl, "две линии пар + 2 синих + подсветка");
         let sel_end = draw_tick_sel(&t, 1, Some(500)); // тело 0 — только пара [0,1]
-        assert_eq!(sel_end.n, 1 + 2 * 12 + hl, "линия пары + два каркаса + подсветка");
+        assert_eq!(
+            count_color(&sel_end, NEIGHBOR_RGB),
+            12,
+            "у тела 0 один сосед — одна синяя рамка"
+        );
+        assert_eq!(sel_end.n, 1 + 12 + hl, "линия пары + сосед + подсветка");
         assert!(sel_end.n < sel_mid.n, "фильтр обязан убирать линии");
         assert!(sel_end.hud.contains("sel 500"), "HUD не назвал выбор: {}", sel_end.hud);
+    }
+
+    /// КЛИК ПО ВИДИМОМУ КРАЮ ШАРА — ЭТО КЛИК ПО ШАРУ.
+    ///
+    /// Коробка шара, посчитанная по разметке тетов, мельче нарисованной сферы
+    /// (r=0.14 → 0.105): клик в 12 см от центра попадал в пустоту, и шар
+    /// «не выбирался» ровно у своей кромки. Здесь и держится требование: коробка
+    /// шара — по радиусу, и луч, проходящий в 0.12 от центра, его выбирает.
+    #[test]
+    fn a_ray_through_the_rim_of_a_ball_picks_it() {
+        let ball = DbgPose {
+            box_c: [0.0; 3],
+            box_h: [0.14; 3], // радиус шара, а не полуразмер разметки тетов
+            ..pose(0, 0.0)
+        };
+        let poses = vec![ball];
+        // Луч вдоль +z на 0.12 в стороне от центра: внутри сферы r=0.14,
+        // снаружи коробки 0.105 (плюс 1 см допуска = 0.115).
+        let hit = pick_body(&poses, [0.12, 0.0, -5.0], [0.0, 0.0, 1.0]);
+        assert_eq!(hit, Some(500), "край шара обязан выбираться: {hit:?}");
+        let thin = vec![DbgPose { box_h: [0.105; 3], ..poses[0] }];
+        assert_eq!(
+            pick_body(&thin, [0.12, 0.0, -5.0], [0.0, 0.0, 1.0]),
+            None,
+            "это и был баг: коробка по тетам (0.105) короче видимой сферы (0.14)"
+        );
     }
 
     #[test]
@@ -1322,10 +1499,49 @@ mod tests {
         let t = three_bodies();
         let all = draw_tick(&t, 2); // набор «контакты»: 2 контакта × 6 линий
         assert_eq!(all.n, 2 * 6);
+        assert!(all.hud.contains("contacts 2"), "без выбора видны оба: {}", all.hud);
+        assert!(!has_color(&all, NEIGHBOR_RGB), "без выбора синих соседей нет");
         let sel = draw_tick_sel(&t, 2, Some(500)); // у тела 0 один контакт
         let hl = 2 * 12;
-        assert_eq!(sel.n - hl, 6, "после фильтра остался ровно один контакт");
-        assert!(sel.n - hl < all.n, "контакты не отфильтрованы");
+        /* Контакт тела 0 — с телом 1: оно СОСЕД и подсвечено синим (12 рёбер). */
+        assert_eq!(
+            count_color(&sel, NEIGHBOR_RGB),
+            12,
+            "сосед по контакту обязан быть синим"
+        );
+        assert_eq!(sel.n - hl - 12, 6, "после фильтра остался ровно один контакт");
+        assert!(sel.n - hl - 12 < all.n, "контакты не отфильтрованы");
+        assert!(
+            sel.hud.contains("contacts 1"),
+            "HUD обязан назвать ЧИСЛО ПОСЛЕ фильтра (1, а не 2): {}",
+            sel.hud
+        );
+    }
+
+    /// Стрелки солвера — тоже только выбранного тела: в наборе «контакты»
+    /// (слой 6 импульсы) чужие стрелки читались как «контакты всех тел сразу».
+    #[test]
+    fn impulse_arrows_follow_the_selection_too() {
+        let mut t = three_bodies();
+        /* Импульсы лежат как контакты: CAP записей на тело, тело = k / CAP
+         * (CAP=64), поэтому «импульс второго тела» — это индекс CAP. */
+        let cap = crate::sim::CAP;
+        let mut imp = vec![[[0.0f32; 3]; 2]; 2 * cap];
+        imp[0] = [[0.5, 0.0, 0.0], [-0.5, 0.0, 0.0]]; // тело 0
+        imp[cap] = [[0.0, 0.5, 0.0], [0.0, -0.5, 0.0]]; // тело 1
+        t.impulses = imp;
+        let all = draw_tick(&t, 2);
+        let sel = draw_tick_sel(&t, 2, Some(501)); // слот 1 — только его импульс
+        /* Контакты дают по стрелке нормали (2 без выбора, 2 и с выбором: тело
+         * 1 стоит в ОБЕИХ записях) — вычитаем их, чтобы число проверяло
+         * ИМЕННО импульсы. */
+        assert_eq!(all.arrows - 2, 4, "без выбора — оба тела пары, по две стрелки");
+        assert_eq!(
+            sel.arrows - 2,
+            2,
+            "с выбором — только стрелки выбранного: {}",
+            sel.arrows
+        );
     }
 
     #[test]
