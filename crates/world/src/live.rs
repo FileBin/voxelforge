@@ -350,6 +350,17 @@ pub struct LiveBody {
     /// Считается в `rebuild()` — там же, где локальные тетраэдры.
     pub sdf_shift: [f32; 3],
     local: Vec<[[f32; 3]; 4]>,
+    /// Габарит тела в ЕГО системе (OBB режима F3+B и ВЫБОР МЫШЬЮ). Считается
+    /// там же, где `local` (`rebuild`), и больше не пересчитывается: локальные
+    /// теты живут неизменными от рождения тела до раскола, а обход всех вершин
+    /// в каждом такте стоил бы дороже, чем выбор мышью стоит вообще.
+    ///
+    /// ПОЧЕМУ КЭШ. Раньше коробку строил хост в такте и ТОЛЬКО когда включён
+    /// дебаггер (или F3+B). С выключенным дебаггером в снимок кадра уезжала
+    /// пустая коробка, `pick_body` получал вырожденный OBB 2×2×2 см вокруг
+    /// центроида — и ЛКМ «не выбирала тела»: луч проходил мимо всех, кроме
+    /// точного попадания в центр. Теперь коробка есть всегда и бесплатно.
+    box_local: crate::bbox::LocalBox,
     pub mesh: i32,
     pub lines: i32,
     pub kind: Kind,
@@ -418,6 +429,9 @@ impl LiveBody {
                 })
             })
             .collect();
+        /* Габарит — здесь же: локальные теты больше не меняются, и выбор мышью
+         * получает OBB без всякой работы в такте (см. поле `box_local`). */
+        self.box_local = box_from_local(&self.local, self.radius);
     }
 
     pub fn radius_of(&self) -> f32 {
@@ -433,20 +447,14 @@ impl LiveBody {
     /// Габарит тела в СИСТЕМЕ ТЕЛА (OBB режима F3+B): полуразмеры и центр
     /// относительно центроида. Считается по ЛОКАЛЬНЫМ вершинам тетов — то есть
     /// это габарит того, что реально нарисовано, а не поля (поле шире тетов).
+    ///
+    /// Числа уже посчитаны в `rebuild` (`box_local`): тело без локальных тетов
+    /// (ещё не собранное/уже уничтоженное) отдаёт куб по радиусу — как раньше.
     pub fn local_box(&self) -> crate::bbox::LocalBox {
         if self.local.is_empty() {
             return crate::bbox::LocalBox::cube(self.radius);
         }
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for t in &self.local {
-            for p in t {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(p[k]);
-                    hi[k] = hi[k].max(p[k]);
-                }
-            }
-        }
-        crate::bbox::box_from_bounds(lo, hi, false, self.radius)
+        self.box_local
     }
 
     /// Тетраэдры в системе тела, ПОВЁРНУТЫЕ, но без переноса: `collide::build`
@@ -495,6 +503,21 @@ pub fn model_matrix(pos: [f64; 3], quat: [f64; 4]) -> [f32; 16] {
         (2.0 * (xz + wy)) as f32, (2.0 * (yz - wx)) as f32, (1.0 - 2.0 * (xx + yy)) as f32, 0.0,
         pos[0] as f32, pos[1] as f32, pos[2] as f32, 1.0,
     ]
+}
+
+/// Габарит по локальным тетам: единственное место, где считается OBB тела
+/// (вызывается из `LiveBody::rebuild`). Пустой список — коробка по радиусу.
+fn box_from_local(local: &[[[f32; 3]; 4]], radius: f32) -> crate::bbox::LocalBox {
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for t in local {
+        for p in t {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+    }
+    crate::bbox::box_from_bounds(lo, hi, local.is_empty(), radius)
 }
 
 /// Матрица модели ГАБАРИТА тела (F3+B): `translate(pos + R·center) · R ·
@@ -1148,6 +1171,7 @@ fn scene_plate() -> (Params, LiveBody, Vec<GpuBody>) {
         sdf: Some(plate.sdf().clone()),
         sdf_shift: [0.0; 3],
         local: Vec::new(),
+        box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
         mesh: -1,
         lines: -1,
         kind: Kind::Target,
@@ -2726,6 +2750,7 @@ impl Live {
                 origin: [0.0; 3],
                 level_cap: 0,
                 local: Vec::new(),
+                box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
                 mesh: -1,
                 lines: -1,
                 kind: Kind::Shard,
@@ -3562,6 +3587,7 @@ impl Live {
                 sdf_shift: [0.0; 3],
                 level_cap: fr.level_cap,
                 local: Vec::new(),
+                box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
                 mesh: -1,
                 lines: -1,
                 kind,
@@ -3938,6 +3964,7 @@ impl Live {
                 sdf_shift: [0.0; 3],
                 level_cap: tb.level_cap,
                 local: Vec::new(),
+                box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
                 mesh: -1,
                 lines: -1,
                 kind: Kind::Shard,
@@ -4313,6 +4340,7 @@ impl Live {
             sdf: ball.sdf.get().cloned(),
             sdf_shift: [0.0; 3],
             local: Vec::new(),
+            box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
             mesh: -1,
             lines: -1,
             kind: Kind::Bullet,
@@ -4410,6 +4438,7 @@ impl Live {
             sdf: tb.sdf.get().cloned(),
             sdf_shift: [0.0; 3],
             local: Vec::new(),
+            box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
             mesh: -1,
             lines: -1,
             kind,
@@ -4653,6 +4682,7 @@ impl Live {
                 origin: [0.0; 3],
                 level_cap: 0,
                 local: Vec::new(),
+                box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
                 mesh: -1,
                 lines: -1,
                 kind: Kind::Shard,
@@ -5178,6 +5208,7 @@ fn live_body_from_rec(rec: &crate::snapshot::BodyRec) -> LiveBody {
         }),
         sdf_shift: [0.0; 3],
         local: Vec::new(),
+        box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
         mesh: -1,
         lines: -1,
         kind: match rec.kind {
@@ -5527,6 +5558,7 @@ mod inertia_tests {
             sdf: None,
             sdf_shift: [0.0; 3],
             local: Vec::new(),
+            box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
             mesh: -1,
             lines: -1,
             kind: Kind::Shard,

@@ -1,14 +1,17 @@
-// Живая демка: окно Vulkan, орбита мышью, стрельба, повторный раскол.
+// Живая демка: окно Vulkan, обзор мышью, выбор тела кликом, стрельба, раскол.
 //
 //   nix run .#live
 //
-// ЛКМ — орбита (клик без движения = выстрел), ПКМ/Shift — пан, колесо — зум,
-// ПРОБЕЛ/F — выстрел в центр, T — каркас тетраэдров, R — сброс.
+// ЛКМ — обзор (клик без движения = ВЫБОР ТЕЛА), ПКМ — снять выбор, ПРОБЕЛ/F —
+// выстрел в центр, T — каркас тетраэдров, F7 — дебаггер, R — сброс.
 use std::ffi::{c_char, c_void, CString};
 
 use voxelforge_world::live::{model_matrix, Live};
 use voxelforge_world::perf::{Rates, RatesOut, VfPerfRow, VfRatesView, VfSceneCounts};
 use voxelforge_world::sim::find_shaders;
+/// Вход окна (зеркало `vf_input` из C) живёт в БИБЛИОТЕКЕ: там его размер и
+/// смещения полей пинит тест `cargo test --lib` — см. `view_input`.
+use voxelforge_world::view_input::VfInput;
 
 /// VF_SPLIT_LOG: Ctrl+C обязан довести прогон до СВОДКИ журнала раскола, а не
 /// убить процесс без неё. Обработчик ставится ТОЛЬКО под флагом; без него
@@ -29,52 +32,6 @@ unsafe extern "C" {
 struct VfStatus {
     code: i32,
     msg: *const c_char,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct VfInput {
-    alive: i32,
-    resized: i32,
-    width: u32,
-    height: u32,
-    mx: f32,
-    my: f32,
-    dx: f32,
-    dy: f32,
-    wheel: f32,
-    lmb: i32,
-    rmb: i32,
-    lmb_pressed: i32,
-    rmb_pressed: i32,
-    key_space: i32,
-    key_r: i32,
-    key_t: i32,
-    key_f: i32,
-    key_f3: i32,
-    key_b: i32,
-    /// F5 — снимок сцены в файл (порядок полей обязан совпадать с `vf_input` в C).
-    key_f5: i32,
-    key_w: i32,
-    key_a: i32,
-    key_s: i32,
-    key_d: i32,
-    key_q: i32,
-    key_e: i32,
-    /// Дебаггер кадров (docs/plan-physics-debugger.md): F3+D вкл/выкл,
-    /// Tab — набор слоёв, стрелки — шаг такта/стадии. Фронт нажатия.
-    key_f3d: i32,
-    /// F7 — одиночный переключатель дебаггера (F3+D остаётся альтернативой).
-    key_f7: i32,
-    key_tab: i32,
-    key_up: i32,
-    key_down: i32,
-    key_left: i32,
-    key_right: i32,
-    /// P — пауза/продолжить дебаггера (пробел остаётся выстрелом).
-    key_p: i32,
-    shift: i32,
-    ctrl: i32,
 }
 
 /// Одна запись лога кадра (VF_FRAME_LOG=1): см. vf_frame_log в
@@ -867,20 +824,20 @@ fn snap_of(live: &Live, prev: &[([f64; 3], [f64; 4])]) -> Vec<BSnap> {
         .enumerate()
         .map(|(i, b)| {
             let (pp, pq) = prev.get(i).copied().unwrap_or((b.pos, b.quat));
-            /* Коробка нужна режиму F3+B и выбору мышью (F7): выбор бьёт по OBB
-             * тела, а он считается из локальных тетов. Состояние (сон/NaN) —
-             * только режиму боксов: это чтение снимка устройства. */
-            let need_box = live.boxes_on || live.dbg.ctl.on();
-            let (box_half, box_center, asleep, nan) = if need_box {
-                let lb = b.local_box();
-                let (s, n) = if live.boxes_on {
-                    live.debug_state(b.id).unwrap_or((false, false))
-                } else {
-                    (false, false)
-                };
-                (lb.half, lb.center, s, n)
+            /* Коробка — ВСЕГДА. По ней выбор тела мышью (ЛКМ), и он не имеет
+             * права зависеть от того, включён ли дебаггер: раньше условие было
+             * `boxes_on || dbg.ctl.on()`, и с выключенным дебаггером в кадр
+             * уезжал ВЫРОЖДЕННЫЙ OBB (пустая тройка), `pick_body` строил
+             * коробку 2×2×2 см вокруг центроида — и «ЛКМ не выбирает тела».
+             * Здесь это три числа: габарит уже посчитан в `rebuild()`
+             * (`LiveBody::box_local`). Состояние (сон/NaN) — по-прежнему только
+             * режиму боксов: это чтение снимка устройства. */
+            let lb = b.local_box();
+            let (box_half, box_center) = (lb.half, lb.center);
+            let (asleep, nan) = if live.boxes_on {
+                live.debug_state(b.id).unwrap_or((false, false))
             } else {
-                ([0.0; 3], [0.0; 3], false, false)
+                (false, false)
             };
             BSnap {
                 id: b.id,
@@ -2260,8 +2217,8 @@ fn main() {
     println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, B боксы тел (F3+B), F7 дебаггер (P пауза), R сброс");
     println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), ЛКМ выбрать тело (ПКМ/мимо — снять), пробел/F выстрел, T каркас, F3 стадии, F5 снимок сцены, F7 дебаггер (P пауза), R сброс");
 
-    let mut prev_lmb = 0;
-    let mut prev_rmb = 0;
+    /* Защёлки клика: нажатие живёт ДО отпускания (см. комментарий ниже, где
+     * раньше стоял безусловный сброс каждый кадр). */
     let mut pressed = false;
     let mut press_x = 0.0f32;
     let mut press_y = 0.0f32;
@@ -2279,6 +2236,21 @@ fn main() {
         println!("[pick] sel {id} (VF_DBG_SEL)");
     }
     let mut pick_at: Option<(f32, f32)> = None;
+    /* СИНТЕТИЧЕСКИЙ КЛИК ЧЕРЕЗ ВВОД (headless, где мыши нет). Подменяются те же
+     * поля `VfInput`, которые заполнил бы `vf_view_poll`, — иначе проверялся бы
+     * не путь события, а обход него (этим и маскировалась поломка: `pick_at`
+     * ставился напрямую, а настоящий клик до выбора не доходил).
+     *   VF_PICK_AT="x,y"  — медленный клик: нажатие на 3-м кадре, отпускание на
+     *                       6-м (защёлка обязана пережить кадры);
+     *   VF_CLICK_AT="x,y" — быстрый щелчок: нажатие и отпускание в ОДНОМ кадре
+     *                       (случай, который теряло сравнение `prev_lmb`). */
+    let parse_xy = |key: &str| -> Option<(f32, f32)> {
+        let s = std::env::var(key).ok()?;
+        let (a, b) = s.split_once(',')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    };
+    let pick_env: Option<(f32, f32)> = parse_xy("VF_PICK_AT");
+    let click_env: Option<(f32, f32)> = parse_xy("VF_CLICK_AT");
     let mut frames = 0u64;
     let mut frame_no = 0u64;
     let mut t0 = std::time::Instant::now();
@@ -2439,6 +2411,33 @@ fn main() {
             cam.move_by(dirs, frame_dt);
             cam.speed = save;
         }
+        /* Синтетический клик: подмена полей ввода, ровно как их заполнил бы
+         * `vf_view_poll` (см. разбор полей у объявления `pick_env`). */
+        for (xy, down_at, up_at) in [
+            (pick_env.as_ref(), 3u64, 6u64),
+            (click_env.as_ref(), 4, 4),
+        ] {
+            let Some((x, y)) = xy else { continue };
+            if frames == down_at {
+                println!(
+                    "[pick] синтетический клик: нажатие ({x},{y}) кадр {frames}, отпускание кадр {up_at}"
+                );
+                input.mx = *x;
+                input.my = *y;
+                input.lmb_pressed = 1;
+                input.lmb = 1;
+            }
+            if frames == up_at {
+                input.mx = *x;
+                input.my = *y;
+                input.lmb_released = 1;
+                input.lmb = 0;
+            }
+            /* Между кадрами кнопка зажата — так её видит опрос состояния. */
+            if frames > down_at && frames < up_at {
+                input.lmb = 1;
+            }
+        }
         if input.lmb_pressed != 0 {
             press_x = input.mx;
             press_y = input.my;
@@ -2455,13 +2454,16 @@ fn main() {
          * выстрел: попадание по OBB под курсором. Порог движения тот же, что
          * был у выстрела: зажал и повёл — это обзор камеры, а не клик.
          * Клик по пустому месту снимает выбор (как и ПКМ). */
-        if prev_lmb != 0 && input.lmb == 0 {
+        if input.lmb_released != 0 {
             let moved = (input.mx - press_x).abs() + (input.my - press_y).abs();
             if pressed && moved < 6.0 {
                 pick_at = Some((input.mx, input.my));
             }
+            /* Движение больше порога — это обзор камеры (зажал и повёл), а не
+             * клик: выбор не меняется, и в лог ничего не пишется, чтобы каждый
+             * поворот мышью не выглядел событием. */
         }
-        if prev_rmb != 0 && input.rmb == 0 {
+        if input.rmb_released != 0 {
             let moved = (input.mx - rmb_x).abs() + (input.my - rmb_y).abs();
             if rmb_pressed && moved < 6.0 {
                 if sel_id.take().is_some() {
@@ -2469,10 +2471,20 @@ fn main() {
                 }
             }
         }
-        pressed = false;
-        rmb_pressed = false;
-        prev_lmb = input.lmb;
-        prev_rmb = input.rmb;
+        /* ЗАЩЁЛКА НАЖАТИЯ ЖИВЁТ ДО ОТПУСКАНИЯ. Здесь стоял безусловный
+         * `pressed = false` каждый кадр — из-за него флаг переживал ровно один
+         * кадр, и любой клик дольше кадра (то есть все человеческие: ~100 мс =
+         * несколько кадров) доходил до проверки отпускания уже с `false`.
+         * Выбор тела не срабатывал НИКОГДА (синтетический `VF_PICK_AT` шёл
+         * мимо ввода и маскировал это). Снимаем защёлку на отпускании, а если
+         * кнопка уже не нажата вообще (событие отпускания потерялось вместе с
+         * фокусом окна) — тоже, чтобы след не тянулся до следующего клика. */
+        if input.lmb_released != 0 || input.lmb == 0 {
+            pressed = false;
+        }
+        if input.rmb_released != 0 || input.rmb == 0 {
+            rmb_pressed = false;
+        }
         if input.key_space != 0 || input.key_f != 0 {
             shoot = true;
         }
@@ -2953,7 +2965,7 @@ fn main() {
                     continue;
                 }
                 let line_id = meshes.get(&b.id).copied().unwrap_or(-1);
-                let tint = match b.kind {
+                let mut tint = match b.kind {
                     2 => [0.95, 0.62, 0.28, 1.0],
                     0 => [0.74, 0.70, 0.62, 1.0],
                     _ => {
@@ -2962,6 +2974,14 @@ fn main() {
                         [k + 0.06, k + 0.035, k, 1.0]
                     }
                 };
+                /* ВЫБОР ВИДЕН ВСЕГДА. Подсветка не имеет права жить только в
+                 * дебаггере: иначе ЛКМ менял внутреннее состояние, на экране не
+                 * менялось ничего, и это читалось как «тела не выбираются».
+                 * Фильтр пар/контактов и OBB-рамка остаются за F7 (см. ниже) —
+                 * здесь только цвет тела. */
+                if sel_id == Some(b.id) {
+                    tint = [1.0, 0.86, 0.32, 1.0];
+                }
                 /* Меш: позу и сглаживание считает шейдер из буфера тел, а
                  * буферы берём из СНИМКА ЭТОГО КАДРА для опубликованного банка
                  * (`pub_bank = published.1`): кадр и такт ходят по разным

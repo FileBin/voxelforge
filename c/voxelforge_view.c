@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 199309L
 #include "voxelforge_view.h"
 #include "vf_font5x7.h"
+#include "vf_input_map.h"
 #include "vf_textwrap.h"
 
 #include <SDL3/SDL.h>
@@ -12,11 +13,26 @@
 #include <vulkan/vulkan.h>
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+/* ЗЕРКАЛО СТРУКТУРЫ В RUST. `vf_input` повторена байт-в-байт в
+ * `voxelforge_world::view_input::VfInput` (бинарник `voxelforge-live` читает её
+ * как #[repr(C)]). Разъедутся порядок/размер — хост прочитает чужие байты:
+ * `mx` окажется шириной, `lmb_released` — чем-то ещё, и «клик не выбирает
+ * тело» будет выглядеть как дефект мыши, а не ABI. Поэтому размер структуры
+ * фиксируют ДВА независимых компилятора: здесь и тестом в Rust. */
+_Static_assert(sizeof(vf_input) == VF_INPUT_SIZE,
+               "vf_input: размер ушёл от VF_INPUT_SIZE — обнови зеркало VfInput в Rust");
+_Static_assert(offsetof(vf_input, mx) == 16 && offsetof(vf_input, my) == 20,
+               "vf_input: mx/my обязаны стоять на 16/20 — иначе VfInput в Rust разъехался");
+_Static_assert(offsetof(vf_input, lmb_released) == 144 &&
+                   offsetof(vf_input, rmb_released) == 148,
+               "vf_input: lmb_released/rmb_released обязаны стоять на 144/148");
 
 #define MAX_SHAPES 512
 #define MAX_SWAP 8
@@ -349,6 +365,11 @@ struct vf_view {
     /* Фронты клавиш дебаггера кадров (стрелки/Tab/D) — тот же принцип, что
      * у f3_prev: событие считается один раз на нажатие, автоповтор мимо. */
     int tab_prev, up_prev, down_prev, left_prev, right_prev, d_prev;
+    /* Масштаб окна (пиксели образа / логические точки). На HiDPI SDL отдаёт
+     * мышь в точках окна, а образ и проекция живут в пикселях: без пересчёта
+     * луч выбора уходил мимо тела. Здесь запомнен, чтобы печатать смену масштаба
+     * одной строкой (по ней видно, что пересчёт вообще был). */
+    float ui_scale_x, ui_scale_y;
 
     float vp[16];
     float eye[4];
@@ -1535,6 +1556,13 @@ int vf_view_poll(vf_view *v, vf_input *in) {
             /* ПКМ тоже: клик без движения снимает выбор тела (см. хост). */
             if (e.button.button == SDL_BUTTON_RIGHT) in->rmb_pressed = 1;
             break;
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            /* Событие, а не сравнение состояния: быстрый клик целиком
+             * умещается в один кадр, и состояние «было нажато» не успевает
+             * попасть в прошлый кадр. */
+            if (e.button.button == SDL_BUTTON_LEFT) in->lmb_released = 1;
+            if (e.button.button == SDL_BUTTON_RIGHT) in->rmb_released = 1;
+            break;
         case SDL_EVENT_KEY_DOWN:
             switch (e.key.key) {
             case SDLK_SPACE: in->key_space = 1; break;
@@ -1648,6 +1676,30 @@ int vf_view_poll(vf_view *v, vf_input *in) {
     SDL_GetWindowSizeInPixels(v->win, &w, &h);
     in->width = (uint32_t)w;
     in->height = (uint32_t)h;
+    /* МЫШЬ — В ПИКСЕЛИ ОБРАЗА. `SDL_GetMouseState` отдаёт КООРДИНАТЫ ОКНА
+     * (логические точки), а swapchain, проекция и, значит, луч выбора живут в
+     * пикселях. При масштабе 1 они совпадают, но на HiDPI/фракционном
+     * масштабе (Wayland, KDE) точка ≠ пиксель: mx/my были вдвое/в полтора
+     * раза меньше образа, и клик «в тело» строил луч в другую точку сцены —
+     * у владельца это читалось как «тела не выбираются». Пересчитываем тем же
+     * отношением, каким SDL считает размер образа, и печатаем смену масштаба
+     * одной строкой (проба видит, что пересчёт был, а не «просто 1:1»). */
+    {
+        int lw = 0, lh = 0;
+        SDL_GetWindowSize(v->win, &lw, &lh);
+        if (lw > 0 && lh > 0 && w > 0 && h > 0) {
+            float sx = vf_mouse_to_image(&in->mx, &in->my, lw, lh, w, h);
+            float sy = (float)h / (float)lh;
+            if (sx < v->ui_scale_x - 1e-3f || sx > v->ui_scale_x + 1e-3f ||
+                sy < v->ui_scale_y - 1e-3f || sy > v->ui_scale_y + 1e-3f) {
+                v->ui_scale_x = sx;
+                v->ui_scale_y = sy;
+                printf("[view] масштаб окна %.3fx%.3f: мышь пересчитана в пиксели образа %dx%d\n",
+                       (double)sx, (double)sy, w, h);
+                fflush(stdout);
+            }
+        }
+    }
     /* Проба ресайза: очередной размер — раз в rt_every кадров. Меняем именно
      * окно, а не extent: проверяется весь путь от SDL-события до нового
      * swapchain и новой матрицы, а не только функция пересоздания. */

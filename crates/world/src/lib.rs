@@ -36,6 +36,7 @@ pub mod tet;
 pub mod tet_pack;
 pub mod types;
 pub mod vfw;
+pub mod view_input;
 
 #[cfg(test)]
 mod mesh_rebuild_tests;
