@@ -2124,8 +2124,9 @@ pub struct GpuSim {
     /// Контакты по ПАРАМ ЧАСТЕЙ (по умолчанию). `VF_CONTACT_PARTS=0` — старый
     /// путь по телам: тот же шейдер контакта, но пары строит `sdf_pairs`.
     pub sdf_parts: bool,
-    /// ОТСЕВ ПО ОПОРЕ ПЛОСКОСТЕЙ (`sdf_pairs_parts`). `VF_PLANES=0` — прежний
-    /// отсев описанными сферами (A/B на одном бинаре).
+    /// ОТСЕВ ПО ОПОРЕ ПЛОСКОСТЕЙ (`sdf_pairs_parts`). ВЫКЛЮЧЕН ПО УМОЛЧАНИЮ:
+    /// `VF_PLANES=1` включает. Причина — невыпуклость частей при текущем
+    /// допуске разложения (см. отчёт/`part_planes.rs`).
     pub planes_on: bool,
     /// ПРОВЕРКА ПОТЕРЬ (`VF_PLANES_LOST=1`): срезанную опорой пару всё равно
     /// прогоняем через `pair_has_nodes`; узлы есть → SDF_PAIR_LOST. Медленно,
@@ -3673,7 +3674,13 @@ impl GpuSim {
              * габарита поля и у невыпуклого тела режет перебор. VF_CONTACT_PARTS=0
              * возвращает старый широкий проход по телам для сверки/отката. */
             sdf_parts: !matches!(std::env::var("VF_CONTACT_PARTS").as_deref(), Ok("0")),
-            planes_on: !matches!(std::env::var("VF_PLANES").as_deref(), Ok("0")),
+            /* ОПОРА ПО ПЛОСКОСТЯМ — ТОЛЬКО ЯВНО (`VF_PLANES=1`). По умолчанию
+             * путь прежний (сферы): на дробящихся сценах части не выпуклы
+             * (дефект до 3 шагов), описанный многогранник на 12–190 % больше
+             * объёма части, и отсев по нему снимает пары, которые старый путь
+             * ещё обрабатывал (LOST>0). Включать после сужения допуска
+             * выпуклости — см. отчёт. */
+            planes_on: matches!(std::env::var("VF_PLANES").as_deref(), Ok("1")),
             plane_lost_check: matches!(std::env::var("VF_PLANES_LOST").as_deref(), Ok("1")),
             /* Индирект по реальному числу пар — по умолчанию. VF_INDIRECT=0
              * возвращает прямой диспатч n(n−1)/2 групп (старое поведение:
@@ -8289,6 +8296,42 @@ impl GpuSim {
                 );
             }
             let mut over = 0;
+            let check = std::env::var("VF_PLANES_CHECK").is_ok();
+            let mut v_poly = 0.0f64;
+            let mut v_nodes = 0.0f64;
+            let mut n_verts = 0usize;
+            /* Счётчики узлов частей (для «объём по SDF») и дефект до сдвига —
+             * только для отчёта `VF_PLANES_CHECK=1`. */
+            let mut cnts = vec![0f32; k];
+            let mut dg = vec![0u32; k];
+            if check {
+                let mut pt = vec![0u32; k * PART_WORDS];
+                unsafe {
+                    check_status(
+                        vf_buffer_read(
+                            self.ctx,
+                            self.part_tab,
+                            slot * PARTS_PER_BODY * PART_WORDS * 4,
+                            pt.as_mut_ptr() as *mut c_void,
+                            k * PART_WORDS * 4,
+                        ),
+                        "planes check: ptab",
+                    );
+                    check_status(
+                        vf_buffer_read(
+                            self.ctx,
+                            self.part_dg,
+                            slot * PARTS_PER_BODY * 4,
+                            dg.as_mut_ptr() as *mut c_void,
+                            k * 4,
+                        ),
+                        "planes check: dg",
+                    );
+                }
+                for p in 0..k {
+                    cnts[p] = f32::from_bits(pt[p * PART_WORDS + 7]);
+                }
+            }
             for p in 0..k {
                 let base = p * PART_SLOT_VEC4 * 4;
                 let mut pl = [[0f32; 4]; PART_PLANES];
@@ -8298,6 +8341,7 @@ impl GpuSim {
                 }
                 let verts = crate::part_planes::polytope_vertices(&pl);
                 buf[base] = verts.len() as f32;
+                n_verts += verts.len();
                 if verts.len() <= PART_VERTS {
                     for (j, v) in verts.iter().enumerate() {
                         let o = base + (1 + PART_PLANES + j) * 4;
@@ -8305,6 +8349,10 @@ impl GpuSim {
                         buf[o + 1] = v[1];
                         buf[o + 2] = v[2];
                         buf[o + 3] = 0.0;
+                    }
+                    if check {
+                        v_poly += crate::part_planes::polytope_volume(&pl);
+                        v_nodes += cnts[p] as f64;
                     }
                 } else {
                     /* Не влезло — НЕ режем вершины (потеря вершины = занижённая
@@ -8328,6 +8376,23 @@ impl GpuSim {
             }
             if over > 0 && std::env::var("VF_PLANES_CHECK").is_ok() {
                 eprintln!("[planes] слот {slot}: {over} частей с > {PART_VERTS} вершин — опора по сфере");
+            }
+            if check {
+                let rel = if v_nodes > 0.0 { (v_poly / v_nodes - 1.0) * 100.0 } else { 0.0 };
+                let mut worst = 0.0f32;
+                for &o in &dg {
+                    let v = if o == 0 {
+                        0.0
+                    } else if (o & 0x8000_0000) != 0 {
+                        f32::from_bits(o & 0x7FFF_FFFF)
+                    } else {
+                        f32::from_bits(!o)
+                    };
+                    worst = worst.max(v);
+                }
+                eprintln!(
+                    "[planes] слот {slot}: K {k} · planes 42 · V {v_poly:.3e} (SDF {v_nodes:.3e}, {rel:+.2} %) · max|Δ|до сдвига {worst:.3} · вершин {n_verts}"
+                );
             }
         }
     }
