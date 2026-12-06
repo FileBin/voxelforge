@@ -1189,6 +1189,28 @@ pub const SDF_PAIR_EXACT: usize = 51;
 pub const SDF_PAIR_WRITE: usize = 52;
 pub const SDF_PAIR_LOST: usize = 53;
 pub const SDF_PAIR_IN_PART: usize = 54;
+/// Исход записанных пар (`sdf_contact.comp`): пара дала хотя бы один контакт
+/// или не дала ни одного. Баланс `WRITE = CONTACT + NOCONTACT + DROP` (дроп
+/// сверх буфера контакт не обрабатывает вовсе). `NOCONTACT` — он же
+/// «пустые» пары: оболочка пропустила, SDF-контакта нет.
+pub const SDF_PAIR_CONTACT: usize = 55;
+pub const SDF_PAIR_NOCONTACT: usize = 56;
+/// ПОЧЕМУ ТЕСТ ПЛОСКОСТЯМИ НЕ ВЫПОЛНЕН (`sdf_pairs_parts.comp`) — см.
+/// комментарий в `common.glsl`:
+/// * `PARTS_NONE` — пар ТЕЛ, у стороны нет разложения (`pcnts == 0`);
+/// * `VERTS_NONE` — пар ЧАСТЕЙ, у части 0 вершин многогранника;
+/// * `SUPPORT_SKIP` — пар ЧАСТЕЙ, прошедших на сферу вместо опоры;
+/// * `SPHERE_OK` — из них записаны в список пар сферой (пара в трассе без
+///   теста плоскостями — «визуально отдельный кусок в паре»);
+/// * `WHY_CLAIM`/`WHY_A`/`WHY_B` — одна конкретная такая пара за такт
+///   (`part_pack` обеих частей), хост переводит слоты в id.
+pub const SDF_PAIR_PARTS_NONE: usize = 57;
+pub const SDF_PAIR_VERTS_NONE: usize = 58;
+pub const SDF_PAIR_SUPPORT_SKIP: usize = 59;
+pub const SDF_PAIR_SPHERE_OK: usize = 60;
+pub const SDF_PAIR_WHY_CLAIM: usize = 61;
+pub const SDF_PAIR_WHY_A: usize = 62;
+pub const SDF_PAIR_WHY_B: usize = 63;
 
 /// Слов в `sdf_paircnt` (1:1 с `SDF_CNT_WORDS` в `common.glsl`).
 ///
@@ -1219,6 +1241,33 @@ pub struct PairFunnel {
     pub empty: u32,
     pub write: u32,
     pub lost: u32,
+    /// Пара дала контакт (`sdf_contact.comp`).
+    pub contact: u32,
+    /// Пара прошла оболочку, контакта нет — «пустые».
+    pub no_contact: u32,
+    /// Тест плоскостями не выполнен: тело без разложения / часть без вершин.
+    pub parts_none: u32,
+    pub verts_none: u32,
+    pub support_skip: u32,
+    /// Из `support_skip` — записаны сферой (в трассе без теста плоскостями).
+    pub sphere_ok: u32,
+    /// Одна пара-пример за такт: `part_pack` обеих частей и причина
+    /// (0 — записи нет, 1 — часть «вся», 2 — у части 0 вершин).
+    pub why_a: u32,
+    pub why_b: u32,
+    pub why_reason: u32,
+}
+
+impl PairFunnel {
+    /// Доля «пустых» пар (прошли оболочку, контакта нет) в процентах.
+    pub fn empty_share(&self) -> f32 {
+        let shell = self.contact + self.no_contact;
+        if shell == 0 {
+            0.0
+        } else {
+            100.0 * self.no_contact as f32 / shell as f32
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1289,6 +1338,10 @@ pub struct PartDebugPart {
     pub n_nodes: f32,
     /// `max|Δ|` многогранника до сдвига плоскостей, шагов узла (из `part_dg`).
     pub dev: f32,
+    /// Радиус ОПИСАННОЙ СФЕРЫ части в УЗЛАХ (`ptab[0].w`): половина диагонали
+    /// её бокса `0.5·|hi−lo+1|`. Именно им шейдер заменяет опору, когда вершин
+    /// нет (`part_support` → 1e30), поэтому число нужно диагностике пары.
+    pub rad: f32,
     /// Сколько плоскостей конечны (остальные — вырожденные `d = 1e30`).
     pub planes_n: u16,
     /// Вершины, отброшенные как «шипы» (за габаритом больше узла). Их считает
@@ -7935,10 +7988,10 @@ impl GpuSim {
     /// ВОРОНКА ШИРОКОЙ ФАЗЫ по частям: сколько пар вошло и сколько срезала
     /// каждая ступень (за ТАКТ — счётчики копятся по подшагам).
     pub fn pair_funnel(&self) -> PairFunnel {
-        /* Читаем одним куском от `SDF_PAIR_EMPTY` (41) до `SDF_PAIR_LOST` (53):
-         * `EMPTY` живёт раньше новых слотов, отдельным чтением не хочется. */
+        /* Читаем одним куском от `SDF_PAIR_EMPTY` (41) до последнего слова
+         * диагностики пар (63). */
         const BASE: usize = 41;
-        let mut w = [0u32; SDF_PAIR_IN_PART - BASE + 1];
+        let mut w = [0u32; SDF_PAIR_WHY_B - BASE + 1];
         unsafe {
             check_status(
                 vf_buffer_read(
@@ -7952,7 +8005,7 @@ impl GpuSim {
             );
         }
         if std::env::var_os("VF_FUNNEL_RAW").is_some() {
-            eprintln!("[funnel-raw] 41..53 = {:?}", w);
+            eprintln!("[funnel-raw] 41..63 = {:?}", w);
         }
         PairFunnel {
             entered: w[SDF_PAIR_IN - BASE],
@@ -7963,6 +8016,15 @@ impl GpuSim {
             empty: w[SDF_PAIR_EMPTY - BASE],
             write: w[SDF_PAIR_WRITE - BASE],
             lost: w[SDF_PAIR_LOST - BASE],
+            contact: w[SDF_PAIR_CONTACT - BASE],
+            no_contact: w[SDF_PAIR_NOCONTACT - BASE],
+            parts_none: w[SDF_PAIR_PARTS_NONE - BASE],
+            verts_none: w[SDF_PAIR_VERTS_NONE - BASE],
+            support_skip: w[SDF_PAIR_SUPPORT_SKIP - BASE],
+            sphere_ok: w[SDF_PAIR_SPHERE_OK - BASE],
+            why_a: w[SDF_PAIR_WHY_A - BASE],
+            why_b: w[SDF_PAIR_WHY_B - BASE],
+            why_reason: w[SDF_PAIR_WHY_CLAIM - BASE],
         }
     }
 
@@ -7987,8 +8049,36 @@ impl GpuSim {
         } else {
             String::new()
         };
+        /* ИСХОД ЗАПИСАННЫХ ПАР: сколько из них оставили SDF-контакт, сколько
+         * нет («пустые» — ложные по оболочке), и сколько пар вообще не
+         * проходили тест плоскостями (прошли сферой — см. common.glsl). */
+        let shell = f.contact + f.no_contact;
+        let outcome = format!(
+            " · оболочка {} · SDF-контакт {} · пустых {} ({:.1}%)",
+            shell,
+            f.contact,
+            f.no_contact,
+            f.empty_share()
+        );
+        let skip = if f.support_skip > 0 {
+            format!(
+                " · без опоры {} (whole {} · нет вершин {} · сферой в трассу {})",
+                f.support_skip, f.parts_none, f.verts_none, f.sphere_ok
+            )
+        } else {
+            String::new()
+        };
+        /* РЕЖИМ ОПОРЫ: выключенный тест плоскостями — это НЕ «толстая
+         * оболочка», а отсутствие теста: пара проходит по сфере бокса. Такое
+         * состояние обязано быть видно в строке, иначе числа пар читаются
+         * как «движок так решил». */
+        let sup = if self.planes_on {
+            String::new()
+        } else {
+            " · ОПОРА ПЛОСКОСТЯМИ ВЫКЛ (пара по сфере бокса; VF_PLANES=1)".to_string()
+        };
         format!(
-            " · funnel aabb {} → body {} (cut {}) → parts {} → planes {} → exact {} → contact {} · cut {} · LOST {}{mism}",
+            " · funnel aabb {} → body {} (cut {}) → parts {} → planes {} → exact {} → contact {} · cut {} · LOST {}{mism}{outcome}{skip}{sup}",
             f.entered, body, f.body, parts, planes, exact, contact, cut, f.lost
         )
     }
@@ -8693,6 +8783,8 @@ impl GpuSim {
             /* Занятых узлов части — слово ptab[1].w (`parts_record`). */
             let n_nodes = pt[p * PART_WORDS + 7];
             let centroid = [pt[p * PART_WORDS + 8], pt[p * PART_WORDS + 9], pt[p * PART_WORDS + 10]];
+            /* Радиус описанной сферы — `ptab[0].w` (r0.w в шейдере). */
+            let rad = pt[p * PART_WORDS + 3];
             /* `max|Δ|` до сдвига — то же слово, что печатает VF_PLANES_CHECK:
              * упорядоченный uint, знак — старший бит. */
             let o = dg[p];
@@ -8709,6 +8801,7 @@ impl GpuSim {
                 centroid,
                 n_nodes,
                 dev,
+                rad,
                 planes_n: finite,
                 spikes,
             });
@@ -11466,6 +11559,25 @@ mod shader_caps {
             ("common.glsl", "SDF_HIST_EMPTY", SDF_HIST_EMPTY),
             ("common.glsl", "SDF_PAIR_EMPTY", SDF_PAIR_EMPTY),
             ("common.glsl", "SDF_PAIR_CORNER", SDF_PAIR_CORNER),
+            /* Исход пары и пропуск теста плоскостями: хост читает слова по
+             * этим номерам, шейдеры пишут те же — сдвиг слова даёт чужую
+             * диагностику вместо «пустых»/«без опоры». */
+            ("common.glsl", "SDF_PAIR_IN", SDF_PAIR_IN),
+            ("common.glsl", "SDF_PAIR_BODYCUT", SDF_PAIR_BODYCUT),
+            ("common.glsl", "SDF_PAIR_PLANECUT", SDF_PAIR_PLANECUT),
+            ("common.glsl", "SDF_PAIR_EXACT", SDF_PAIR_EXACT),
+            ("common.glsl", "SDF_PAIR_WRITE", SDF_PAIR_WRITE),
+            ("common.glsl", "SDF_PAIR_LOST", SDF_PAIR_LOST),
+            ("common.glsl", "SDF_PAIR_IN_PART", SDF_PAIR_IN_PART),
+            ("common.glsl", "SDF_PAIR_CONTACT", SDF_PAIR_CONTACT),
+            ("common.glsl", "SDF_PAIR_NOCONTACT", SDF_PAIR_NOCONTACT),
+            ("common.glsl", "SDF_PAIR_PARTS_NONE", SDF_PAIR_PARTS_NONE),
+            ("common.glsl", "SDF_PAIR_VERTS_NONE", SDF_PAIR_VERTS_NONE),
+            ("common.glsl", "SDF_PAIR_SUPPORT_SKIP", SDF_PAIR_SUPPORT_SKIP),
+            ("common.glsl", "SDF_PAIR_SPHERE_OK", SDF_PAIR_SPHERE_OK),
+            ("common.glsl", "SDF_PAIR_WHY_CLAIM", SDF_PAIR_WHY_CLAIM),
+            ("common.glsl", "SDF_PAIR_WHY_A", SDF_PAIR_WHY_A),
+            ("common.glsl", "SDF_PAIR_WHY_B", SDF_PAIR_WHY_B),
             ("common.glsl", "SDF_HIST_VISITED", SDF_HIST_VISITED),
             /* Карта минимумов: слово на блок + счётчики блоков. Потолок слов
              * слота и размер блока обязаны совпадать с писателем

@@ -1068,6 +1068,17 @@ pub struct Live {
     /// Сон включён. Выключается флагом --no-sleep для отладки: если тела
     /// никогда не засыпают, сразу видно, кто не может разъехаться.
     pub sleep_enabled: bool,
+    /// ID ТЕЛ ПО СЛОТАМ НА КОНЕЦ ПРОШЛОГО ТАКТА (`PAIR_STALE`).
+    ///
+    /// Пара записана индексами СЛОТОВ. Если в такте слот занял другой осколок
+    /// (раскол/деспавн), пара на экране покажет уже ДРУГОЕ тело — ровно то,
+    /// что владелец называет «в паре висит далёкий кусок». Снимок id до такта
+    /// даёт число таких пар, а не догадку. Ведётся только при включённом
+    /// дебаггере; иначе — пустой вектор и ни одной лишней работы.
+    dbg_prev_ids: Vec<u64>,
+    /// `VF_PAIR_WHY=<idA>,<idB>`: одна строка на такт про эту пару (центры,
+    /// опоры, зазор, решение). Без переменной — `None` и ноль работы.
+    pair_why: Option<(u64, u64)>,
     pub params: Params,
     pub cracks: usize,
     /// База ГПСЧ раскола: поток осколков = `rng_seed ⊕ cracks`. Поле нужно
@@ -1398,6 +1409,13 @@ impl Live {
              * шага сетки, и в ОДНОМ теле оказываются два раздельных куска. */
             split_parts: std::env::var("VF_SPLIT").map(|v| v != "0").unwrap_or(true),
             gpu_pairs,
+            dbg_prev_ids: Vec::new(),
+            pair_why: std::env::var("VF_PAIR_WHY")
+                .ok()
+                .and_then(|v| {
+                    let (a, b) = v.split_once(',')?;
+                    Some((a.trim().parse::<u64>().ok()?, b.trim().parse::<u64>().ok()?))
+                }),
             pairs_old,
             geom_dirty: true,
             mesh_sync: std::sync::Arc::new(crate::sim::MeshSync::new()),
@@ -2220,6 +2238,13 @@ impl Live {
             self.gpu.wait_idle();
             self.record_trace_tick();
         }
+        /* `VF_PAIR_WHY=<idA>,<idB>`: одна строка на такт про конкретную пару.
+         * Числа — того же такта (позы/пары/контакты читаются после wait_idle),
+         * поэтому «зазор оболочек на такте пары» — буквально он. Без
+         * переменной здесь ноль работы. */
+        if let Some((ida, idb)) = self.pair_why {
+            self.print_pair_why(ida, idb);
+        }
 
         /* F3+B: сон и NaN по КАЖДОМУ телу — из снимка устройства, раз в такт.
          * Только при включённом режиме: вне его здесь ни чтения буфера, ни
@@ -2495,6 +2520,8 @@ impl Live {
                     edges,
                     planes: p.planes.clone(),
                     touch,
+                    rad: p.rad,
+                    centroid: p.centroid,
                     vol_m3: (crate::part_planes::polytope_volume(&p.planes) as f32) * node_vol,
                     sdf_m3: p.n_nodes * node_vol,
                     dev_m: p.dev * step,
@@ -2523,6 +2550,10 @@ impl Live {
         let cnt = self.gpu.read_sdf_dbg_counters();
         let pairs = self.gpu.read_sdf_pairs_dbg(self.dbg.trace_max_pairs);
         let cons = self.gpu.read_contacts();
+        /* ИСХОД ПАР ЭТОГО ТАКТА с устройства: оболочка / контакт / пустых /
+         * пропуски теста плоскостями. Читается только при включённом
+         * дебаггере — как и всё в этом методе. */
+        let fun = self.gpu.pair_funnel();
         let mut contacts: Vec<DbgContact> = Vec::new();
         for (b, cs) in cons.iter().enumerate() {
             for c in cs {
@@ -2615,6 +2646,25 @@ impl Live {
         let n_alive = poses.len() as u32;
         let n_sleep = poses.iter().filter(|p| p.sleep).count() as u32;
         let n_dep = dep.iter().filter(|d| d[3] > 0.5 && d[..3].iter().any(|v| v.abs() > 0.0)).count();
+        /* PAIR_STALE: слот пары занят ДРУГИМ телом, чем в прошлом такте.
+         * Пара записана до подмены — на экране она указывает на чужой осколок. */
+        let mut stale = 0u32;
+        if !self.dbg_prev_ids.is_empty() {
+            for pr in &pairs {
+                for s in pr {
+                    let s = *s as usize;
+                    let now = self.bodies.get(s).map(|b| b.id).unwrap_or(0);
+                    let was = self.dbg_prev_ids.get(s).copied().unwrap_or(0);
+                    if now != was {
+                        stale += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        /* ОДНА ПАРА БЕЗ ТЕСТА ПЛОСКОСТЯМИ (пример за такт, пишет шейдер):
+         * слоты → id по позам этого такта, геометрия — из частей на устройстве. */
+        let why = self.pair_why_of_device(&fun, &poses, &contacts);
         let t = TraceTick {
             tick: self.ticks,
             tick_ms: self.tick_wall_ms,
@@ -2629,6 +2679,16 @@ impl Live {
             pairs,
             pairs_empty: cnt[3],
             pairs_dropped: cnt[1] + cnt[2],
+            pairs_shell: fun.contact + fun.no_contact,
+            pairs_contact: fun.contact,
+            pairs_nocontact: fun.no_contact,
+            pairs_support_skip: fun.support_skip,
+            pairs_sphere_ok: fun.sphere_ok,
+            pairs_parts_none: fun.parts_none,
+            pairs_verts_none: fun.verts_none,
+            pairs_stale: stale,
+            pairs_why: why,
+            planes_on: self.gpu.planes_on,
             blocks_visited: cnt[4],
             blocks_skipped: cnt[5],
             contacts,
@@ -2638,9 +2698,11 @@ impl Live {
             stages,
         };
         /* [dbg]-строка: число объектов по КАЖДОМУ слою 1–10 — по ней
-         * приёмка сверяет слои без скриншотов (в jail grim даёт чёрный кадр). */
+         * приёмка сверяет слои без скриншотов (в jail grim даёт чёрный кадр).
+         * Хвост — исход пар: оболочка / настоящий контакт / пустых и оба
+         * инварианта дебаггера (PAIR_VIOL, PAIR_STALE), которые обязаны быть 0. */
         println!(
-            "[dbg] tick {}: 1/боксы {n_alive} · 2/широкая пар {} дроп {} · 3/пар {} (без узлов {}) · 4/блоки {}·пропуск {} · 5/контакты {} · 6/импульсы {} · 7/депенетр {} · 8/CCD {} · 9/интеграция {n_alive} · 10/сон {} · {:.2} мс",
+            "[dbg] tick {}: 1/боксы {n_alive} · 2/широкая пар {} дроп {} · 3/пар {} (без узлов {}) · 4/блоки {}·пропуск {} · 5/контакты {} · 6/импульсы {} · 7/депенетр {} · 8/CCD {} · 9/интеграция {n_alive} · 10/сон {} · {:.2} мс · пары: оболочка {} · SDF-контакт {} · пустых {} ({:.1}%) · без опоры {} (whole {} · нет вершин {} · сферой {}) · PAIR_VIOL {} · PAIR_STALE {}",
             t.tick,
             cnt[0],
             t.pairs_dropped,
@@ -2653,9 +2715,216 @@ impl Live {
             n_dep,
             t.ccd.len(),
             n_sleep,
-            t.tick_ms
+            t.tick_ms,
+            t.pairs_shell,
+            t.pairs_contact,
+            t.pairs_nocontact,
+            if t.pairs_shell == 0 {
+                0.0
+            } else {
+                100.0 * t.pairs_nocontact as f32 / t.pairs_shell as f32
+            },
+            t.pairs_support_skip,
+            t.pairs_parts_none,
+            t.pairs_verts_none,
+            t.pairs_sphere_ok,
+            /* PAIR_VIOL считает КАДР по геометрии выбранного тела (в логе —
+             * число пар, прошедших сферой, это его верхняя граница). */
+            t.pairs_sphere_ok,
+            t.pairs_stale
         );
+        if let Some(w) = t.pairs_why {
+            println!("{}", crate::pair_geom::why_line(&w));
+        }
+        /* Снимок id по слотам на конец такта — база `PAIR_STALE` следующего. */
+        self.dbg_prev_ids = self.bodies.iter().map(|b| b.id).collect();
         self.dbg.push(t);
+    }
+
+    /// ГЕОМЕТРИЯ ЧАСТЕЙ ДЛЯ ДИАГНОСТИКИ ПАРЫ: читает таблицы с устройства
+    /// напрямую (`read_part_debug`), не трогая общий дебаггер — поэтому работает
+    /// и без `VF_DBG`. Зовётся только когда спрошено (`VF_PAIR_WHY`) или когда
+    /// шейдер отметил пару без теста плоскостями.
+    fn part_geoms(&mut self, slots: &[(usize, u64)]) -> Vec<crate::dbg::DbgPartBody> {
+        let mut out = Vec::with_capacity(slots.len());
+        for &(slot, id) in slots {
+            let Some(b) = self.bodies.get(slot) else { continue };
+            let Some(f) = b.sdf.as_ref() else { continue };
+            let (step, shift) = (f.step, b.sdf_shift);
+            let Some(raw) = self.gpu.read_part_debug(slot) else { continue };
+            let mut parts = Vec::with_capacity(raw.parts.len());
+            for p in raw.parts {
+                let edges = crate::part_planes::polytope_edges(&p.planes, &p.verts);
+                parts.push(crate::dbg::DbgPart {
+                    verts: p.verts,
+                    edges,
+                    planes: p.planes,
+                    touch: Vec::new(),
+                    rad: p.rad,
+                    centroid: p.centroid,
+                    vol_m3: 0.0,
+                    sdf_m3: p.n_nodes * step * step * step,
+                    dev_m: p.dev * step,
+                    planes_n: p.planes_n,
+                    spikes: p.spikes,
+                });
+            }
+            out.push(crate::dbg::DbgPartBody { id, step, shift, parts });
+        }
+        out
+    }
+
+    /// ОДНА ПАРА НА ТАКТЕ: центры, опоры, зазор, чем проверялась, был ли
+    /// контакт. `pairs`/`contacts` — записи ЭТОГО такта (поза — тоже).
+    fn pair_why_at(
+        &mut self,
+        ida: u64,
+        idb: u64,
+        poses: &[crate::dbg::DbgPose],
+        pairs: &[[u32; 2]],
+        contacts: &[crate::dbg::DbgContact],
+    ) -> Option<crate::dbg::PairWhy> {
+        let pa = *poses.iter().find(|p| p.id == ida)?;
+        let pb = *poses.iter().find(|p| p.id == idb)?;
+        let geoms = self.part_geoms(&[(pa.slot as usize, ida), (pb.slot as usize, idb)]);
+        let geo = |id: u64, p: &crate::dbg::DbgPose| match geoms.iter().find(|b| b.id == id) {
+            Some(b) => crate::pair_geom::BodyGeo {
+                step: b.step,
+                shift: b.shift,
+                parts: &b.parts,
+            },
+            None => crate::pair_geom::BodyGeo {
+                step: 1.0,
+                shift: [0.0; 3],
+                parts: &[],
+            },
+        };
+        let sh = crate::pair_geom::shell_of(
+            &geo(ida, &pa),
+            &geo(idb, &pb),
+            pa.pos,
+            pa.quat,
+            pb.pos,
+            pb.quat,
+            (
+                crate::pair_geom::obox_rad(pa.box_h),
+                crate::pair_geom::obox_rad(pb.box_h),
+            ),
+        );
+        let mut w = crate::dbg::PairWhy {
+            a: ida,
+            b: idb,
+            class: match sh.class() {
+                "plane_ok" => 0,
+                "sphere" => 1,
+                "whole" => 2,
+                _ => 3,
+            },
+            dist: sh.dist,
+            sup_a: sh.sup_a,
+            sup_b: sh.sup_b,
+            gap: sh.gap,
+            parts_a: sh.parts_a,
+            parts_b: sh.parts_b,
+            shell: pairs
+                .iter()
+                .any(|pr| {
+                    (pr[0] == pa.slot && pr[1] == pb.slot) || (pr[0] == pb.slot && pr[1] == pa.slot)
+                }),
+            contact: false,
+            depth: 0.0,
+            reason: 0,
+            planes_off: !self.gpu.planes_on,
+        };
+        for c in contacts {
+            if (c.a == pa.slot && c.other == pb.slot as i32)
+                || (c.a == pb.slot && c.other == pa.slot as i32)
+            {
+                w.contact = true;
+                w.depth = w.depth.max(c.pen.abs());
+            }
+        }
+        Some(w)
+    }
+
+    /// ПРИМЕР ИЗ ШЕЙДЕРА: одна пара, для которой тест плоскостями НЕ выполнен
+    /// (слоты пишет `sdf_pairs_parts.comp` в `WHY_A/WHY_B`). Переводим слоты в
+    /// id по позам ЭТОГО такта — только так в логе появляется «пара 514↔519
+    /// без опоры, причина — …».
+    fn pair_why_of_device(
+        &mut self,
+        fun: &crate::sim::PairFunnel,
+        poses: &[crate::dbg::DbgPose],
+        contacts: &[crate::dbg::DbgContact],
+    ) -> Option<crate::dbg::PairWhy> {
+        if fun.why_reason == 0 {
+            return None;
+        }
+        let sa = crate::dbg::pair_slot_of(fun.why_a);
+        let sb = crate::dbg::pair_slot_of(fun.why_b);
+        let ida = poses.iter().find(|p| p.slot == sa)?.id;
+        let idb = poses.iter().find(|p| p.slot == sb)?.id;
+        if ida == 0 || idb == 0 {
+            return None;
+        }
+        let mut w = self.pair_why_at(ida, idb, poses, &[], contacts)?;
+        w.reason = fun.why_reason as u8;
+        Some(w)
+    }
+
+    /// `VF_PAIR_WHY=<idA>,<idB>`: одна строка на такт про ЭТУ пару — числа
+    /// того же такта, что записан в кольцо (позы, пары и контакты читаются
+    /// после `wait_idle`, как в `VF_POSE_LOG`).
+    fn print_pair_why(&mut self, ida: u64, idb: u64) {
+        self.gpu.wait_idle();
+        let snap = self.gpu.read_bodies();
+        let mut poses: Vec<crate::dbg::DbgPose> = Vec::new();
+        for (i, g) in snap.iter().enumerate() {
+            let Some(b) = self.bodies.get(i) else { continue };
+            if !b.alive {
+                continue;
+            }
+            if b.id != ida && b.id != idb {
+                continue;
+            }
+            let lb = b.local_box();
+            poses.push(crate::dbg::DbgPose {
+                slot: i as u32,
+                id: b.id,
+                pos: [g.pos_r[0], g.pos_r[1], g.pos_r[2]],
+                quat: g.quat,
+                vel: [g.vel_m[0], g.vel_m[1], g.vel_m[2]],
+                ang: [g.ang_i[0], g.ang_i[1], g.ang_i[2]],
+                sleep: g.misc[1] > 0.5,
+                nan: false,
+                alive: true,
+                box_c: lb.center,
+                box_h: lb.half,
+            });
+        }
+        if poses.len() < 2 {
+            if self.ticks % 25 == 0 {
+                println!("[pair-why] такт {}: id {ida} или {idb} в сцене нет", self.ticks);
+            }
+            return;
+        }
+        let pairs = self.gpu.read_sdf_pairs_dbg(0);
+        let cons = self.gpu.read_contacts();
+        let mut contacts: Vec<crate::dbg::DbgContact> = Vec::new();
+        for (b, cs) in cons.iter().enumerate() {
+            for c in cs {
+                contacts.push(crate::dbg::DbgContact {
+                    a: b as u32,
+                    other: c.other,
+                    n: c.n,
+                    pen: c.pen,
+                    p: c.p,
+                });
+            }
+        }
+        if let Some(w) = self.pair_why_at(ida, idb, &poses, &pairs, &contacts) {
+            println!("[pair-why] такт {}: {}", self.ticks, crate::pair_geom::why_line(&w));
+        }
     }
 
     /// Сон и нечисло тела для боксов: `None` — режим выключен и состояние не

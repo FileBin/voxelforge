@@ -413,6 +413,85 @@ fn run_pile(a: &[String]) {
     );
 }
 
+/// ПЛОТНАЯ КУЧА + ИСХОД ПАР: сколько пар прошло оболочку, сколько из них дало
+/// настоящий SDF-контакт, сколько «пустых» (оболочка пропустила, контакта нет)
+/// и сколько пар вообще не проверялось тестом плоскостями (прошли сферой).
+///
+/// Дебаггер включается ДО старта (`VF_DBG=1`): тогда кольцо хранит запись
+/// каждого такта, и все числа берутся из неё — те же счётчики, что видит HUD.
+///   vf-gap-probe pairs <n> <sub> <it> <ticks>
+fn run_pairs(a: &[String]) {
+    unsafe { std::env::set_var("VF_DBG", "1") };
+    let n: usize = a[0].parse().expect("n");
+    let (sub, it, ticks): (u32, u32, u64) = (
+        a[1].parse().expect("sub"),
+        a[2].parse().expect("it"),
+        a[3].parse().expect("ticks"),
+    );
+    let mut w = Live::new(&shaders());
+    /* Плотная укладка: куб 0.3 м, шаг 0.31 — тела стоят стенкой друг на друге
+     * и садятся в кучу за десяток тактов. Это не «столб»: соседей по всем трём
+     * осям столько же, сколько на экране владельца. */
+    let edge = 0.30f64;
+    let gap = 0.31f64;
+    let mut placed = 0usize;
+    for k in 0..n {
+        let (i, j, l) = ((k % 5) as f64, ((k / 5) % 4) as f64, (k / 20) as f64);
+        let (x, y, z) = (
+            3.0 + (i - 2.0) * gap,
+            edge * 0.5 + l * gap,
+            (j - 1.5) * gap,
+        );
+        let tb = TetBody::cube([0.0, 0.0, 0.0], 4, 2);
+        if w.spawn_tet(&tb, [x, y, z], [0.0; 3], Kind::Shard).is_some() {
+            placed += 1;
+        }
+    }
+    let dt = 0.05f32;
+    println!(
+        "# pairs: {placed} тел (плотная куча), подшагов {sub}, итераций {it}, тактов {ticks}"
+    );
+    let (mut shell, mut contact, mut empty, mut skip, mut sphere, mut stale) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut pn, mut vn) = (0u64, 0u64);
+    let mut peak = 0u64;
+    for t in 0..ticks {
+        w.step(dt, sub, it);
+        let Some(rec) = w.dbg.last() else { continue };
+        shell += rec.pairs_shell as u64;
+        contact += rec.pairs_contact as u64;
+        empty += rec.pairs_nocontact as u64;
+        skip += rec.pairs_support_skip as u64;
+        sphere += rec.pairs_sphere_ok as u64;
+        stale += rec.pairs_stale as u64;
+        pn += rec.pairs_parts_none as u64;
+        vn += rec.pairs_verts_none as u64;
+        peak = peak.max(rec.pairs_shell as u64);
+        if std::env::var_os("VF_PAIRS_LOG").is_some() {
+            println!(
+                "[pairs] такт {t}: оболочка {} · контакт {} · пустых {} · PAIR_VIOL {} · PAIR_STALE {}",
+                rec.pairs_shell,
+                rec.pairs_contact,
+                rec.pairs_nocontact,
+                rec.pairs_sphere_ok,
+                rec.pairs_stale
+            );
+        }
+    }
+    let pct = |v: u64| {
+        if shell == 0 {
+            0.0
+        } else {
+            100.0 * v as f64 / shell as f64
+        }
+    };
+    println!(
+        "# ИТОГ за {ticks} тактов: оболочка {shell} · SDF-контакт {contact} · пустых {empty} ({:.1}%) · без теста плоскостями {sphere} ({:.1}%; whole {pn} · нет вершин {vn}, скип пар частей {skip}) · PAIR_VIOL {sphere} · PAIR_STALE {stale} · пик оболочки за такт {peak}",
+        pct(empty),
+        pct(sphere)
+    );
+}
+
 fn main() {
     if voxelforge_world::config::print_config_requested() {
         voxelforge_world::config::print_all();
@@ -421,7 +500,7 @@ fn main() {
     voxelforge_world::config::load();
     let a: Vec<String> = std::env::args().skip(1).collect();
     if a.len() < 2 {
-        eprintln!("usage: vf-gap-probe snap|trace|hold|place ... (см. шапку файла)");
+        eprintln!("usage: vf-gap-probe snap|trace|hold|place|pairs ... (см. шапку файла)");
         std::process::exit(2);
     }
     match a[0].as_str() {
@@ -430,6 +509,7 @@ fn main() {
         "hold" => run_hold(&a[1..]),
         "place" => run_place(&a[1..]),
         "pile" => run_pile(&a[1..]),
+        "pairs" => run_pairs(&a[1..]),
         other => eprintln!("режим {other} не знаю"),
     }
 }

@@ -29,6 +29,7 @@ pub mod interp;
 pub mod live;
 pub mod loadlog;
 pub mod memlog;
+pub mod pair_geom;
 pub mod sim;
 pub mod splitlog;
 pub mod t1;

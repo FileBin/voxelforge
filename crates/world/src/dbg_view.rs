@@ -51,6 +51,12 @@ pub const PART_COLORS: [[f32; 3]; 8] = [
     [0.75, 0.55, 1.00], // фиолетовый
 ];
 
+/// ПАРТНЁР В ПАРЕ (не выбранный): тусклый сине-серый и ниже alpha. Своим
+/// цветом он бы спорил с выбранным — а тут важно ровно одно: видно ли, что
+/// оболочки пары пересекаются.
+pub const PARTNER_TINT: [f32; 3] = [0.42, 0.52, 0.68];
+pub const PARTNER_ALPHA: f32 = 0.45;
+
 /// Готовый кадр дебаггера: вершины/цвета (`MAX_LINES` не больше) и HUD.
 pub struct DbgLines {
     pub pts: Vec<f32>,
@@ -437,6 +443,15 @@ fn part_world(p: &DbgPose, pb: &crate::dbg::DbgPartBody, v: [f32; 3]) -> [f32; 3
     [p.pos[0] + r[0], p.pos[1] + r[1], p.pos[2] + r[2]]
 }
 
+/// Слой 12: многогранники частей. ВЫБРАННЫЕ тела — своим цветом, с крестами
+/// опорных точек; ПАРТНЁРЫ ПО ПАРАМ текущего такта — тусклым сине-серым, без
+/// крестов.
+///
+/// ПОЧЕМУ ПАРТНЁРЫ. Владелец видел «пару с визуально отдельным куском», но
+/// проверить пересечение оболочек глазами не мог: слой рисовал оболочку только
+/// у выбранного тела. Теперь у каждой пары выбранного тела видна оболочка
+/// ОБОИХ — пересекаются они или нет, решает глаз, а не догадка. Партнёры
+/// берутся строго из `t.pairs` (см. `pair_partner_ids`), не из контактов.
 fn plane_layer(
     poses: &[DbgPose],
     slots: &[u32],
@@ -450,14 +465,23 @@ fn plane_layer(
     let mut cols = Vec::new();
     let mut hud_parts: Vec<String> = Vec::new();
     let mut logs: Vec<String> = Vec::new();
+    let sel_ids: Vec<u64> = slots
+        .iter()
+        .filter_map(|s| pose_by_slot(poses, *s))
+        .map(|p| p.id)
+        .collect();
     {
         let mut b = Bld::capped(&mut pts, &mut cols, MAX_PLANE_LINES);
-        for &slot in slots {
-            let Some(p) = pose_by_slot(poses, slot) else { continue };
-            if !p.alive || p.nan || !p.pos.iter().all(|v| v.is_finite()) {
+        for pb in parts {
+            /* Поза — по id: у партнёра своего слота в наборе нет. */
+            let Some(p) = poses.iter().find(|p| p.alive && p.id == pb.id) else {
+                continue;
+            };
+            let p = *p;
+            if p.nan || !p.pos.iter().all(|v| v.is_finite()) {
                 continue;
             }
-            let Some(pb) = parts.iter().find(|b| b.id == p.id) else { continue };
+            let is_sel = sel_ids.contains(&pb.id);
             let k = pb.parts.len();
             if k == 0 {
                 continue;
@@ -471,7 +495,12 @@ fn plane_layer(
             let mut spikes = 0usize;
             let mut per: Vec<String> = Vec::new();
             for (pi, part) in pb.parts.iter().enumerate() {
-                let rgb = PART_COLORS[pi % PART_COLORS.len()];
+                let rgb = if is_sel {
+                    PART_COLORS[pi % PART_COLORS.len()]
+                } else {
+                    PARTNER_TINT
+                };
+                let alpha = if is_sel { 0.95 } else { PARTNER_ALPHA };
                 /* Крест светлее куска: он лежит НА грани, и тем же тоном
                  * слился бы с её ребром. */
                 let lit = [
@@ -479,25 +508,35 @@ fn plane_layer(
                     rgb[1] * 0.55 + 0.45,
                     rgb[2] * 0.55 + 0.45,
                 ];
-                let wv: Vec<[f32; 3]> = part.verts.iter().map(|v| part_world(p, pb, *v)).collect();
+                let wv: Vec<[f32; 3]> = part.verts.iter().map(|v| part_world(&p, pb, *v)).collect();
                 for e in &part.edges {
                     if let (Some(a), Some(c)) =
                         (wv.get(e[0] as usize), wv.get(e[1] as usize))
                     {
-                        b.line(*a, *c, rgb, 0.95);
+                        b.line(*a, *c, rgb, alpha);
                     }
                 }
-                for tp in &part.touch {
-                    let w = part_world(p, pb, *tp);
-                    for ax in 0..3 {
-                        let mut a = w;
-                        let mut c = w;
-                        a[ax] -= PLANE_CROSS;
-                        c[ax] += PLANE_CROSS;
-                        b.line(a, c, lit, 0.85);
+                /* Кресты опор — только у выбранного: у партнёра это шум. */
+                if is_sel {
+                    for tp in &part.touch {
+                        let w = part_world(&p, pb, *tp);
+                        for ax in 0..3 {
+                            let mut a = w;
+                            let mut c = w;
+                            a[ax] -= PLANE_CROSS;
+                            c[ax] += PLANE_CROSS;
+                            b.line(a, c, lit, 0.85);
+                        }
                     }
+                    out.expected += part.edges.len() + part.touch.len() * 3;
                 }
-                out.expected += part.edges.len() + part.touch.len() * 3;
+                if !is_sel {
+                    /* Оболочка партнёра тоже считается «ожидаемой» линией:
+                     * иначе `MISMATCH` в `[dbg] draw` ругался бы на каждую
+                     * пару (крестов у партнёра нет — их не рисуем). */
+                    out.expected += part.edges.len();
+                    continue;
+                }
                 vol += part.vol_m3;
                 sdf += part.sdf_m3;
                 dev = dev.max(part.dev_m);
@@ -1112,8 +1151,12 @@ pub fn neighbors_by_id(t: &TraceTick, sel: &[u64]) -> Vec<u64> {
     }
     let mut nslots: Vec<u32> = Vec::new();
     for &s in &slots {
+        /* ТОЛЬКО ПАРЫ. Контакты в тот же тинт не входят: контакт может быть
+         * записан другой стадией (SAT/пол) или остаться от иной записи, и
+         * синим на экране светился «сосед», которого в парах нет — владелец
+         * видел именно это. Источник тинта — тот же список, что рисует слой 3,
+         * и это печатает `[dbg] tint … from pairs`. */
         pair_neighbors(&t.pairs, s, &mut nslots);
-        contact_neighbors(&t.contacts, s, &mut nslots);
     }
     let mut out: Vec<u64> = Vec::new();
     for &ns in &nslots {
@@ -1146,6 +1189,10 @@ fn pair_neighbors(pairs: &[[u32; 2]], sel: u32, out: &mut Vec<u32>) {
 
 /// Соседи выбранного тела ПО КОНТАКТАМ: второй конец каждого его контакта
 /// (у статики партнёра нет: `other` = −1).
+///
+/// В ТИНТ НЕ ВХОДИТ (`neighbors_by_id` строит его только по парам) — оставлен
+/// для разбора «из чего взят сосед» в диагностике.
+#[allow(dead_code)]
 fn contact_neighbors(contacts: &[crate::dbg::DbgContact], sel: u32, out: &mut Vec<u32>) {
     for c in contacts {
         if c.a == sel && c.other >= 0 {
@@ -1321,7 +1368,11 @@ pub fn draw_tick_sel_parts(
             contacts_kept(&t.contacts, &sel_slots),
             t.contacts.len()
         ));
+        /* Оболочка против настоящего контакта по выбранному телу — два числа,
+         * по которым видно, толстая оболочка или пары собраны неверно. */
+        hud.push_str(&pair_sel_hud(t, &sel_slots, parts));
     }
+    hud.push_str(&pair_diag_hud(t));
     /* Обрезки НЕТ: список тел слоя 11 не режется, а форма на окне выделена
      * с запасом на потолок тел (`MAX_COM_LINES`). */
     let com_n = com_pts.len() / 6;
@@ -1348,6 +1399,179 @@ pub fn draw_tick_sel_parts(
         plane_log: plane.log,
         layer: 0,
     }
+}
+
+/// ПАРЫ ВЫБРАННОГО ТЕЛА: сколько в записи такта («оболочка») и сколько из них
+/// оставили настоящий SDF-контакт на ТОМ ЖЕ такте, плюс — по каждой паре —
+/// зазор ОБОЛОЧЕК и то, чем пара проверялась (`plane_ok`/`sphere`/`whole`/
+/// `no_verts`).
+///
+/// Оба числа — из одной записи (`t.pairs` и `t.contacts`). Геометрия — из
+/// многогранников частей того же такта (`pair_geom`), поэтому «оболочки
+/// пересекаются?» здесь тот же вопрос и тот же ответ, что у физики.
+fn pair_sel_hud(t: &TraceTick, slots: &[u32], parts: &[crate::dbg::DbgPartBody]) -> String {
+    let mut n = 0usize;
+    let mut k = 0usize;
+    let mut viol = 0usize;
+    let mut cls = [0usize; 4]; // plane_ok, sphere, whole, no_verts
+    let mut lines: Vec<String> = Vec::new();
+    for pr in &t.pairs {
+        if !(slots.contains(&pr[0]) || slots.contains(&pr[1])) {
+            continue;
+        }
+        n += 1;
+        let contact = has_contact(t, pr[0], pr[1]);
+        if contact {
+            k += 1;
+        }
+        let (pa, pb) = (pose_by_slot(&t.poses, pr[0]), pose_by_slot(&t.poses, pr[1]));
+        let (Some(a), Some(b)) = (pa, pb) else { continue };
+        let ga = geo_of(parts, a);
+        let gb = geo_of(parts, b);
+        let sh = crate::pair_geom::shell_of(
+            &ga,
+            &gb,
+            a.pos,
+            a.quat,
+            b.pos,
+            b.quat,
+            (obox_rad(a), obox_rad(b)),
+        );
+        /* РЕЖИМ ВАЖНЕЕ ГЕОМЕТРИИ: при выключенном тесте плоскостями пара
+         * принята СФЕРОЙ бокса независимо от того, что говорят вершины. */
+        let class = if t.planes_on { sh.class() } else { "sphere (ОПОРА ВЫКЛ)" };
+        let idx = match class {
+            "plane_ok" => 0,
+            "sphere" => 1,
+            "whole" => 2,
+            _ => 3,
+        };
+        cls[idx] += 1;
+        let sep = -sh.gap; // d − (Ra+Rb): > 0 — оболочки РАЗНЕСЕНЫ
+        if sep > 0.0 {
+            viol += 1;
+        }
+        if lines.len() < 4 {
+            lines.push(format!(
+                "pair {}↔{} зазор {sep:+.3} м ({}) · {} · контакт {}",
+                a.id,
+                b.id,
+                if sep > 0.0 {
+                    "оболочки НЕ пересекаются — почему пара?"
+                } else {
+                    "оболочки пересекаются"
+                },
+                class,
+                if contact { "да" } else { "нет" }
+            ));
+        }
+    }
+    let mut s = format!(" | pairs {n} (оболочка {n} · контакт {k})");
+    if n > 0 {
+        s.push_str(&format!(
+            " · по плоскостям {} · сфера {} · whole {} · no_verts {} · PAIR_VIOL {viol}",
+            cls[0], cls[1], cls[2], cls[3]
+        ));
+        for l in lines {
+            s.push_str(" | ");
+            s.push_str(&l);
+        }
+    }
+    s
+}
+
+/// Геометрия тела для проверки пары: части из общего дебаггера по id позы.
+/// Нет записи — пустой срез (это «whole»: тела без разложения).
+fn geo_of<'a>(
+    parts: &'a [crate::dbg::DbgPartBody],
+    p: &DbgPose,
+) -> crate::pair_geom::BodyGeo<'a> {
+    match parts.iter().find(|b| b.id == p.id) {
+        Some(b) => crate::pair_geom::BodyGeo {
+            step: b.step,
+            shift: b.shift,
+            parts: &b.parts,
+        },
+        None => crate::pair_geom::BodyGeo {
+            step: 1.0,
+            shift: [0.0; 3],
+            parts: &[],
+        },
+    }
+}
+
+/// Радиус габарита тела из позы (`|box_h|`) — замена радиуса поля у тела без
+/// разложения: строки в таблице частей у него нет.
+fn obox_rad(p: &DbgPose) -> f32 {
+    let h = p.box_h;
+    (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt()
+}
+
+/// ПАРТНЁРЫ ПО ПАРАМ ТЕКУЩЕГО ТАКТА (id тел, кроме самих выбранных).
+///
+/// Строго `t.pairs`, БЕЗ контактов: контакт может остаться от другой стадии или
+/// от прошлой записи, и синий тинт по нему показывал бы «соседа», которого в
+/// парах нет — ровно то, что владелец видел на экране.
+pub fn pair_partner_ids(t: &TraceTick, sel: &[u64]) -> Vec<u64> {
+    let slots = selected_slots(&t.poses, sel);
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<u64> = Vec::new();
+    for pr in &t.pairs {
+        let other = if slots.contains(&pr[0]) {
+            pr[1]
+        } else if slots.contains(&pr[1]) {
+            pr[0]
+        } else {
+            continue;
+        };
+        if let Some(p) = pose_by_slot(&t.poses, other) {
+            if p.alive && p.id != 0 && !sel.contains(&p.id) && !out.contains(&p.id) {
+                out.push(p.id);
+            }
+        }
+    }
+    out
+}
+
+/// Есть ли в записи такта контакт между слотами `a` и `b` (в любую сторону).
+fn has_contact(t: &TraceTick, a: u32, b: u32) -> bool {
+    t.contacts
+        .iter()
+        .any(|c| (c.a == a && c.other == b as i32) || (c.a == b && c.other == a as i32))
+}
+
+/// ИСХОД ПАР ЗА ТАКТ + согласованность дебаггера с физикой:
+/// `оболочка / контакт / пустых`, `PAIR_VIOL` (пара в трассе без теста
+/// плоскостями — прошла сферой) и `PAIR_STALE` (слот переиспользован в такте).
+/// Оба последних обязаны быть 0; иначе пара на экране относится не к тем телам
+/// или к невыполненному тесту, и разбирать картинку бессмысленно.
+fn pair_diag_hud(t: &TraceTick) -> String {
+    let shell = t.pairs_shell;
+    if shell == 0 && t.pairs_contact == 0 && t.pairs_stale == 0 {
+        return String::new();
+    }
+    let empty = t.pairs_nocontact;
+    let pct = if shell == 0 {
+        0.0
+    } else {
+        100.0 * empty as f32 / shell as f32
+    };
+    let mut s = format!(
+        " | оболочка {shell} · SDF-контакт {} · пустых {empty} ({pct:.0}%) · PAIR_VIOL {} · PAIR_STALE {}",
+        t.pairs_contact, t.pairs_sphere_ok, t.pairs_stale
+    );
+    if !t.planes_on {
+        s.push_str(" · ОПОРА ПЛОСКОСТЯМИ ВЫКЛ (пара по сфере бокса)");
+    }
+    if t.pairs_support_skip > 0 {
+        s.push_str(&format!(
+            " [сферой: whole {} · нет вершин {}]",
+            t.pairs_parts_none, t.pairs_verts_none
+        ));
+    }
+    s
 }
 
 /// Хвост HUD про набор: `sel 514,519 (2)`; тела нет в записи — это видно.
@@ -2951,6 +3175,8 @@ mod tests {
                 edges: Vec::new(),
                 planes: planes.clone(),
                 touch: Vec::new(),
+                rad: 1.0,
+                centroid: [10.0; 3],
                 vol_m3: 0.0,
                 sdf_m3: 0.0,
                 dev_m: 0.0,
@@ -3032,6 +3258,8 @@ mod tests {
             edges,
             planes: planes.clone(),
             touch,
+            rad: 1.0,
+            centroid: [10.0; 3],
             vol_m3: vol,
             sdf_m3: sdf,
             dev_m: dev,
@@ -3257,5 +3485,51 @@ mod tests {
         );
         assert_eq!(d.arrows, 0);
         assert_eq!(d.points, 0);
+    }
+
+    /* HUD ПАРЫ: оба числа обязаны стоять в строке — иначе владелец снова
+     * смотрит на картинку без числа («сколько пар и сколько из них настоящие»). */
+    #[test]
+    fn pair_hud_names_shell_and_contact() {
+        let mut t = TraceTick::default();
+        t.poses = vec![pose(0, 0.0), pose(1, 0.4)];
+        t.pairs = vec![[0, 1]];
+        t.contacts = vec![DbgContact {
+            a: 0,
+            other: 1,
+            n: [0.0, 1.0, 0.0],
+            pen: 0.01,
+            p: [0.0; 3],
+        }];
+        let s = pair_sel_hud(&t, &[0], &[]);
+        assert!(s.contains("pairs 1 (оболочка 1 · контакт 1)"), "{s}");
+        /* Тот же такт без контакта — «контакт 0», и причина (сфера/whole). */
+        t.contacts.clear();
+        let s = pair_sel_hud(&t, &[0], &[]);
+        assert!(s.contains("контакт 0"), "{s}");
+        assert!(s.contains("сфера") || s.contains("whole"), "{s}");
+    }
+
+    /* Исход пар всего такта: оболочка, настоящие контакты, «пустые» и оба
+     * инварианта — все числа на месте. */
+    #[test]
+    fn pair_diag_hud_shows_outcome_and_invariants() {
+        let mut t = TraceTick::default();
+        t.pairs_shell = 10;
+        t.pairs_contact = 7;
+        t.pairs_nocontact = 3;
+        t.pairs_sphere_ok = 2;
+        t.pairs_stale = 1;
+        let s = pair_diag_hud(&t);
+        assert!(s.contains("оболочка 10"), "{s}");
+        assert!(s.contains("SDF-контакт 7"), "{s}");
+        assert!(s.contains("пустых 3 (30%)"), "{s}");
+        assert!(s.contains("PAIR_VIOL 2"), "{s}");
+        assert!(s.contains("PAIR_STALE 1"), "{s}");
+        assert!(s.contains("ОПОРА ПЛОСКОСТЯМИ ВЫКЛ"), "{s}");
+        /* Выключенная опора — не «толстая оболочка»: слово стоит в HUD. */
+        t.planes_on = true;
+        let s = pair_diag_hud(&t);
+        assert!(!s.contains("ВЫКЛ"), "{s}");
     }
 }

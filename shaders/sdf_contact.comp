@@ -399,8 +399,16 @@ vec3 field_grad(SdfDesc d, uint slot, vec3 n) {
 }
 
 /* `depth` — глубина МАНИФОЛДА (одна на пятно), `depth_pt` — глубина этой
- * точки (её читает позиционная коррекция). */
+ * точки (её читает позиционная коррекция).
+ *
+ * `g_hit` — «пара оставила хоть один контакт». Флаг взводится ЗДЕСЬ, до
+ * раннего выхода к статику: пара «статик ↔ динамик» пишет контакт только
+ * динамику, но контакт у неё есть. чтение флага — один поток пары (манифест
+ * собирает lane 0), см. счётчики SDF_PAIR_CONTACT/NOCONTACT в `main`. */
+bool g_hit = false;
+
 void push_contact(uint self, uint other, vec3 p, vec3 n, float depth, float depth_pt) {
+    g_hit = true;
     /* СИЛА К СТАТИКУ НЕ ПРИЛАГАЕТСЯ. Пара симметрична по нормали, но обратная
      * масса статика нулевая: импульс к нему — «бесконечно малый сдвиг», и
      * единственный след такого контакта в его списке — деление `inv` в солвере
@@ -1128,7 +1136,12 @@ void main() {
     for (uint k = 0u; k < SEEDS; k++) {
         if (s_cp[k].w < 1e29) { any_hit = true; break; }
     }
-    if (!live || !any_hit) return;
+    if (!live || !any_hit) {
+        /* ПАРА ОБОЛОЧКУ ПРОШЛА, КОНТАКТА НЕТ — счётчик `пустых`. Считает
+         * поток 0 пары (условия у всей группы одинаковы). */
+        if (live && lane == 0u) atomicAdd(pcnt[SDF_PAIR_NOCONTACT], 1u);
+        return;
+    }
     /* Манифест собирает ОДИН поток: нормаль и опоры — по пятну целиком, а не
      * по куску сетки каждого потока. */
     if (lane != 0u) return;
@@ -1146,7 +1159,10 @@ void main() {
         w_sp += s_cw[k].y;
         g0 = min(g0, s_cp[k].w);
     }
-    if (w_in + w_sp < 0.5) return;
+    if (w_in + w_sp < 0.5) {
+        if (lane == 0u) atomicAdd(pcnt[SDF_PAIR_NOCONTACT], 1u);
+        return;
+    }
     bool use_in = w_in > 0.5;
     vec3 p0 = use_in ? c_in / w_in : c_sp / w_sp;
     /* УТОЧНЕНИЕ ЦЕНТРА ПЯТНА — спуском к паре ближайших точек (4 шага).
@@ -1276,10 +1292,14 @@ void main() {
          * а не по полю. */
         vec3 cp = p0;
         if (any(isnan(cp)) || any(isinf(cp))) cp = 0.5 * (A.pos_r.xyz + B.pos_r.xyz);
-        if (any(isnan(cp)) || any(isinf(cp))) return;
+        if (any(isnan(cp)) || any(isinf(cp))) {
+            atomicAdd(pcnt[SDF_PAIR_NOCONTACT], 1u);   /* lane 0: сюда доходит только он */
+            return;
+        }
         push_contact(ia, ib, cp, n, d);
         push_contact(ib, ia, cp, -n, d);
         hist_steps(g_steps);
+        atomicAdd(pcnt[SDF_PAIR_CONTACT], 1u);
         return;
     }
     vec3 mid = 0.5 * (pa + pb);
@@ -1294,12 +1314,14 @@ void main() {
         push_contact(ia, ib, p0, n2, d2);
         push_contact(ib, ia, p0, -n2, d2);
         hist_steps(g_steps);
+        atomicAdd(pcnt[SDF_PAIR_CONTACT], 1u);
         return;
     }
     if (isnan(depth) || isinf(depth)) {
         push_contact(ia, ib, p0, n_ab, -g0);
         push_contact(ib, ia, p0, -n_ab, -g0);
         hist_steps(g_steps);
+        atomicAdd(pcnt[SDF_PAIR_CONTACT], 1u);
         return;
     }
     /* Плоскость приложения — середина перекрытия: импульс работает от центра
@@ -1482,5 +1504,13 @@ void main() {
         B.ang_i.w = B.misc.w;
         B.anchor = vec4(B.pos_r.xyz, 0.0);
         b[ib] = B;
+    }
+
+    /* ИСХОД ПАРЫ — ОДИН РАЗ НА ПАРУ, в конце: ветки выше либо взвели `g_hit`
+     * (`push_contact`), либо ушли в свои `return` со своим счётом. Баланс:
+     * `SDF_PAIR_WRITE = CONTACT + NOCONTACT + DROP` (дроп пар сверх буфера
+     * контакт не обрабатывает вовсе). */
+    if (lane == 0u) {
+        atomicAdd(pcnt[g_hit ? SDF_PAIR_CONTACT : SDF_PAIR_NOCONTACT], 1u);
     }
 }

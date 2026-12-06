@@ -295,6 +295,32 @@ float part_support(uint slot, uint part, vec3 wdir, vec3 wctr) {
 /* ОПОРА ТЕЛА — max по частям (`c_p·n + R_part(n)`): тело есть объединение
  * частей, опора объединения — максимум опор. Грубая ступень ДО перебора пар
  * частей. Если хоть одна часть без плоскостей — тело не ограничено (1e30). */
+
+/* ВЕРШИН У ЧАСТИ — слово `planes[base].x` (пишет хост в `fill_part_vertices`).
+ * 0 — вершин нет: опора по плоскости не считается, пара уйдёт на сферу. */
+uint part_nv(uint slot, uint part) {
+    if (part == PART_WHOLE) return 0u;
+    uint base = (slot * PARTS_PER_BODY + part) * PART_SLOT_VEC4;
+    return min(uint(planes[base].x), PART_VERTS);
+}
+
+/* ТЕСТ ПЛОСКОСТЯМИ НЕ ВЫПОЛНЕН — счётчики и ОДНА пара-пример на такт.
+ *
+ * `reason`: 1 — часть «вся» (разложения нет), 2 — у части 0 вершин.
+ * Пишется ровно одна пара за такт (`atomicCompSwap` по `WHY_CLAIM`), потому
+ * что владельцу нужен ОДИН конкретный пример с id, а не поток строк: слоты
+ * переводит в id хост по позам того же такта. */
+void support_skip(uint i, uint ida, uint j, uint idb, uint reason) {
+    atomicAdd(pcnt[SDF_PAIR_SUPPORT_SKIP], 1u);
+    if (reason == 1u) atomicAdd(pcnt[SDF_PAIR_PARTS_NONE], 1u);
+    else if (reason == 2u) atomicAdd(pcnt[SDF_PAIR_VERTS_NONE], 1u);
+    /* reason 3 — статик-сосед: разложения нет по устройству, сфера штатная. */
+    if (atomicCompSwap(pcnt[SDF_PAIR_WHY_CLAIM], 0u, reason) == 0u) {
+        pcnt[SDF_PAIR_WHY_A] = part_pack(i, ida);
+        pcnt[SDF_PAIR_WHY_B] = part_pack(j, idb);
+    }
+}
+
 float body_support(uint slot, vec3 wdir, vec3 wctr) {
     uint k = parts_of(slot);
     float best = -1e30;
@@ -387,6 +413,12 @@ void main() {
 
         /* ВОРОНКА: пара ВОШЛА (AABB тел пересеклись, обе не спят, поля есть). */
         atomicAdd(pcnt[SDF_PAIR_IN], 1u);
+        /* ТЕЛО БЕЗ РАЗЛОЖЕНИЯ (`pcnts == 0`): у него одна «вся» часть, опор у
+         * неё нет — тест плоскостями невозможен в принципе, пара пойдёт
+         * сферой. Считается на пару ТЕЛ (так дешевле, чем на пару частей). */
+        if (pcnts[i] == 0u || pcnts[j] == 0u) {
+            atomicAdd(pcnt[SDF_PAIR_PARTS_NONE], 1u);
+        }
 
         /* ГРУБАЯ СТУПЕНЬ ПО ТЕЛУ: опора объединения частей вдоль линии центров
          * AABB. Тело — объединение частей, `R_body(n) = max_p(c_p·n + R_p(n))`;
@@ -428,13 +460,28 @@ void main() {
                 vec3 dvec = bc - ac;
                 float dist = length(dvec);
                 bool cut = false;
+                bool plane_tested = false;
                 if (support_on && dist > 1e-6) {
                     vec3 u = dvec / dist;
                     float ra = part_support(i, ida, u, ac);
                     float rb = part_support(j, idb, -u, bc);
                     if (ra < 1e29 && rb < 1e29) {
+                        plane_tested = true;
                         cut = dist > ra + rb + pad;
                     } else {
+                        /* ТЕСТ ПЛОСКОСТЯМИ НЕ ВЫПОЛНЕН (см. `support_skip`):
+                         * опора 1e30 возможна ровно в двух случаях — часть
+                         * «вся» (разложения нет) или у части 0 вершин. Дальше
+                         * работает ПРЕЖНЯЯ СФЕРА с радиусом `0.5·|hi−lo+1|` —
+                         * она и объясняет «визуально отдельный кусок в паре».
+                         *
+                         * У СТАТИКИ разложения нет ПО УСТРОЙСТВУ (поле —
+                         * примитивы), и сфера тут штатная: отдельная причина 3,
+                         * чтобы не записывать её в те же «сферу» (счётчик
+                         * PAIR_VIOL иначе раздувается парами с полом). */
+                        uint reason = (sdf_is_prims(descs[i]) || sdf_is_prims(descs[j])) ? 3u
+                                    : ((ida == PART_WHOLE || idb == PART_WHOLE) ? 1u : 2u);
+                        support_skip(i, ida, j, idb, reason);
                         float reach = ar + br + pad;
                         cut = reach > 0.0 && dist > reach;
                     }
@@ -496,6 +543,16 @@ void main() {
 
                 /* ПРОШЛО воронку: пишем (WRITE — для баланса «вошло = прошло +
                  * отсечено», он же контакт в строке воронки). */
+                if (!plane_tested && support_on && dist > 1e-6) {
+                    /* ...но прошла ТОЛЬКО сферой: тест плоскостями для этой
+                     * пары не выполнялся. Это и есть «визуально отдельные
+                     * куски в паре» — пара в трассе без проверки опорой.
+                     * Пара со СТАТИКОЙ не считается: у статики разложения нет
+                     * по устройству, и сфера там — штатный путь. */
+                    if (!sdf_is_prims(descs[i]) && !sdf_is_prims(descs[j])) {
+                        atomicAdd(pcnt[SDF_PAIR_SPHERE_OK], 1u);
+                    }
+                }
                 atomicAdd(pcnt[SDF_PAIR_WRITE], 1u);
                 uint slot = atomicAdd(pcnt[SDF_PAIRS], 1u);
                 /* сумма за такт: список живёт ОДИН подшаг (см. SDF_PAIR_SUM) */

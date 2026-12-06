@@ -34,6 +34,54 @@ pub struct DbgPose {
     pub box_h: [f32; 3],
 }
 
+/// ПОЧЕМУ ПАРА ОКАЗАЛАСЬ В ТРАССЕ, НЕ ПРОЙДЯ ТЕСТ ПЛОСКОСТЯМИ: геометрия на
+/// ТОМ ЖЕ такте (центры тел, опоры частей вдоль линии центров, зазор).
+///
+/// `reason` — причина пропуска теста: 0 — записи нет, 1 — у тела нет
+/// разложения (часть «вся»), 2 — у части 0 вершин многогранника. `gap` =
+/// `sup_a + sup_b − dist`: положительный — оболочки пересеклись, отрицательный
+/// — МЕЖДУ НИМИ ЗАЗОР (тогда пара могла появиться только по сфере).
+#[derive(Clone, Copy, Default)]
+pub struct PairWhy {
+    pub a: u64,
+    pub b: u64,
+    pub reason: u8,
+    /// Чем проверялась пара: 0 — `plane_ok`, 1 — `sphere`, 2 — `whole`,
+    /// 3 — `no_verts` (см. `PairWhy::class`).
+    pub class: u8,
+    pub dist: f32,
+    pub sup_a: f32,
+    pub sup_b: f32,
+    pub gap: f32,
+    pub parts_a: u32,
+    pub parts_b: u32,
+    /// Пара есть в списке такта (`t.pairs`).
+    pub shell: bool,
+    /// Пара оставила SDF-контакт в этом такте.
+    pub contact: bool,
+    /// Глубина контакта (максимальная по паре), м; 0 — контакта нет.
+    pub depth: f32,
+    /// Тест плоскостями ВЫКЛЮЧЕН в этом прогоне — пара принята сферой бокса,
+    /// и никакая геометрия вершин на это не влияет.
+    pub planes_off: bool,
+}
+
+impl PairWhy {
+    /// Слово причины — то, что печатается вместо догадки.
+    pub fn class_name(&self) -> &'static str {
+        if self.planes_off {
+            return "sphere(ОПОРА ВЫКЛ)";
+        }
+        match self.class {
+            0 => "plane_ok",
+            1 => "sphere",
+            2 => "whole",
+            3 => "no_verts",
+            _ => "?",
+        }
+    }
+}
+
 /// A contact inside a tick record (flat list; `a` — the body owning the list).
 #[derive(Clone, Copy, Default)]
 pub struct DbgContact {
@@ -64,6 +112,33 @@ pub struct TraceTick {
     pub pairs_empty: u32,
     /// Pairs dropped by buffer size / outside the dispatch coverage (HUD of layer 2).
     pub pairs_dropped: u32,
+    /// ИСХОД ПАР ЭТОГО ТАКТА (счётчики устройства за такт, по подшагам):
+    /// сколько прошло оболочку (`pairs_shell`), сколько из них дало SDF-контакт
+    /// (`pairs_contact`), сколько осталось без контакта (`pairs_empty` — доля
+    /// «пустых»), и сколько пар вообще не проверялось тестом плоскостями:
+    /// `pairs_support_skip` (шли сферой), из них `pairs_sphere_ok` попали в
+    /// список пар, `pairs_parts_none` — пары тел без разложения,
+    /// `pairs_verts_none` — пары частей без вершин многогранника.
+    pub pairs_shell: u32,
+    pub pairs_contact: u32,
+    /// Пара прошла оболочку, SDF-контакта нет — «пустые» (не путать с
+    /// `pairs_empty`: тот — пары без узлов, срезанные широкой фазой).
+    pub pairs_nocontact: u32,
+    pub pairs_support_skip: u32,
+    pub pairs_sphere_ok: u32,
+    pub pairs_parts_none: u32,
+    pub pairs_verts_none: u32,
+    /// ПАРА, ЧЕЙ СЛОТ ПЕРЕИСПОЛЬЗОВАН В ЭТОМ ТАКТЕ (раскол): пара записана до
+    /// подмены тела в слоте, а рисуется уже новым телом — «сосед» в трассе
+    /// тогда другое тело. Ноль — расхождений нет.
+    pub pairs_stale: u32,
+    /// ТЕСТ ПЛОСКОСТЯМИ ВКЛЮЧЁН на этом такте (`VF_PLANES=1`). Выключенный —
+    /// значит КАЖДАЯ пара принята сферой бокса, и «почему далёкая пара» имеет
+    /// один ответ: теста не было.
+    pub planes_on: bool,
+    /// Одна конкретная пара без теста плоскостями на этом такте (id обоих тел,
+    /// причина и зазор) — то, что печатает `VF_PAIR_WHY`-диагностика.
+    pub pairs_why: Option<PairWhy>,
     /// Brute-force blocks visited and skipped by the minimum map (HUD of layer 4).
     pub blocks_visited: u32,
     pub blocks_skipped: u32,
@@ -185,6 +260,13 @@ pub struct DbgPart {
     pub touch: Vec<[f32; 3]>,
     /// Polytope volume, m³ (computed at bake from the shifted planes).
     pub vol_m3: f32,
+    /// Радиус описанной сферы части в УЗЛАХ (`ptab[0].w`) — то, чем физика
+    /// заменяет опору, когда вершин нет. В метры переводится шагом тела.
+    pub rad: f32,
+    /// Центроид занятых узлов части в узлах поля — от него считается опора
+    /// (`part_support`: `max u·(v − c)`), поэтому диагностика пары берёт его
+    /// же, а не центр габарита.
+    pub centroid: [f32; 3],
     /// Volume by SDF nodes (occupied node count × step³), m³.
     pub sdf_m3: f32,
     /// `max|Δ|` of the surface outside the unshifted polytope, metres.

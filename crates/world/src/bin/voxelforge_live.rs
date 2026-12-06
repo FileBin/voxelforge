@@ -3308,7 +3308,7 @@ fn main() {
             }
             if tint_logged != sel_ids {
                 println!(
-                    "[dbg] tint sel {} amber · neigh {} blue · frames {}",
+                    "[dbg] tint sel {} amber · neigh {} blue (из ПАР такта, без контактов) · frames {}",
                     ids_join(&sel_ids),
                     if tint_neigh.is_empty() {
                         "none".to_string()
@@ -3473,7 +3473,16 @@ fn main() {
                              * выбранным; берём из общего дебаггера один раз на
                              * кадр и только если слой разрешён набором. */
                             let parts = if voxelforge_world::dbg::layer_allowed(lset, 12) {
-                                d.parts_for(&view_sel)
+                                /* ВЫБРАННЫЕ + ПАРТНЁРЫ ПО ПАРАМ ЭТОГО ТАКТА:
+                                 * слой 12 обязан показать оболочку ОБЕИХ
+                                 * сторон пары — иначе пересечение оболочек
+                                 * не проверить глазом, а именно это владелец
+                                 * и просил. Партнёры — строго из `t.pairs`. */
+                                let mut ids = view_sel.clone();
+                                ids.extend(
+                                    voxelforge_world::dbg_view::pair_partner_ids(&t, &view_sel),
+                                );
+                                d.parts_for(&ids)
                             } else {
                                 Vec::new()
                             };
