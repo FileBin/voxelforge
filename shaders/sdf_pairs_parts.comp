@@ -96,6 +96,15 @@ float prims_min_value(vec3 w) {
 }
 
 /* Сколько частей у слота (0 в таблице — одна «вся» часть). */
+
+/* СЧЁТЧИКИ ДИАГНОСТИКИ — ТОЛЬКО ПО ФЛАГУ (`pc.prm2.w`, env `VF_PAIR_DIAG=1`).
+ * Замерено: в плотной куче на каждую пару приходилось до 18 atomicAdd в одни
+ * и те же слова — это миллисекунды и драка за кэш-линию. Числа воронки нужны
+ * при разборе, а не в обычном такте, поэтому по умолчанию счётчики молчат. */
+void cnt(uint idx) {
+    if (pc.prm2.w > 0.5) atomicAdd(pcnt[idx], 1u);
+}
+
 uint parts_of(uint slot) {
     uint c = pcnts[slot];
     return c == 0u ? 1u : min(c, PART_WHOLE);
@@ -320,9 +329,9 @@ uint part_nv(uint slot, uint part) {
  * что владельцу нужен ОДИН конкретный пример с id, а не поток строк: слоты
  * переводит в id хост по позам того же такта. */
 void support_skip(uint i, uint ida, uint j, uint idb, uint reason) {
-    atomicAdd(pcnt[SDF_PAIR_SUPPORT_SKIP], 1u);
-    if (reason == 1u) atomicAdd(pcnt[SDF_PAIR_PARTS_NONE], 1u);
-    else if (reason == 2u) atomicAdd(pcnt[SDF_PAIR_VERTS_NONE], 1u);
+    cnt(SDF_PAIR_SUPPORT_SKIP);
+    if (reason == 1u) cnt(SDF_PAIR_PARTS_NONE);
+    else if (reason == 2u) cnt(SDF_PAIR_VERTS_NONE);
     /* reason 3 — статик-сосед: разложения нет по устройству, сфера штатная. */
     if (atomicCompSwap(pcnt[SDF_PAIR_WHY_CLAIM], 0u, reason) == 0u) {
         pcnt[SDF_PAIR_WHY_A] = part_pack(i, ida);
@@ -412,31 +421,39 @@ void main() {
          * опору по 80 вершинам на каждую пару. Закон оставляет запас только
          * там, где он нужен (движение), и куча стоит одного шага.
          *
-         * НЕ МЕНЬШЕ МАРЖИ КОНТАКТА (`pc_marg_steps_at`): пад — внешняя
-         * граница перебора; меньше маржи он отсёк бы пары, чьи затравки
-         * контакт ещё перебирает, — это пропавший контакт, а не экономия.
+         * РАВЕНСТВО С МАРЖЕЙ КОНТАКТА: `pc_marg_steps_at(closing, step)` даёт
+         * ровно `1 + closing/шаг` шагов, то есть `marg = шаг + closing` —
+         * столько же, сколько пад без полураздутия. Пад не может быть меньше
+         * маржи (иначе он отсёк бы пары, чьи затравки контакт ещё перебирает —
+         * пропавший контакт, а не экономия), и здесь он не больше.
          * `VF_MARG_OLD=1` (pc.prm2.x > 0) возвращает прежний пад M шагов
          * без изменения кода — для отката и A/B.
          *
-         * ПОЛУРАЗДУТИЕ (`0.5·min(th_a, th_b)`) остаётся: это покрытие AABB
-         * для CCD, к скорости оно отношения не имеет (доказательство —
-         * `body_aabb.comp`). */
+         * ПОЛУРАЗДУТИЕ в закон НЕ ВХОДИТ (`pad = шаг + closing`): пары за этим
+         * падом всё равно не дадут ни одного узла, потому что маржа контакта
+         * та же (`шаг + closing`), а `pair_has_nodes` проверяет её по боксам
+         * частей. Прежний пад M шагов раздутие сохраняет — для бит-в-бит
+         * отката по `VF_MARG_OLD=1`. */
         float step_min = min(step_a, descs[j].step_pad.x);
         float closing = pc_closing(b[i].vel_m.xyz, b[j].vel_m.xyz,
                                    b[i].pos_r.xyz, b[j].pos_r.xyz, pc.prm0.x);
+        /* Полураздутие нужно ТОЛЬКО ветке override: прежний пад его включал
+         * (`M·шаг + 0.5·min(толщин)`), и бит-в-бит откат обязан его сохранить.
+         * В законе шаг уже покрывает полушаг поверхности с каждой стороны, а
+         * пары за `шаг + closing` всё равно не дадут узлов (`pair_has_nodes`
+         * с той же маржой) — раздутие только добавляло бы пустых пар. */
         float infl = min(infl_a, 0.5 * sdf_thick_of(descs[j]));
         float pad = pc_marg_steps() > 0.0
                   ? pc_marg_steps() * step_min + infl
-                  : max(step_min + closing,
-                        pc_marg_steps_at(closing, step_min) * step_min) + infl;
+                  : step_min + closing + SLACK * step_min;
 
         /* ВОРОНКА: пара ВОШЛА (AABB тел пересеклись, обе не спят, поля есть). */
-        atomicAdd(pcnt[SDF_PAIR_IN], 1u);
+        cnt(SDF_PAIR_IN);
         /* ТЕЛО БЕЗ РАЗЛОЖЕНИЯ (`pcnts == 0`): у него одна «вся» часть, опор у
          * неё нет — тест плоскостями невозможен в принципе, пара пойдёт
          * сферой. Считается на пару ТЕЛ (так дешевле, чем на пару частей). */
         if (pcnts[i] == 0u || pcnts[j] == 0u) {
-            atomicAdd(pcnt[SDF_PAIR_PARTS_NONE], 1u);
+            cnt(SDF_PAIR_PARTS_NONE);
         }
 
         /* ГРУБАЯ СТУПЕНЬ ПО ТЕЛУ: опора объединения частей вдоль линии центров
@@ -452,7 +469,7 @@ void main() {
             float rba = body_support(i, ub, bca);
             float rbb = body_support(j, -ub, bcb);
             if (rba < 1e29 && rbb < 1e29 && dub > rba + rbb + pad) {
-                atomicAdd(pcnt[SDF_PAIR_BODYCUT], 1u);
+                cnt(SDF_PAIR_BODYCUT);
                 continue;
             }
         }
@@ -466,7 +483,7 @@ void main() {
             part_world(i, ida, alo_p, ahi_p, ac, ar);
             for (uint pb = 0u; pb < kb; pb++) {
                 uint idb = pcnts[j] == 0u ? PART_WHOLE : pb;
-                atomicAdd(pcnt[SDF_PAIR_IN_PART], 1u);
+                cnt(SDF_PAIR_IN_PART);
                 vec3 blo_p, bhi_p, bc;
                 float br;
                 part_world(j, idb, blo_p, bhi_p, bc, br);
@@ -522,10 +539,10 @@ void main() {
                          * точным тестом. Кандидат в потерю — только та, что
                          * прошла бы и точный тест, и `pair_has_nodes`. */
                         if (length(gv) <= pad && pair_has_nodes(i, j, ida, idb)) {
-                            atomicAdd(pcnt[SDF_PAIR_LOST], 1u);
+                            cnt(SDF_PAIR_LOST);
                         }
                     }
-                    atomicAdd(pcnt[SDF_PAIR_PLANECUT], 1u);
+                    cnt(SDF_PAIR_PLANECUT);
                     continue;
                 }
                 /* ТОЧНОЕ расстояние между AABB частей: длина вектора
@@ -547,16 +564,16 @@ void main() {
                     /* если ни одна ось не вышла за пад, покомпонентный тест
                      * такую пару пропускал — это «угловой» отсев (SDF_PAIR_CORNER) */
                     if (max(gapv.x, max(gapv.y, gapv.z)) <= pad) {
-                        atomicAdd(pcnt[SDF_PAIR_CORNER], 1u);
+                        cnt(SDF_PAIR_CORNER);
                     }
-                    atomicAdd(pcnt[SDF_PAIR_EXACT], 1u);
+                    cnt(SDF_PAIR_EXACT);
                     continue;
                 }
                 /* ШАГ 3: у пары нет ни одного узла перебора — группа контакта
                  * умерла бы на `lo_i > hi_i`, не сделав работы. Такие пары в
                  * список не пишем (счётчик — SDF_PAIR_EMPTY). */
                 if (!pair_has_nodes(i, j, ida, idb)) {
-                    atomicAdd(pcnt[SDF_PAIR_EMPTY], 1u);
+                    cnt(SDF_PAIR_EMPTY);
                     continue;
                 }
 
@@ -569,10 +586,10 @@ void main() {
                      * Пара со СТАТИКОЙ не считается: у статики разложения нет
                      * по устройству, и сфера там — штатный путь. */
                     if (!sdf_is_prims(descs[i]) && !sdf_is_prims(descs[j])) {
-                        atomicAdd(pcnt[SDF_PAIR_SPHERE_OK], 1u);
+                        cnt(SDF_PAIR_SPHERE_OK);
                     }
                 }
-                atomicAdd(pcnt[SDF_PAIR_WRITE], 1u);
+                cnt(SDF_PAIR_WRITE);
                 uint slot = atomicAdd(pcnt[SDF_PAIRS], 1u);
                 /* сумма за такт: список живёт ОДИН подшаг (см. SDF_PAIR_SUM) */
                 atomicAdd(pcnt[SDF_PAIR_SUM], 1u);

@@ -228,12 +228,25 @@ fn main() {
      * включённые ДО создания мира (`VF_PERF=1` — делает shell). */
     let mut aabb_ms: Vec<f32> = Vec::with_capacity(ticks);
     let mut tick_ms: Vec<f32> = Vec::with_capacity(ticks);
+    /* ЗАМЕР СТАДИЙ (VF_STAGE=1): медианы по тактам — пары, контакты,
+     * sdf_pairs_parts и sdf_contact. Включается только флагом: обычный прогон
+     * не платит чтениями. Числа нужны приёмке «пад от сближения». */
+    let stage_on = std::env::var("VF_STAGE").is_ok();
+    let (mut v_pairs, mut v_cont, mut v_parts, mut v_contact) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for t in 0..ticks {
         let t0 = std::time::Instant::now();
         w.step(dt, 10, 18);
         tick_ms.push(t0.elapsed().as_secs_f32() * 1e3);
         aabb_ms.push(w.gpu.stage_ms_last("body_aabb"));
         confine(&mut w);
+        if stage_on {
+            w.gpu.wait_idle();
+            v_pairs.push(w.gpu.read_sdf_pairs().len() as f32);
+            v_cont.push(w.gpu.contact_count() as f32);
+            v_parts.push(w.gpu.stage_ms_last("sdf_pairs_parts"));
+            v_contact.push(w.gpu.stage_ms_last("sdf_contact"));
+        }
         if (t + 1) % 20 == 0 || t + 1 == ticks {
             let ncont = w.gpu.contact_count();
             println!("  такт {:3} · контактов всего {}", t + 1, ncont);
@@ -249,6 +262,29 @@ fn main() {
         med(&mut aabb_ms)
     );
     w.gpu.wait_idle();
+    if stage_on {
+        fn med(v: &[f32], drop_zero: bool) -> f32 {
+            let mut s: Vec<f32> = v.iter().copied().filter(|x| !drop_zero || *x > 0.0).collect();
+            if s.is_empty() {
+                return 0.0;
+            }
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            s[s.len() / 2]
+        }
+        println!(
+            "STAGE| pile_deep · N={} · пар {:.0} · контактов {:.0} · sdf_pairs_parts {:.2} мс · sdf_contact {:.2} мс",
+            n,
+            med(&v_pairs, false),
+            med(&v_cont, false),
+            med(&v_parts, true),
+            med(&v_contact, true)
+        );
+        let f = w.gpu.pair_funnel();
+        println!(
+            "FUNNEL| вошло {} · опора тела {} · пар частей {} · плоскости {} · точное {} · пусто {} · запись {} · контакт {}",
+            f.entered, f.body, f.part_in, f.planes, f.exact, f.empty, f.write, f.contact
+        );
+    }
     let bodies = w.gpu.read_bodies();
     let contacts = w.gpu.read_contacts();
     let counts = w.gpu.contact_counts();

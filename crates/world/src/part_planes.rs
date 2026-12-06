@@ -1052,6 +1052,63 @@ mod tests {
         assert!(p[0] > 0.5 && p[1] > 0.5, "точка уехала в центр: {p:?}");
     }
 
+    /// РЕАЛЬНЫЙ МНОГОГРАННИК (48 плоскостей шара r=10): КАЖДЫЙ КРЕСТ ВНУТРИ.
+    ///
+    /// Строим плоскости тем же `planes_of`, что и запекание, восстанавливаем
+    /// точки касания той же формулой, что `live::tangent_points` (без сдвига
+    /// на дефект), и проверяем: без склейки часть крестов торчит за соседние
+    /// плоскости, после `clamp_into` — ни один. Это и есть число HUD
+    /// «крестов вне оболочки 0».
+    #[test]
+    fn every_tangent_cross_stays_inside_a_real_polytope() {
+        let f = ball_field(10);
+        let mut label = vec![0u32; f.val.len()];
+        for (i, v) in f.val.iter().enumerate() {
+            label[i] = if *v < 0.0 { 0 } else { u32::MAX };
+        }
+        let pl = planes_of(&f, &label, 0);
+        let mut c = [0.0f32; 3];
+        let mut k = 0usize;
+        for z in 0..f.dims[2] {
+            for y in 0..f.dims[1] {
+                for x in 0..f.dims[0] {
+                    if label[(z * f.dims[1] + y) * f.dims[0] + x] == 0 {
+                        c[0] += (f.lo[0] + x as i32) as f32;
+                        c[1] += (f.lo[1] + y as i32) as f32;
+                        c[2] += (f.lo[2] + z as i32) as f32;
+                        k += 1;
+                    }
+                }
+            }
+        }
+        assert!(k > 0, "в шаре нет занятых узлов");
+        for a in 0..3 {
+            c[a] /= k as f32;
+        }
+        let dirs = dirs();
+        let (mut naive_out, mut clamped_out, mut total) = (0usize, 0usize, 0usize);
+        for (k, u) in dirs.iter().enumerate() {
+            let n = [pl[k][0], pl[k][1], pl[k][2]];
+            let nu = n[0] * u[0] + n[1] * u[1] + n[2] * u[2];
+            if nu.abs() < 1e-6 {
+                continue;
+            }
+            let t = (pl[k][3] - (n[0] * c[0] + n[1] * c[1] + n[2] * c[2])) / nu;
+            if !t.is_finite() || t <= 0.0 {
+                continue;
+            }
+            total += 1;
+            let mut p = [c[0] + u[0] * t, c[1] + u[1] * t, c[2] + u[2] * t];
+            if outside_count(&pl, p) > 0 {
+                naive_out += 1;
+            }
+            clamped_out += clamp_into(&pl, &mut p, 3);
+        }
+        assert!(total >= 40, "крестов построено мало: {total}");
+        assert!(naive_out > 0, "сцена не воспроизводит дефект (без склейки всё внутри)");
+        assert_eq!(clamped_out, 0, "после склейки {clamped_out} крестов снаружи из {total}");
+    }
+
     /// ВЫРОЖДЕННАЯ/БЕСКОНЕЧНАЯ ПЛОСКОСТЬ (`d ≥ 1e30`) НЕ УЧАСТВУЕТ.
     #[test]
     fn degenerate_planes_do_not_pinch_the_clamp() {

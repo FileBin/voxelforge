@@ -5061,6 +5061,11 @@ impl GpuSim {
         /* `prm2.z` этого прохода — режим опоры (см. `sdf_pairs_parts.comp`):
          * 0 — сферы (A/B), 1 — опора, 2 — опора + проверка потерь. */
         push_ab.prm2[2] = if !self.planes_on { 0.0 } else if self.plane_lost_check { 2.0 } else { 1.0 };
+        /* `prm2.w` — СЧЁТЧИКИ ВОРОНКИ (`VF_PAIR_DIAG=1`). По умолчанию 0:
+         * до 18 atomicAdd на каждую пару в плотной куче стоили миллисекунды
+         * и дрались за одну кэш-линию. Числа воронки нужны при разборе, а не
+         * в обычном такте; без флага HUD печатает «счётчики выкл». */
+        push_ab.prm2[3] = if std::env::var("VF_PAIR_DIAG").is_ok() { 1.0 } else { 0.0 };
         /* `lo.w` — длина ПОДШАГА: её читает `sdf_ccd_pairs.comp` (порог пары и
          * коридор считаются по подшагу). В `ccd.comp` это же поле несёт
          * подшаг для порога continuous, а `lo.w` других проходов — порог
@@ -11601,8 +11606,7 @@ mod shader_caps {
             .join(" ");
         assert!(!pad_stmt.is_empty(), "нет строки `float pad =`");
         assert!(
-            pad_stmt.contains("pc_marg_steps_at(closing, step_min) * step_min")
-                && pad_stmt.contains("step_min + closing")
+            pad_stmt.contains("step_min + closing")
                 && text.contains("min(infl_a, 0.5 * sdf_thick_of(descs[j]))"),
             "пад пары разошёлся с законом (шаг + путь сближения + 0.5·толщины): {pad_stmt}"
         );
@@ -11872,9 +11876,8 @@ mod shader_caps {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(
-            pad_stmt.contains("step_min + closing")
-                && pad_stmt.contains("pc_marg_steps_at(closing, step_min)"),
-            "sdf_pairs_parts.comp: пад пары не от сближения (шаг + closing / маржа шагов): {pad_stmt}"
+            pad_stmt.contains("step_min + closing"),
+            "sdf_pairs_parts.comp: пад пары не от сближения (шаг + closing): {pad_stmt}"
         );
         assert!(
             parts.contains("float closing = pc_closing("),

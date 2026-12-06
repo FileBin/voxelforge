@@ -296,6 +296,11 @@ fn main() {
     /* (выстрел, submit'ов, таймлайн, публикаций, pub кадра, банк, значение) */
     let mut drifts: Vec<(usize, u64, u64, u64, u64, usize, u64)> = Vec::new();
 
+    /* ЗАМЕР СТАДИЙ (VF_STAGE=1): медианы по ВСЕМ тактам прогона. */
+    let stage_on = std::env::var("VF_STAGE").is_ok();
+    let (mut v_pairs, mut v_cont, mut v_parts, mut v_contact) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
     for shot in 0..shots {
         let from = [-5.0, 6.0, 0.0];
         let (dir, sp) = match aim.as_str() {
@@ -312,6 +317,13 @@ fn main() {
             let t0 = std::time::Instant::now();
             w.step(dt, sub, iter);
             t_ms = t_ms.max(t0.elapsed().as_secs_f32() * 1e3);
+            if stage_on {
+                w.gpu.wait_idle();
+                v_pairs.push(w.gpu.read_sdf_pairs().len() as f32);
+                v_cont.push(w.gpu.contact_count() as f32);
+                v_parts.push(w.gpu.stage_ms_last("sdf_pairs_parts"));
+                v_contact.push(w.gpu.stage_ms_last("sdf_contact"));
+            }
             for f in 0..frames.max(0) {
                 let alpha = (f as f32 + 1.0) / frames as f32;
                 w.gpu.frame_submit(alpha, true);
@@ -538,6 +550,23 @@ fn main() {
         parts_cap = PARTS_PER_BODY,
         pairs_cap = voxelforge_world::sim::MAX_SDF_PAIRS
     );
+    if stage_on {
+        fn med(v: &[f32], drop_zero: bool) -> f32 {
+            let mut s: Vec<f32> = v.iter().copied().filter(|x| !drop_zero || *x > 0.0).collect();
+            if s.is_empty() {
+                return 0.0;
+            }
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            s[s.len() / 2]
+        }
+        println!(
+            "STAGE| spam_shots · выстрелов {shots} × тактов {ticks} · пар {:.0} · контактов {:.0} · sdf_pairs_parts {:.2} мс · sdf_contact {:.2} мс",
+            med(&v_pairs, false),
+            med(&v_cont, false),
+            med(&v_parts, true),
+            med(&v_contact, true)
+        );
+    }
     if grows == 0 {
         println!(
             "ПОТОЛКИ: буферы НЕ пересоздавались — спам в пустоту не растёт ёмкостью; \
