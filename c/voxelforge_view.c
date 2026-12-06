@@ -1050,15 +1050,13 @@ static int recreate_swapchain(vf_view *v) {
      * уничтоженным VkImageView из записанного command buffer.
      *
      * vkDeviceWaitIdle ждёт ВСЕ очереди, значит требует внешней синхронизации
-     * с submit'ом ТАКТА (своя очередь в двух-очередном режиме): без замка
-     * валидатор видит UNASSIGNED-Threading-MultipleThreads-Write
-     * «vkDeviceWaitIdle против vkQueueSubmit» ровно на первом ресайзе окна,
-     * когда такт как раз отправляет свой первый такт. Замок такта — тот же,
-     * что берёт сам такт вокруг своего vkQueueSubmit (в одной очереди он
-     * общий), поэтому гонки не остаётся. */
-    vf_queue_lock(v->core, VF_STREAM_TICK);
-    vf_idle(v->core);
-    vf_queue_unlock(v->core, VF_STREAM_TICK);
+     * с submit'ами ОБОИХ потоков: такт шлёт свой такт в тактовую очередь, а
+     * заливку меша и readback — в КАДРОВУЮ (VF_STREAM_FRAME). Замок только
+     * такта оставлял окно «idle пошёл → такт отправил заливку» — валидатор:
+     * UNASSIGNED-Threading-MultipleThreads-Write «vkQueueSubmit против
+     * vkDeviceWaitIdle». vf_idle_all берёт замки всех потоков (порядок такт →
+     * кадр) и только потом ждёт тишины. */
+    vf_idle_all(v->core);
     drop_swapchain(v);
     if (!remake_image_semaphores(v)) {
         v->sc_stale = 1;
@@ -1069,9 +1067,7 @@ static int recreate_swapchain(vf_view *v) {
         /* Полусозданное снимаем сразу: иначе образы/память утекут, а кадр
          * всё равно не нарисуется. */
         if (v->sc) {
-            vf_queue_lock(v->core, VF_STREAM_TICK);
-            vf_idle(v->core);
-            vf_queue_unlock(v->core, VF_STREAM_TICK);
+            vf_idle_all(v->core);
         }
         drop_swapchain(v);
         v->sc_stale = 1;
@@ -1451,7 +1447,9 @@ void vf_view_free(vf_view *v) {
         v->tl_value = v->tl_claim;
     }
     vf_bank_forget_claims(v->core, v->tl_value);
-    vkDeviceWaitIdle(v->dev);
+    /* Тишина устройства под замками ВСЕХ потоков: idle пишет в каждую очередь,
+     * а такт на момент выхода мог ещё отправлять свой такт (см. vf_idle_all). */
+    vf_idle_all(v->core);
     if (v->flog && v->fl_n) {
         /* Сводка за прогон: по ней и решается «починили или нет». */
         printf(
