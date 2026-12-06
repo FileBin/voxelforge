@@ -223,14 +223,31 @@ fn main() {
         w.gpu.name
     );
     let dt = 1.0f32 / 20.0;
+    /* Медиа́ны цены стадии `body_aabb` и такта: вопрос «двухступенчатый
+     * body_aabb что дал» обязан сниматься этой же пробой. Таймстемпы нужны
+     * включённые ДО создания мира (`VF_PERF=1` — делает shell). */
+    let mut aabb_ms: Vec<f32> = Vec::with_capacity(ticks);
+    let mut tick_ms: Vec<f32> = Vec::with_capacity(ticks);
     for t in 0..ticks {
+        let t0 = std::time::Instant::now();
         w.step(dt, 10, 18);
+        tick_ms.push(t0.elapsed().as_secs_f32() * 1e3);
+        aabb_ms.push(w.gpu.stage_ms_last("body_aabb"));
         confine(&mut w);
         if (t + 1) % 20 == 0 || t + 1 == ticks {
             let ncont = w.gpu.contact_count();
             println!("  такт {:3} · контактов всего {}", t + 1, ncont);
         }
     }
+    let med = |v: &mut Vec<f32>| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v.get(v.len() / 2).copied().unwrap_or(0.0)
+    };
+    println!(
+        "  медиана такта {:.2} мс · медиана стадии body_aabb {:.3} мс (VF_PERF=1 — иначе 0)",
+        med(&mut tick_ms),
+        med(&mut aabb_ms)
+    );
     w.gpu.wait_idle();
     let bodies = w.gpu.read_bodies();
     let contacts = w.gpu.read_contacts();
