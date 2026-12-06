@@ -1476,10 +1476,35 @@ impl Sim {
     /// Остановить такт и дождаться подтверждения: после этого поток не трогает
     /// Vulkan, и окно можно освобождать, не гоняя `vkDeviceWaitIdle` против его
     /// submit'а. Девайс при этом ещё жив (он в `Live` внутри потока).
+    ///
+    /// Ждём с ПОВТОРАМИ: такт отвечает не мгновенно (он может быть в росте
+    /// ёмкости с пробой `VF_PROBE_GROW_GAP_MS`, в заливке меша или в ожидании
+    /// таймлайна). Один 5-секундный таймаут молча возвращал управление — и
+    /// `vf_view_free` звал `vkDeviceWaitIdle`, пока такт отправлял submit, то
+    /// есть ровно та гонка, ради которой пауза и сделана.
     fn pause(&mut self) {
         if let Sim::Thread { tx, ack, .. } = self {
-            let _ = tx.send(Cmd::Pause);
-            let _ = ack.recv_timeout(std::time::Duration::from_secs(5));
+            for attempt in 0..12 {
+                let _ = tx.send(Cmd::Pause);
+                match ack.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(()) => {
+                        if attempt > 0 {
+                            println!("[live] такт подтвердил остановку с {attempt}-й попытки");
+                        }
+                        return;
+                    }
+                    Err(_) => {
+                        if attempt == 0 {
+                            println!("[live] такт не ответил на остановку за 5 с — ждём ещё");
+                        }
+                    }
+                }
+            }
+            /* Не подтвердил за минуту — говорим вслух. Разбор окна после этого
+             * всё равно безопасен по Vulkan (тишина устройства берётся под
+             * замками всех потоков, см. `vf_idle_all`), но это уже признак
+             * залипшего такта: молчать о нём нельзя. */
+            println!("[live] такт НЕ подтвердил остановку за 60 с");
         }
     }
 
@@ -2193,10 +2218,13 @@ fn main() {
      * их ПОСЛЕДНИМИ и с xray=1: маркер виден поверх тел и подсветки, а режим
      * глубины прочих слоёв остаётся прежним. */
     let mut dbg_com_id: i32 = -1;
-    /* Ёмкость (в линиях) формы ЦМ/отвеса, созданной сейчас. Слой 11 ведёт себя
-     * как контакты — без выбора рисует ВСЕ живые тела, — поэтому список тел не
-     * режется, а форма растёт под факт (`[dbg] com grow`). */
+    /* Ёмкость (в линиях) формы ЦМ/отвеса. Выделяется СРАЗУ на потолок тел
+     * (`MAX_COM_LINES` = MAX_BODIES_CAP × линий на тело) и больше НЕ меняется:
+     * пересоздавать форму в кадре нельзя — это Vulkan-вызовы на главном
+     * потоке под работающим тактом (валидатор: Threading-MultipleThreads). */
     let mut dbg_com_cap: usize = 0;
+    /* Сказали ли УЖЕ про обрезку слоя 11 (сообщение — одно на прогон). */
+    let mut dbg_com_clip_said = false;
     /* Отрисована ли HUD-строка: при выключении её надо снять одним NULL. */
     let mut dbg_hud_shown = false;
     /* Нарисован ли бейдж PLAY/PAUSE: при выключении снимается одним NULL. */
@@ -3465,7 +3493,15 @@ fn main() {
                                 dbg_rgb_id =
                                     vf_view_add_lines_rgb(view, z.as_ptr(), zc.as_ptr(), cap as u32);
                                 /* Вторая форма — под ЦМ/отвес: своя ёмкость,
-                                 * свой draw (последним, с xray). */
+                                 * свой draw (последним, с xray). Ёмкость —
+                                 * СРАЗУ на потолок тел (512 × 14 = 7168
+                                 * линий, ~400 КБ): форму в кадре больше НЕ
+                                 * пересоздаём. Пересоздание — это новые
+                                 * vkCreateBuffer/vkAllocateMemory на главном
+                                 * потоке под работающим тактом, а под ними
+                                 * легко встаёт тишина устройства; валидатор
+                                 * ловил из-за этого
+                                 * UNASSIGNED-Threading-MultipleThreads-Write. */
                                 let ccap = voxelforge_world::dbg_view::MAX_COM_LINES;
                                 let cz = vec![0f32; ccap * 6];
                                 let czc = vec![0f32; ccap * 8];
@@ -3475,29 +3511,13 @@ fn main() {
                                     dbg_com_cap = ccap;
                                 }
                             }
-                            /* Форма ЦМ растёт под ФАКТ (тела не обрезаются):
-                             * только новый буфер формы, пайплайн и прочие слои
-                             * не трогаются. Шаг роста — вдвое от факта, чтобы
-                             * не пересоздавать на каждом кадре. */
-                            if dl.com_n > dbg_com_cap {
-                                let ccap = (dl.com_n * 2)
-                                    .max(voxelforge_world::dbg_view::MAX_COM_LINES);
-                                let cz = vec![0f32; ccap * 6];
-                                let czc = vec![0f32; ccap * 8];
-                                let id = vf_view_add_lines_rgb(
-                                    view,
-                                    cz.as_ptr(),
-                                    czc.as_ptr(),
-                                    ccap as u32,
-                                );
-                                if id >= 0 {
-                                    println!(
-                                        "[dbg] com grow: {} lines, cap {} -> {}",
-                                        dl.com_n, dbg_com_cap, ccap
-                                    );
-                                    dbg_com_id = id;
-                                    dbg_com_cap = ccap;
-                                }
+                            /* Запаса формы ЦМ хватает на потолок тел (512 × 14
+                             * линий). Если бы нет — рисуем сколько влезло и
+                             * ГОВОРИМ об этом ОДИН раз; Vulkan при этом не
+                             * трогается вовсе (никакого пересоздания формы). */
+                            if dl.com_n > dbg_com_cap && !dbg_com_clip_said {
+                                dbg_com_clip_said = true;
+                                println!("[dbg] com: обрезано до {}", dbg_com_cap);
                             }
                             /* Единичная матрица: координаты мировые; tint.a —
                              * МНОЖИТЕЛЬ альфы каждой вершины (`view_line_rgb.vert`):
@@ -3531,12 +3551,15 @@ fn main() {
                              * тестом глубины он виден только снаружи габарита —
                              * то есть практически никогда. */
                             if dbg_com_id >= 0 && dl.com_n > 0 {
+                                /* Запас формы — на потолок тел; обрезка здесь
+                                 * только как страховка (одна строка в лог). */
+                                let fit = dl.com_n.min(dbg_com_cap) as u32;
                                 vf_view_update_lines_rgb(
                                     view,
                                     dbg_com_id,
                                     dl.com_pts.as_ptr(),
                                     dl.com_cols.as_ptr(),
-                                    dl.com_n as u32,
+                                    fit,
                                 );
                                 vf_view_draw_lines_rgb(
                                     view,

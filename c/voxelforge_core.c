@@ -863,7 +863,9 @@ vf_status vf_init_ext(vf_ctx **out, const char **inst_ext, uint32_t n_ext,
 
 void vf_shutdown(vf_ctx *c) {
     if (!c) return;
-    if (c->dev) vkDeviceWaitIdle(c->dev);
+    /* Тишина устройства — под замками всех потоков submit'а: idle пишет в
+     * каждую очередь (см. vf_idle_all). */
+    if (c->dev) vf_idle_all(c);
     for (int i = 0; i < VF_FRAMES; i++) {
         if (c->qpool[i] && c->dev) vkDestroyQueryPool(c->dev, c->qpool[i], NULL);
         if (c->tsbuf[i]) vf_buffer_free(c, c->tsbuf[i]);
@@ -947,8 +949,50 @@ vf_status vf_init_for_window(vf_ctx **out) {
 
 vf_status vf_idle(vf_ctx *c) {
     if (!c || !c->dev) return OK;
+    /* ПРОБА (`VF_PROBE_IDLE_GAP_MS`, в обычном запуске 0): пауза ПЕРЕД тишиной
+     * устройства — так окно «idle против submit'а другого потока» становится
+     * воспроизводимым. Гонка видна валидатору как
+     * UNASSIGNED-Threading-MultipleThreads-Write «VkQueue … vkQueueSubmit против
+     * vkDeviceWaitIdle», а лечится она замками ВСЕХ потоков — звать тишину
+     * только через `vf_idle_all`. */
+    const char *gap = getenv("VF_PROBE_IDLE_GAP_MS");
+    if (gap) {
+        long ms = atol(gap);
+        if (ms > 0) {
+            struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+            nanosleep(&ts, NULL);
+        }
+    }
     if (vkDeviceWaitIdle(c->dev) != VK_SUCCESS) return ERR(-11, "vulkan: устройство не затихло");
     return OK;
+}
+
+/* Тишина устройства ПОД ЗАМКАМИ ВСЕХ потоков submit'а (см. .h).
+ *
+ * `vkDeviceWaitIdle` не привязан к одной очереди: он ждёт все, то есть пишет
+ * в объект каждой. Замок только своего потока (`vf_queue_lock`) оставляет окно
+ * «idle пошёл → такт отправил заливку меша в кадровую очередь»: валидатор
+ * видит один VkQueue, используемый одновременно в `vkQueueSubmit` и в
+ * `vkDeviceWaitIdle`. Так и ловился UNASSIGNED-Threading-MultipleThreads-Write
+ * на первом пересоздании swapchain, когда такт как раз заливал геометрию.
+ *
+ * Порядок замков ВСЕГДА такт → кадр: одиночный submit берёт ровно один, а
+ * другого места, где берут два, нет — цикла взаимной блокировки не бывает. */
+vf_status vf_idle_all(vf_ctx *c) {
+    if (!c || !c->dev) return OK;
+    if (!c->split) {
+        /* Одна очередь — один общий замок (см. vf_queue_lock). */
+        pthread_mutex_lock(&c->lock);
+        vf_status st = vf_idle(c);
+        pthread_mutex_unlock(&c->lock);
+        return st;
+    }
+    pthread_mutex_lock(&c->qlock[VF_STREAM_TICK]);
+    pthread_mutex_lock(&c->qlock[VF_STREAM_FRAME]);
+    vf_status st = vf_idle(c);
+    pthread_mutex_unlock(&c->qlock[VF_STREAM_FRAME]);
+    pthread_mutex_unlock(&c->qlock[VF_STREAM_TICK]);
+    return st;
 }
 
 /* Сбросить ВСЕ записанные командные буферы обоих потоков.
@@ -1346,8 +1390,9 @@ void vf_image_free(vf_ctx *c, vf_image *im) {
     if (c && c->dev) {
         /* Звать только когда устройство затихло: дескриптор на образ уже мог
          * уйти в полёт (иначе — VUID на «in use» и запись в освобождённую
-         * память). */
-        vkDeviceWaitIdle(c->dev);
+         * память). Тишина — под замками ВСЕХ потоков: idle пишет в каждую
+         * очередь устройства (см. vf_idle_all). */
+        vf_idle_all(c);
         if (im->view) vkDestroyImageView(c->dev, im->view, NULL);
         if (im->img) vkDestroyImage(c->dev, im->img, NULL);
         if (im->mem) vkFreeMemory(c->dev, im->mem, NULL);
