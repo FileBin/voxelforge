@@ -159,10 +159,40 @@ void main() {
             if (dot(nn, nn) > 1e-12) nn = normalize(nn);
             else nn = list[i * uint(CAP) + k].n_pen.xyz;
             if (dot(nn, nn) < 1e-12) continue;
+
+            /* ПОЛУРАЗМЕР ПЯТНА В СТОРОНУ ВЫНОСА ЦМ (Reff) — опорная функция
+             * выпуклой оболочки пятна в направлении u (от ЦД к ЦМ), а не
+             * максимальный разброс точек.
+             *
+             * ПОЧЕМУ НАПРАВЛЕННЫЙ. Реакция односторонняя: центр давления может
+             * уехать внутри пятна не дальше его КРАЯ В ЭТУ СТОРОНУ. У тела на
+             * ребре пятно — ЛИНИЯ: разброс вдоль линии большой (половина
+             * ширины), а вбок — микроны. Прежний `sqrt(rmax2)` (и даже разброс
+             * вокруг ЦД) брал максимум по всем направлениям, и тело на ребре
+             * получало полный бюджет момента λ·0.16 — то есть стояло, хотя
+             * опрокидывающий момент веса опереться мог только на линию.
+             *
+             * ЦМ ровно над ЦД — направление не задано, берём максимальный
+             * разброс (симметричное пятно: любое направление равноценно). */
+            vec3 clp = cl - nn * dot(cl, nn);
+            float off = length(clp);
+            vec3 u = (off > 1e-6) ? clp / off : vec3(0.0);
+            float reff = 0.0;
+            float rf2 = 0.0;
+            for (uint l = 0u; l < n; l++) {
+                C c2 = list[i * uint(CAP) + l];
+                if (c2.meta.x != j) continue;
+                if (any(isnan(c2.point)) || any(isinf(c2.point))) continue;
+                vec3 d = (c2.point.xyz - x.pos_r.xyz) - cl;
+                d -= nn * dot(d, nn);
+                rf2 = max(rf2, dot(d, d));
+                if (off > 1e-6) reff = max(reff, dot(d, u));
+            }
+            if (off <= 1e-6) reff = sqrt(rf2);
             C rep;
             rep.meta = ivec4(j, 0, 0, 0);
             rep.n_pen = vec4(nn, pen);
-            rep.point = vec4(x.pos_r.xyz + cl, sqrt(rmax2) + 10.0);
+            rep.point = vec4(x.pos_r.xyz + cl, reff + 10.0);
             list[i * uint(CAP) + m] = rep;
             m++;
         }
