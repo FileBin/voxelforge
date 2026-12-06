@@ -493,6 +493,10 @@ fn plane_layer(
             /* Шипы — из ТОГО ЖЕ перебора вершин, что строит опору физики:
              * число не может разойтись с тем, что отбросила физика. */
             let mut spikes = 0usize;
+            /* Кресты касания, оставшиеся снаружи оболочки. Склейка по всем
+             * 48 плоскостям обязана дать 0; число в HUD, чтобы владелец
+             * проверял это числом, а не глазами. */
+            let mut touch_out = 0usize;
             let mut per: Vec<String> = Vec::new();
             for (pi, part) in pb.parts.iter().enumerate() {
                 let rgb = if is_sel {
@@ -541,6 +545,7 @@ fn plane_layer(
                 sdf += part.sdf_m3;
                 dev = dev.max(part.dev_m);
                 spikes += part.spikes;
+                touch_out += part.touch_out;
                 edges_tot += part.edges.len();
                 if k <= 8 {
                     per.push(part_line(pi, k, part));
@@ -548,18 +553,19 @@ fn plane_layer(
             }
             let rel = if sdf > 0.0 { (vol / sdf - 1.0) * 100.0 } else { 0.0 };
             let head = format!(
-                "id {} · кусков {k} · рёбер {edges_tot} · V {} (SDF {}, {rel:+.1}%) · max|Δ| {} мм · плоскостей {}/кусок · spike {}",
+                "id {} · кусков {k} · рёбер {edges_tot} · V {} (SDF {}, {rel:+.1}%) · max|Δ| {} мм · плоскостей {}/кусок · spike {} · крестов вне оболочки {}",
                 p.id,
                 fmt_vol(vol),
                 fmt_vol(sdf),
                 fmt_mm(dev),
                 crate::part_planes::PLANES_PER_PART,
-                spikes
+                spikes,
+                touch_out
             );
             logs.push(format!("planes: {head}"));
             logs.extend(per.into_iter().map(|s| format!("planes:   {s}")));
             hud_parts.push(format!(
-                "planes: id {} parts {k} edges {edges_tot} V {} (SDF {}, {rel:+.1}%) max|d| {} mm spike {spikes}",
+                "planes: id {} parts {k} edges {edges_tot} V {} (SDF {}, {rel:+.1}%) max|d| {} mm spike {spikes} crosses out {touch_out}",
                 p.id,
                 fmt_vol(vol),
                 fmt_vol(sdf),
@@ -3175,6 +3181,7 @@ mod tests {
                 edges: Vec::new(),
                 planes: planes.clone(),
                 touch: Vec::new(),
+                touch_out: 0,
                 rad: 1.0,
                 centroid: [10.0; 3],
                 vol_m3: 0.0,
@@ -3258,6 +3265,7 @@ mod tests {
             edges,
             planes: planes.clone(),
             touch,
+            touch_out: 0,
             rad: 1.0,
             centroid: [10.0; 3],
             vol_m3: vol,

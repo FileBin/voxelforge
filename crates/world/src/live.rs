@@ -968,12 +968,19 @@ fn mask_field(
 /// `dev_steps` — сдвиг плоскостей наружу на запекании (`max|Δ| + 0.05`), его
 /// надо снять, иначе крест встанет на сдвинутую грань, а не на поверхность.
 /// Разница «крест ↔ грань» и есть тот зазор, который ищет владелец.
+///
+/// СКЛЕЙКА: основание перпендикуляра считается на КАЖДУЮ плоскость независимо
+/// от соседних, поэтому у ребра/угла точка может выйти за соседнюю плоскость и
+/// повиснуть СНАРУЖИ оболочки (владелец видел такие кресты на слое 12).
+/// Поэтому каждая точка после луча прогоняется через `clamp_into` по ВСЕМ 48
+/// плоскостям части: наружу не выпускаем. Счётчик нарушений остаётся у
+/// вызывающего (`outside_count`), он же уходит в HUD («крестов вне оболочки»).
 fn tangent_points(planes: &[[f32; 4]], c: [f32; 3], dev_steps: f32) -> Vec<[f32; 3]> {
     let dirs = crate::part_planes::dirs();
     let back = if dev_steps > 0.0 { dev_steps + 0.05 } else { 0.0 };
     let mut out = Vec::with_capacity(planes.len());
     for (k, pl) in planes.iter().enumerate().take(dirs.len()) {
-        if pl[3] >= 1e20 {
+        if !(pl[3].is_finite() && pl[3] < 1e20) {
             continue;
         }
         let n = [pl[0], pl[1], pl[2]];
@@ -987,7 +994,11 @@ fn tangent_points(planes: &[[f32; 4]], c: [f32; 3], dev_steps: f32) -> Vec<[f32;
         if !t.is_finite() || t <= 0.0 {
             continue;
         }
-        out.push([c[0] + u[0] * t, c[1] + u[1] * t, c[2] + u[2] * t]);
+        let mut p = [c[0] + u[0] * t, c[1] + u[1] * t, c[2] + u[2] * t];
+        /* 2–3 прохода по всем плоскостям: точка на своей плоскости не имеет
+         * права торчать за соседнюю. */
+        crate::part_planes::clamp_into(planes, &mut p, 3);
+        out.push(p);
     }
     out
 }
@@ -2514,12 +2525,17 @@ impl Live {
                 let verts = p.verts;
                 let edges = crate::part_planes::polytope_edges(&p.planes, &verts);
                 let touch = tangent_points(&p.planes, p.centroid, p.dev);
+                let touch_out = touch
+                    .iter()
+                    .filter(|&t| crate::part_planes::outside_count(&p.planes, *t) > 0)
+                    .count();
                 let node_vol = step * step * step;
                 parts.push(crate::dbg::DbgPart {
                     verts,
                     edges,
                     planes: p.planes.clone(),
                     touch,
+                    touch_out,
                     rad: p.rad,
                     centroid: p.centroid,
                     vol_m3: (crate::part_planes::polytope_volume(&p.planes) as f32) * node_vol,
@@ -2760,6 +2776,7 @@ impl Live {
                     edges,
                     planes: p.planes,
                     touch: Vec::new(),
+                    touch_out: 0,
                     rad: p.rad,
                     centroid: p.centroid,
                     vol_m3: 0.0,

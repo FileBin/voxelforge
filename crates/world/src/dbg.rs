@@ -257,7 +257,13 @@ pub struct DbgPart {
     /// Points where the 42 rays left the isosurface — where the unshifted
     /// support planes touch the surface. The gap between these crosses and
     /// the drawn (shifted) polytope face is the polyhedron-vs-surface error.
+    /// Each point is CLAMPED INTO the polytope (`part_planes::clamp_into`), so
+    /// it cannot hang outside a neighbour plane; `touch_out` counts residuals.
     pub touch: Vec<[f32; 3]>,
+    /// Крестов касания, оставшихся СНАРУЖИ оболочки после склейки по всем 48
+    /// плоскостям. Обязано быть 0 — это число HUD печатает как «кресты вне
+    /// оболочки». Считается по тем же плоскостям, что нарисованы.
+    pub touch_out: usize,
     /// Polytope volume, m³ (computed at bake from the shifted planes).
     pub vol_m3: f32,
     /// Радиус описанной сферы части в УЗЛАХ (`ptab[0].w`) — то, чем физика
