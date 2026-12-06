@@ -365,6 +365,7 @@ pub fn layer_allowed(layer_set: u32, layer: u32) -> bool {
         1 => layer == 3 || layer == 4, // pairs only
         2 => layer == 5 || layer == 6 || layer == 7 || layer == 8, // contacts
         3 => layer == 1 || layer == 2 || layer == 10, // "statics"/geometry
+        4 => layer == 11, // центр масс и отвес
         _ => true,
     }
 }
@@ -459,13 +460,21 @@ mod tests {
     }
 
     #[test]
-    fn layer_gate_covers_all_ten_layers() {
-        for l in 1..=10 {
-            assert!(layer_allowed(0, l));
+    fn layer_gate_covers_all_layers() {
+        for l in 1..=11 {
+            assert!(layer_allowed(0, l), "набор «всё» обязан включать слой {l}");
         }
         // Not a single layer gets lost under any set: every one shows somewhere.
+        for l in 1..=11 {
+            assert!((0..=4).any(|s| layer_allowed(s, l)), "layer {l} lost");
+        }
+        // Слой 11 — только в «всё» и в своём наборе: чужие наборы не тронуты.
+        for s in 1..=3 {
+            assert!(!layer_allowed(s, 11), "set {s} не должен включать слой 11");
+        }
+        assert!(layer_allowed(4, 11));
         for l in 1..=10 {
-            assert!((0..=3).any(|s| layer_allowed(s, l)), "layer {l} lost");
+            assert!(!layer_allowed(4, l), "слой {l} протёк в набор «центр масс»");
         }
     }
 

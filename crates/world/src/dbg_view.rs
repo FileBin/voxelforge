@@ -10,8 +10,9 @@
 //! Слои — те же номера, что у `sim::dbg_layer_of` (спека
 //! `docs/plan-physics-debugger.md`): 1 боксы, 2 широкая фаза, 3 пары,
 //! 4 карта минимумов, 5 контакты, 6 импульсы, 7 депенетрация, 8 CCD,
-//! 9 интеграция, 10 сон. Слои 2 и 4 рисуют только счётчики в HUD: сетка
-//! занята внутри GPU, наружу уходят её гистограммы.
+//! 9 интеграция, 10 сон, 11 ЦМ/отвес (выбранные тела). Слои 2 и 4 рисуют
+//! только счётчики в HUD: сетка занята внутри GPU, наружу уходят её
+//! гистограммы.
 
 use crate::dbg::{DbgPose, StageSnap, TraceTick, layer_allowed, pair_color};
 use crate::sim::CAP;
@@ -36,6 +37,9 @@ pub struct DbgLines {
     /// Центры нарисованных каркасов: тест сверяет, что боксы стоят в РАЗНЫХ местах.
     pub centers: Vec<[f32; 3]>,
     pub hud: String,
+    /// Числа слоя 11 (ЦМ/отвес) без префикса: та же строка уходит в HUD и в
+    /// консольный `[dbg] com …` — приёмка сверяет числа по логу, не по экрану.
+    pub com: String,
     /// Слой показанной стадии (0 — показан весь такт из кольца).
     pub layer: u32,
 }
@@ -295,6 +299,191 @@ fn highlight_selected(b: &mut Bld, poses: &[DbgPose], slots: &[u32]) {
         b.wire(obb_center(p), [r; 3], [1.0, 0.95, 0.25], 1.0);
         b.wire(obb_center(p), [end_radius(p); 3], [1.0, 1.0, 0.75], 1.0);
     }
+}
+
+/// ЦМ И ОТВЕС (слой 11). Только выбранные тела: крест 3×5 см в центре масс,
+/// отвес строго вниз до пола (альфа 0.6) и круг-проекция на полу.
+///
+/// `body.pos` — ЭТО И ЕСТЬ ЦМ: `LiveBody::rebuild` (`live.rs`) строит
+/// `local` как `node_pos(...) - world_centroid()`, то есть локальные теты уже
+/// отняты от центра масс, и поза тела стоит ровно в нём. Перенормировать
+/// здесь нечего — слой только читает позу и ничего не пересчитывает.
+///
+/// Числа в HUD — по контактам ТОГО ЖЕ такта: `d` — расстояние в плоскости XZ
+/// от проекции ЦМ до ближайшей точки контакта этого тела, флаг — попала ли
+/// проекция внутрь выпуклой оболочки этих точек («пятно опоры»).
+pub const COM_COLOR: [f32; 3] = [1.0, 0.0, 1.0];
+
+/// Пол мира: `world_lo = [-8, 0, -8]` (`config.rs`), отвес ниже нуля ушёл бы
+/// под пол и из кадра.
+pub const FLOOR_Y: f32 = 0.0;
+
+/// Полудлина плеча креста: 3 отрезка по 5 см.
+pub const COM_CROSS: f32 = 0.025;
+
+/// Радиус метки проекции ЦМ на полу.
+pub const COM_MARK_R: f32 = 0.04;
+
+/// Допуск «в пятне» на границе и для вырожденной оболочки (точка/отрезок):
+/// один контакт — это точка, а не пятно, и совпасть с ней надо по-настоящему.
+pub const COM_HULL_TOL: f32 = 0.001;
+
+/// Точки контакта ТЕЛА в плоскости XZ (дубли сняты: контакт пишется с обеих
+/// сторон пары). Нечисловая точка в оболочку не идёт — как и в слой 5.
+fn contact_xz(contacts: &[crate::dbg::DbgContact], slot: u32) -> Vec<[f32; 2]> {
+    let mut out: Vec<[f32; 2]> = Vec::new();
+    for c in contacts {
+        if c.a != slot && c.other != slot as i32 {
+            continue;
+        }
+        if !c.p.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let q = [c.p[0], c.p[2]];
+        if !out.iter().any(|o| (o[0] - q[0]).abs() < 1e-6 && (o[1] - q[1]).abs() < 1e-6) {
+            out.push(q);
+        }
+    }
+    out
+}
+
+fn cross_xz(o: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+}
+
+fn dist_xz(a: [f32; 2], b: [f32; 2]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+fn dist_seg_xz(q: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let l2 = d[0] * d[0] + d[1] * d[1];
+    if l2 <= 1e-12 {
+        return dist_xz(q, a);
+    }
+    let t = (((q[0] - a[0]) * d[0] + (q[1] - a[1]) * d[1]) / l2).clamp(0.0, 1.0);
+    dist_xz(q, [a[0] + d[0] * t, a[1] + d[1] * t])
+}
+
+/// Выпуклая оболочка точек XZ (монотонная цепочка, против часовой).
+/// Коллинеарные точки на ребре не остаются: оболочка — ровно вершины пятна.
+fn hull_xz(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
+    p.sort_by(|a, b| {
+        a[0].partial_cmp(&b[0])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a[1].partial_cmp(&b[1]).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    p.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9);
+    if p.len() < 3 {
+        return p;
+    }
+    let mut lower: Vec<[f32; 2]> = Vec::new();
+    for &q in &p {
+        while lower.len() >= 2 && cross_xz(lower[lower.len() - 2], lower[lower.len() - 1], q) <= 0.0
+        {
+            lower.pop();
+        }
+        lower.push(q);
+    }
+    let mut upper: Vec<[f32; 2]> = Vec::new();
+    for &q in p.iter().rev() {
+        while upper.len() >= 2 && cross_xz(upper[upper.len() - 2], upper[upper.len() - 1], q) <= 0.0
+        {
+            upper.pop();
+        }
+        upper.push(q);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// Точка внутри выпуклой оболочки (CCW) с допуском `tol`. Вырожденная
+/// оболочка — «пятно» нулевой площади: внутри только в пределах допуска.
+fn in_hull(hull: &[[f32; 2]], q: [f32; 2], tol: f32) -> bool {
+    match hull.len() {
+        0 => false,
+        1 => dist_xz(hull[0], q) <= tol,
+        2 => dist_seg_xz(q, hull[0], hull[1]) <= tol,
+        _ => (0..hull.len()).all(|i| {
+            let a = hull[i];
+            let b = hull[(i + 1) % hull.len()];
+            cross_xz(a, b, q) >= -tol * dist_xz(a, b).max(1e-6)
+        }),
+    }
+}
+
+/// Слой 11: ЦМ/отвес по каждому выбранному телу; хвост HUD с числами.
+fn com_layer(
+    b: &mut Bld,
+    poses: &[DbgPose],
+    contacts: &[crate::dbg::DbgContact],
+    slots: &[u32],
+) -> String {
+    if slots.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for &slot in slots {
+        let Some(p) = pose_by_slot(poses, slot) else { continue };
+        if !p.alive || p.nan || !p.pos.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let c = p.pos;
+        // Крест в ЦМ: три отрезка по 5 см, виден с любого ракурса.
+        for k in 0..3 {
+            let mut a = c;
+            let mut d = c;
+            a[k] -= COM_CROSS;
+            d[k] += COM_CROSS;
+            b.line(a, d, COM_COLOR, 1.0);
+        }
+        // Отвес: строго −Y до пола, полупрозрачный (не спорит с мешами).
+        let h = c[1] - FLOOR_Y;
+        if h > 1e-4 {
+            b.line(c, [c[0], FLOOR_Y, c[2]], COM_COLOR, 0.6);
+        }
+        // Проекция на пол: круг из 8 отрезков (чтобы читалось направление).
+        let y = FLOOR_Y + 0.002;
+        let mut prev: Option<[f32; 3]> = None;
+        for i in 0..=8u32 {
+            let ang = i as f32 * std::f32::consts::TAU / 8.0;
+            let q = [c[0] + COM_MARK_R * ang.cos(), y, c[2] + COM_MARK_R * ang.sin()];
+            if let Some(pr) = prev {
+                b.line(pr, q, COM_COLOR, 0.9);
+            }
+            prev = Some(q);
+        }
+        // Числа: ближайший контакт этого тела и флаг пятна опоры.
+        let pts = contact_xz(contacts, slot);
+        let proj = [c[0], c[2]];
+        let d = pts.iter().map(|q| dist_xz(proj, *q)).fold(f32::INFINITY, f32::min);
+        let inside = in_hull(&hull_xz(pts.clone()), proj, COM_HULL_TOL);
+        let dmm = if d.is_finite() {
+            format!("{:.1}", d * 1000.0)
+        } else {
+            "-".to_string()
+        };
+        let flag = if pts.is_empty() {
+            "нет контактов"
+        } else if inside {
+            "в пятне"
+        } else {
+            "вне пятна"
+        };
+        parts.push(format!(
+            "com ({:.3},{:.3},{:.3}) · отвес до пола {:.3} м · ближайший контакт {dmm} мм · {flag}",
+            c[0],
+            c[1],
+            c[2],
+            h.max(0.0)
+        ));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("{}", parts.join(" ; "))
 }
 
 /// Импульсы (слой 6): стрелки Δv у центров тел A и B слота контакта;
@@ -667,6 +856,14 @@ pub fn draw_tick_sel(t: &TraceTick, layer_set: u32, sel: &[u64]) -> DbgLines {
     // Сон был вызван вне on(10): в наборах «пары»/«контакты» из него
     // текли штыри, и послойный счётчик (`VF_DBG_LAYER`) показывал не слой.
     let n_sleep = if on(10) { sleep_layer(&mut b, &t.poses) } else { 0 };
+    /* Слой 11: ЦМ и отвес — по каждому ВЫБРАННОМУ телу (без выбора пусто:
+     * слой показывает именно выбор, а не все тела). Контакты — из этого же
+     * такта, поэтому `d` совпадает с тем, что рисует слой 5. */
+    let com_hud = if on(11) {
+        com_layer(&mut b, &t.poses, &t.contacts, &sel_slots)
+    } else {
+        String::new()
+    };
     /* Соседи выбранных — СИНИМ ТИНТОМ МЕША (кадр, `view_mesh.frag`), а не
      * линиями оверлея: здесь боксов у соседей нет вовсе, счётчик `boxes`
      * от выбора не растёт. Выбранные — янтарной рамкой поверх слоёв. */
@@ -684,6 +881,10 @@ pub fn draw_tick_sel(t: &TraceTick, layer_set: u32, sel: &[u64]) -> DbgLines {
         t.tick_ms
     );
     hud.push_str(&sel_hud(sel, &sel_slots, &t.poses));
+    if !com_hud.is_empty() {
+        hud.push_str(" | ");
+        hud.push_str(&com_hud);
+    }
     /* Число пар/контактов ПОСЛЕ фильтра — отдельным сегментом: по нему видно,
      * что набор расширяет выбор до объединения (`filter pairs 2/11` для двух
      * тел против `1/11` для одного), не разбирая типы линий в `[dbg] draw`. */
@@ -698,7 +899,7 @@ pub fn draw_tick_sel(t: &TraceTick, layer_set: u32, sel: &[u64]) -> DbgLines {
     }
     let (n, boxes, arrows, points, centers) = (b.n, b.boxes, b.arrows, b.points, b.centers.clone());
     drop(b);
-    DbgLines { pts, cols, n, boxes, arrows, points, centers, hud, layer: 0 }
+    DbgLines { pts, cols, n, boxes, arrows, points, centers, hud, com: com_hud, layer: 0 }
 }
 
 /// Хвост HUD про набор: `sel 514,519 (2)`; тела нет в записи — это видно.
@@ -810,6 +1011,9 @@ fn dimmed(mut d: DbgLines, k: f32) -> DbgLines {
 
 /// Дописать собранный кадр в другой (подставной слой поверх/под своим).
 fn merge(into: &mut DbgLines, other: DbgLines) {
+    if into.com.is_empty() {
+        into.com = other.com.clone();
+    }
     into.pts.extend_from_slice(&other.pts);
     into.cols.extend_from_slice(&other.cols);
     into.n += other.n;
@@ -857,7 +1061,7 @@ pub fn draw_stage_with_sel(
     let mut b = Bld::new(&mut pts, &mut cols);
     let poses: &[DbgPose] = if s.poses.is_empty() { anchors } else { &s.poses };
     let sel_slots = selected_slots(poses, sel);
-    let _on = |l: u32| layer_allowed(layer_set, l);
+    let on = |l: u32| layer_allowed(layer_set, l);
     match s.layer {
         1 => {
             if s.aabb.is_empty() {
@@ -921,9 +1125,22 @@ pub fn draw_stage_with_sel(
     /* Выбранные тела подсвечиваем и на снимке стадии; если выбора в этой
      * записи нет — HUD это скажет. */
     highlight_selected(&mut b, poses, &sel_slots);
+    /* Слой 11 (ЦМ/отвес) — и на снимке стадии, если его разрешает набор.
+     * Контакты берём свои у стадии; если снимок их не несёт — из того же
+     * такта (`fallback`), чтобы `d` и флаг не пропадали на служебных шагах. */
+    let com_hud = if on(11) {
+        let cons: &[crate::dbg::DbgContact] = if s.contacts.is_empty() {
+            fallback.map(|t| t.contacts.as_slice()).unwrap_or(&[])
+        } else {
+            &s.contacts
+        };
+        com_layer(&mut b, poses, cons, &sel_slots)
+    } else {
+        String::new()
+    };
     let (n, boxes, arrows, points, centers) = (b.n, b.boxes, b.arrows, b.points, b.centers.clone());
     drop(b);
-    let mut out = DbgLines { pts, cols, n, boxes, arrows, points, centers, hud: String::new(), layer: s.layer };
+    let mut out = DbgLines { pts, cols, n, boxes, arrows, points, centers, hud: String::new(), com: com_hud.clone(), layer: s.layer };
     /* Данных слоя нет — это НЕ повод гасить подсветку. Показываем последний
      * записанный такт приглушённо и говорим об этом в HUD. Если такта ещё
      * нет (или в нём тоже пусто) — хотя бы опорные позы: пустой кадр читается
@@ -962,6 +1179,7 @@ pub fn draw_stage_with_sel(
                 points: 0,
                 centers: anchors.iter().map(obb_center).collect(),
                 hud: String::new(),
+                com: String::new(),
                 layer: s.layer,
             };
             merge(&mut out, dimmed(d, FALLBACK_DIM));
@@ -988,6 +1206,10 @@ pub fn draw_stage_with_sel(
         note
     );
     out.hud.push_str(&sel_hud(sel, &sel_slots, poses));
+    if !com_hud.is_empty() {
+        out.hud.push_str(" | ");
+        out.hud.push_str(&com_hud);
+    }
     out
 }
 
@@ -1659,5 +1881,167 @@ mod tests {
         }
         let range_mm = (hi - lo) * 1000.0;
         assert!(range_mm < 1e-6, "размах y оверлея {range_mm} мм (ждали 0.000)");
+    }
+
+    // ── СЛОЙ 11: ЦМ И ОТВЕС ─────────────────────────────────────────────
+    //
+    // `body.pos` — ЭТО ЦМ, а не центр габарита: `LiveBody::rebuild` строит
+    // `local` от `world_centroid()`, поэтому крест обязан стоять ровно в
+    // `pos` даже когда `box_c` смещён. Числа HUD — по контактам того же такта.
+
+    fn magenta_lines(d: &DbgLines) -> usize {
+        magenta_segments(d).len()
+    }
+
+    /// Отрезки цвета ЦМ: (начало, конец) — подсветка выбора сюда не попадает.
+    fn magenta_segments(d: &DbgLines) -> Vec<([f32; 3], [f32; 3])> {
+        d.pts
+            .chunks_exact(6)
+            .zip(d.cols.chunks_exact(8))
+            .filter(|(_, c)| {
+                (c[0] - COM_COLOR[0]).abs() < 1e-3
+                    && (c[1] - COM_COLOR[1]).abs() < 1e-3
+                    && (c[2] - COM_COLOR[2]).abs() < 1e-3
+            })
+            .map(|(l, _)| ([l[0], l[1], l[2]], [l[3], l[4], l[5]]))
+            .collect()
+    }
+
+    #[test]
+    fn com_cross_plumb_and_floor_mark_stand_in_the_centre_of_mass() {
+        let mut p = pose(3, 0.1);
+        p.pos = [0.100, 0.353, -0.200];
+        p.box_c = [0.05, 0.02, 0.0]; // центр ГАБАРИТА смещён от ЦМ
+        let t = TraceTick {
+            tick: 9,
+            poses: vec![p],
+            contacts: vec![DbgContact {
+                a: 3,
+                other: -1,
+                n: [0.0, 1.0, 0.0],
+                pen: 0.001,
+                p: [0.190, 0.0, -0.200], // 90 мм от проекции ЦМ по X
+            }],
+            ..Default::default()
+        };
+        let d = draw_tick_sel(&t, 4, &[503]);
+        // Крест 3 плеча + отвес 1 + круг 8 отрезков — и это ВСЁ маджентовое:
+        // две рамки подсветки выбора идут другим цветом (и они боксы).
+        assert_eq!(magenta_lines(&d), 12, "слой 11: крест 3 + отвес 1 + круг 8");
+        assert_eq!(d.boxes, 2, "боксы — только две рамки подсветки, не слой 11");
+        // Три плеча креста имеют середину ровно в ЦМ (pos), а НЕ в obb_center.
+        let mids: Vec<[f32; 3]> = magenta_segments(&d)
+            .iter()
+            .map(|(a, b)| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5])
+            .collect();
+        for k in 0..3 {
+            assert!(
+                mids.iter().any(|m| dist(*m, p.pos) < 1e-6),
+                "плечо {k} креста не в ЦМ: {mids:?}"
+            );
+        }
+        assert!(
+            mids.iter().all(|m| dist(*m, obb_center(&p)) > 0.01),
+            "крест нарисован в центре габарита, а не в ЦМ"
+        );
+        // Отвес: отрезок от ЦМ строго вниз до пола, альфа 0.6.
+        let plumb = magenta_segments(&d).into_iter().find(|(a, b)| {
+            dist(*a, p.pos) < 1e-6 && b[1].abs() < 1e-6 // пришли в y = 0
+        });
+        assert!(plumb.is_some(), "отвеса из ЦМ до пола нет");
+        assert!(
+            d.cols.chunks_exact(4).any(|c| (c[3] - 0.6).abs() < 1e-6),
+            "отвес обязан быть полупрозрачным (альфа 0.6)"
+        );
+        // Числа по снимку-образцу: ЦМ y 0.353, контакт в 90 мм, вне пятна.
+        assert!(d.hud.contains("com (0.100,0.353,-0.200)"), "{}", d.hud);
+        assert!(d.hud.contains("отвес до пола 0.353 м"), "{}", d.hud);
+        assert!(d.hud.contains("ближайший контакт 90.0 мм"), "{}", d.hud);
+        assert!(d.hud.contains("вне пятна"), "{}", d.hud);
+    }
+
+    #[test]
+    fn com_inside_the_contact_patch_is_reported_in_patch() {
+        let mut p = pose(0, 0.0);
+        p.pos = [0.0, 0.2, 0.0];
+        let cons = vec![
+            DbgContact { a: 0, other: -1, p: [0.05, 0.0, 0.0], ..Default::default() },
+            DbgContact { a: 0, other: -1, p: [0.0, 0.0, 0.05], ..Default::default() },
+            DbgContact { a: 0, other: -1, p: [-0.05, 0.0, -0.05], ..Default::default() },
+        ];
+        let d = draw_tick_sel(
+            &TraceTick { tick: 1, poses: vec![p], contacts: cons, ..Default::default() },
+            4,
+            &[500],
+        );
+        assert!(d.hud.contains("в пятне"), "{}", d.hud);
+        assert!(!d.hud.contains("вне пятна"), "{}", d.hud);
+        // Ближайшая вершина пятна — 50 мм: проекция ВНУТРИ, а не на контакте.
+        assert!(d.hud.contains("ближайший контакт 50.0 мм"), "{}", d.hud);
+    }
+
+    #[test]
+    fn a_single_contact_point_is_a_patch_only_right_under_the_projection() {
+        let mut p = pose(0, 0.0);
+        p.pos = [0.2, 0.35, -0.1];
+        // Один контакт ровно под проекцией: оболочка вырождена (точка).
+        let on = DbgContact { a: 0, other: -1, p: [0.2, 0.0, -0.1], ..Default::default() };
+        let d = draw_tick_sel(
+            &TraceTick { tick: 1, poses: vec![p], contacts: vec![on], ..Default::default() },
+            4,
+            &[500],
+        );
+        assert!(d.hud.contains("в пятне"), "{}", d.hud);
+        assert!(d.hud.contains("ближайший контакт 0.0 мм"), "{}", d.hud);
+        // Он же в 3 мм в стороне: уже «вне пятна», d = 3 мм — точка не пятно.
+        let off = DbgContact { a: 0, other: -1, p: [0.203, 0.0, -0.1], ..Default::default() };
+        let d = draw_tick_sel(
+            &TraceTick { tick: 1, poses: vec![p], contacts: vec![off], ..Default::default() },
+            4,
+            &[500],
+        );
+        assert!(d.hud.contains("вне пятна"), "{}", d.hud);
+        assert!(d.hud.contains("3.0 мм"), "{}", d.hud);
+    }
+
+    #[test]
+    fn com_layer_lives_only_in_its_set_and_only_for_the_selection() {
+        let mut t = sample_tick(); // тела 0 и 1, контакт в (0.5, 0, 0)
+        t.poses[0].pos = [0.0, 0.35, 0.0]; // тело ВЫШЕ пола: отвес рисуется
+        let com = draw_tick_sel(&t, 4, &[500]);
+        assert_eq!(magenta_lines(&com), 12);
+        assert!(com.hud.contains("com ("), "{}", com.hud);
+        // Наборы 1..3 слой 11 не включают (слои 1–10 не тронуты).
+        for set in [1u32, 2, 3] {
+            let d = draw_tick_sel(&t, set, &[500]);
+            assert_eq!(magenta_lines(&d), 0, "set {set}: слой 11 протёк");
+            assert!(!d.hud.contains("отвес"), "set {set}: {}", d.hud);
+        }
+        // Без выбора слой пуст: крестов по ВСЕМ телам нет.
+        let none = draw_tick_sel(&t, 4, &[]);
+        assert_eq!(none.n, 0);
+        assert!(!none.hud.contains("отвес"));
+        // Набор «всё» включает слой 11: 12 маджентовых линий на выбранное тело.
+        let all = draw_tick_sel(&t, 0, &[500]);
+        assert_eq!(magenta_lines(&all), 12);
+    }
+
+    #[test]
+    fn hull_drops_interior_and_collinear_points() {
+        let h = hull_xz(vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.5, 0.0],
+            [0.5, 0.5],
+            [0.2, 0.1],
+        ]);
+        assert_eq!(h.len(), 3, "внутренняя и коллинеарная точки — не вершины");
+        assert!(in_hull(&h, [0.5, 0.1], 0.0));
+        assert!(!in_hull(&h, [0.9, 0.4], 0.0));
+        // Вырожденные оболочки: точка и отрезок.
+        assert!(in_hull(&[[0.1, 0.1]], [0.1, 0.1], 0.001));
+        assert!(!in_hull(&[[0.1, 0.1]], [0.102, 0.1], 0.001));
+        assert!(in_hull(&[[0.0, 0.0], [1.0, 0.0]], [0.5, 0.0005], 0.001));
+        assert!(!in_hull(&[[0.0, 0.0], [1.0, 0.0]], [0.5, 0.002], 0.001));
     }
 }

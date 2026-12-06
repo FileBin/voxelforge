@@ -882,12 +882,10 @@ fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
             sim.dbg_pause(now);
         }
         't' => {
-            let s = (ctl.layer_set() + 1) % 4;
+            let names = ["all", "pairs only", "contacts only", "statics only", "com only"];
+            let s = (ctl.layer_set() + 1) % names.len() as u32;
             ctl.layer_set.store(s, Ordering::Relaxed);
-            println!(
-                "[dbg] Tab: set {s}/4 - {}",
-                ["all", "pairs only", "contacts only", "statics only"][s as usize]
-            );
+            println!("[dbg] Tab: set {s}/{} - {}", names.len(), names[s as usize]);
         }
         '>' | '<' => {
             /* ←/→ — ПРОСМОТР ЗАПИСАННЫХ стадий такта, который кадр видит
@@ -3442,6 +3440,12 @@ fn main() {
                                     None => "none".to_string(),
                                 }
                             );
+                            /* Числа слоя 11 (ЦМ/отвес) — в консоль: приёмка
+                             * сверяет ЦМ и расстояние до контакта по логу, а
+                             * не по скриншоту. Строка та же, что в HUD. */
+                            if !dl.com.is_empty() {
+                                println!("[dbg] {}", dl.com);
+                            }
                             if dbg_rgb_id < 0 {
                                 /* Форма один раз с потолком ёмкости; дальше
                                  * только update поверх нарисованной кадром
@@ -3480,10 +3484,10 @@ fn main() {
                                     1,
                                 );
                             }
-                            let set = d.ctl.layer_set() as usize & 3;
+                            let set = d.ctl.layer_set() as usize % 5;
                             let hud = format!(
-                                "set {set}/4 ({}) | ring -{back} | {}",
-                                ["all", "pairs", "contacts", "statics"][set],
+                                "set {set}/5 ({}) | ring -{back} | {}",
+                                ["all", "pairs", "contacts", "statics", "com"][set],
                                 dl.hud
                             );
                             if let Ok(cs) = std::ffi::CString::new(hud) {
