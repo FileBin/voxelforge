@@ -111,7 +111,7 @@ impl Default for Physics {
             trace_ticks: 8,
             trace_max_pairs: 0,
             trace_max_contacts: 0,
-            manifold_center: false,
+            manifold_center: true,
         }
     }
 }
@@ -706,19 +706,20 @@ mod tests {
     }
 
     #[test]
-    fn manifold_flag_is_points_by_default_and_parses_both() {
-        assert!(!Physics::default().manifold_center, "по умолчанию — points");
-        assert_eq!(manifold_flag("points"), Some(false));
+    fn manifold_flag_parses_both_and_default_is_center() {
+        /* Дефолт — center (решение владельца): свёртка доказана числами.
+         * Режим в тесте ставим ЯВНО, чтобы тест не зависел от дефолта. */
+        assert!(Physics::default().manifold_center, "по умолчанию — center");
         assert_eq!(manifold_flag("points"), Some(false));
         assert_eq!(manifold_flag(" CENTER "), Some(true));
         assert_eq!(manifold_flag("bogus"), None);
         let dir = std::env::temp_dir().join(format!("vf-conf-man-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("physics.conf");
-        std::fs::write(&f, "manifold = center\n").unwrap();
+        std::fs::write(&f, "manifold = points\n").unwrap();
         let mut p = Physics::default();
         let (_, n) = apply_physics(&f, &mut p);
-        assert!(p.manifold_center);
+        assert!(!p.manifold_center, "файл points перекрывает дефолт");
         assert_eq!(n, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
