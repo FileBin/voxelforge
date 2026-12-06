@@ -706,6 +706,14 @@ mod tests {
             assert!(v <= 1.0, "часть {}: поверхность вне многогранника на {v}", p.id);
             let verts = polytope_vertices(&pl);
             assert!(!verts.is_empty(), "часть {}: многогранник не ограничен", p.id);
+            let v_sdf = sdf_volume(&f, label, Some(p.id));
+            let v_poly = polytope_volume(&pl);
+            println!(
+                "  часть {}: V_sdf {v_sdf:.0} · V_poly {v_poly:.0} ({:+.2} %) · вершин {}",
+                p.id,
+                (v_poly / v_sdf - 1.0) * 100.0,
+                verts.len()
+            );
             /* ОПОРА ПО ВЕРШИНАМ не может быть меньше опоры части. */
             for &u in dirs().iter() {
                 let hv = verts
