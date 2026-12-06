@@ -3130,4 +3130,132 @@ mod tests {
         assert!(crate::dbg::layer_allowed(5, 12));
         assert!(!crate::dbg::layer_allowed(2, 12));
     }
+
+    /// Число рёбер из САМОГО лога слоя: (сводка, сумма по строкам кусков).
+    /// Сводка печатает `рёбер N`, каждая строка куска — свои `рёбер n`.
+    fn logged_edges(log: &str) -> (usize, usize) {
+        let num_after = |line: &str| -> usize {
+            line.split("рёбер ")
+                .nth(1)
+                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+        };
+        let head: usize = log
+            .lines()
+            .filter(|l| l.contains("· кусков "))
+            .map(num_after)
+            .sum();
+        let per: usize = log
+            .lines()
+            .filter(|l| {
+                let s = l.trim_start();
+                s.starts_with("planes:") && s["planes:".len()..].trim_start().starts_with("кусок ")
+            })
+            .map(num_after)
+            .sum();
+        (head, per)
+    }
+
+    /// ПРИЁМКА СЛОЯ 12 ПРИ `VF_DBG_LAYER=5`: число линий, ушедших в форму,
+    /// РАВНО числу из лога слоя, а не просто «> 0».
+    ///
+    /// Прежний тест проверял только `plane_n > 0`; разрыв «лог посчитал 120
+    /// рёбер, а в форму ушло 0» проходил мимо него. Здесь числа сверяются
+    /// буквально: сначала с суммой по строкам кусков (это ровно то, что читает
+    /// приёмка), затем — с числом из лога на теле без крестов касания, где
+    /// больше нечему добавиться.
+    #[test]
+    fn plane_only_build_equals_the_number_printed_in_its_log() {
+        let t = sample_tick();
+        let body = cube_body(500, 0.0, 0.0487, 0.0492, 0.004);
+        let crosses = body.parts[0].touch.len();
+        let d = draw_tick_sel_parts(&t, 5, &[500], &[body.clone()]);
+        let (head_edges, part_edges) = logged_edges(&d.plane_log);
+        assert_eq!(head_edges, 12, "лог слоя:\n{}", d.plane_log);
+        assert_eq!(part_edges, head_edges, "сводка и строки кусков разошлись:\n{}", d.plane_log);
+        // Рёбра из лога + кресты (3 линии на крест) = ровно то, что в форме.
+        assert_eq!(
+            d.plane_n,
+            part_edges + crosses * 3,
+            "форма получила {} линий при {} рёбрах и {} крестах",
+            d.plane_n,
+            part_edges,
+            crosses
+        );
+        assert_eq!(d.plane_n, d.plane_expected, "расчётное совпало с нарисованным");
+        // Форма слоя 12 — отдельная: 6 float координат и 8 float цвета на линию.
+        assert_eq!(d.plane_pts.len(), d.plane_n * 6);
+        assert_eq!(d.plane_cols.len(), d.plane_n * 8);
+        // `arrows 0 points 0`: стрелок и точек в этом наборе быть не должно.
+        assert_eq!(d.arrows, 0);
+        assert_eq!(d.points, 0);
+        // В общий буфер слоёв слой 12 не течёт (иначе он удвоился бы кадром).
+        assert_eq!(d.pts.len() / 6, d.n);
+
+        // Без крестов — буквальное равенство с числом из лога.
+        let mut bare = body;
+        bare.parts[0].touch.clear();
+        let d = draw_tick_sel_parts(&t, 5, &[500], &[bare]);
+        let (head_edges, part_edges) = logged_edges(&d.plane_log);
+        assert_eq!(part_edges, head_edges);
+        assert_eq!(
+            d.plane_n, head_edges,
+            "в форму ушло {} линий, а лог слоя напечатал {} рёбер",
+            d.plane_n, head_edges
+        );
+        assert_eq!(d.plane_n, 12);
+
+        // Другое тело — его собственные рёбра; без выбора — ноль.
+        let other = cube_body(501, 0.25, 0.0100, 0.0102, 0.0);
+        let o = draw_tick_sel_parts(&t, 5, &[501], &[other]);
+        assert!(o.plane_log.starts_with("planes: id 501"), "{}", o.plane_log);
+        assert_eq!(o.plane_n, 12 + 6 * 3);
+        let none = draw_tick_sel_parts(&t, 5, &[], &[cube_body(500, 0.0, 0.04, 0.04, 0.001)]);
+        assert_eq!(none.plane_n, 0, "набор «planes only» без выбора пуст");
+        assert!(none.plane_log.is_empty());
+    }
+
+    /// РАСКОЛ И ВЫБОР: id плиты исчезает из записи (его слот занял осколок),
+    /// поэтому сырой набор `[1]` даёт НОЛЬ линий, хотя многогранники осколков
+    /// живы. Именно это и читалось как «слой не публикуется». Выбор обязан
+    /// переводиться на осколки — тогда слой рисует их и печатает их числа.
+    #[test]
+    fn fractured_selection_resolves_to_pieces_and_draws_them() {
+        let shared = crate::dbg::DbgShared::new(8, 0, 0);
+        shared.note_split(1, &[514, 515]);
+        let mut t = sample_tick();
+        let mut p0 = pose(0, 0.0);
+        p0.id = 514;
+        let mut p1 = pose(1, 1.0);
+        p1.id = 515;
+        t.poses = vec![p0, p1];
+        t.pairs.clear();
+        t.contacts.clear();
+        let bodies = vec![
+            cube_body(514, 0.0, 0.0487, 0.0492, 0.004),
+            cube_body(515, 1.0, 0.0100, 0.0102, 0.0),
+        ];
+        // Сырой выбор на исчезнувший id: пусто — вот он, «planes 0».
+        let raw = draw_tick_sel_parts(&t, 5, &[1], &bodies);
+        assert_eq!(raw.plane_n, 0);
+        assert!(raw.plane_log.is_empty());
+        // Переведённый выбор: рёбра обоих осколков, числа — из их строк.
+        let view = shared.resolve_sel_poses(&[1], &t.poses);
+        assert_eq!(view, vec![514, 515]);
+        let d = draw_tick_sel_parts(&t, 5, &view, &bodies);
+        let (head, per) = logged_edges(&d.plane_log);
+        assert!(d.plane_log.contains("planes: id 514"), "{}", d.plane_log);
+        assert!(d.plane_log.contains("planes: id 515"), "{}", d.plane_log);
+        assert_eq!(per, head, "{}", d.plane_log);
+        let crosses: usize = bodies.iter().map(|b| b.parts.iter().map(|p| p.touch.len()).sum::<usize>()).sum();
+        assert_eq!(
+            d.plane_n,
+            per + crosses * 3,
+            "рёбра лога {per} + кресты {crosses}\n{}",
+            d.plane_log
+        );
+        assert_eq!(d.arrows, 0);
+        assert_eq!(d.points, 0);
+    }
 }

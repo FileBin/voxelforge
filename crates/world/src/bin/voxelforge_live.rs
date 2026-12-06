@@ -3462,24 +3462,31 @@ fn main() {
                             /* Стадию показываем ТОЛЬКО на паузе: вне её кадр
                              * обязан идти за мешем, а не замерзать на записи. */
                             let stage = if paused { d.ctl.view_stage() } else { -1 };
+                            /* ВЫБОР → ЖИВЫЕ id. Раскол убирает id родителя
+                             * (слот занимает первый осколок): без перевода
+                             * выбора на потомков `sel 1` остался бы в логе, а
+                             * все слои молча пустели — у слоя 12 ровно
+                             * `planes 0` сразу после строки `planes: … рёбер
+                             * 120`. Журнал расколов ведёт такт (`note_split`). */
+                            let view_sel = d.resolve_sel_poses(&sel_ids, &t.poses);
                             /* Многогранники частей (слой 12) — только по
                              * выбранным; берём из общего дебаггера один раз на
                              * кадр и только если слой разрешён набором. */
                             let parts = if voxelforge_world::dbg::layer_allowed(lset, 12) {
-                                d.parts_for(&sel_ids)
+                                d.parts_for(&view_sel)
                             } else {
                                 Vec::new()
                             };
-                            let dl = draw_record_sel_parts(&t, prev.as_ref(), alpha_view, lset, stage, &sel_ids, &parts);
+                            let dl = draw_record_sel_parts(&t, prev.as_ref(), alpha_view, lset, stage, &view_sel, &parts);
                             let st = if stage >= 0 && (stage as usize) < t.stages.len() {
                                 Some(stage as usize)
                             } else {
                                 None
                             };
-                            let f = voxelforge_world::dbg_view::filter_counts(&t, &sel_ids);
-                            (dl, Some(t.tick), st, f)
+                            let f = voxelforge_world::dbg_view::filter_counts(&t, &view_sel);
+                            (dl, Some(t.tick), st, f, view_sel)
                         });
-                        if let Some((mut dl, tick_no, stage_no, filt)) = built {
+                        if let Some((mut dl, tick_no, stage_no, filt, view_sel)) = built {
                             /* Эталонная линия контроля отрисовки (VF_DBG_REF). */
                             if dbg_ref
                                 && dl.n < voxelforge_world::dbg_view::MAX_LINES
@@ -3515,8 +3522,19 @@ fn main() {
                                 d.last().map(|t| t.tick).unwrap_or(0),
                                 if sel_ids.is_empty() {
                                     "-".to_string()
-                                } else {
+                                } else if view_sel == sel_ids {
                                     format!("{} ({})", ids_join(&sel_ids), sel_ids.len())
+                                } else {
+                                    /* Тело раскололось: выбор переведён на его
+                                     * осколки — печатаем ОБА числа, иначе
+                                     * строка читается как «слой сломался». */
+                                    format!(
+                                        "{} ({}) → {} ({}) раскол",
+                                        ids_join(&sel_ids),
+                                        sel_ids.len(),
+                                        ids_join(&view_sel),
+                                        view_sel.len()
+                                    )
                                 },
                                 match filt {
                                     Some((kp, tp, kc, tc)) => format!("pairs {kp}/{tp} contacts {kc}/{tc}"),

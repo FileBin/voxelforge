@@ -224,6 +224,17 @@ pub struct DbgShared {
     /// Bodies exist without this (bake happened before the debugger) — the
     /// layer then simply has nothing to draw for them.
     pub parts: Mutex<Vec<DbgPartBody>>,
+    /// РАСКОЛ: родитель → его осколки (по id), только пока дебаггер включён.
+    ///
+    /// Зачем. Выбор в дебаггере — это id тела. Раскол id родителя УБИРАЕТ
+    /// (слот занимает первый осколок, остальным даются новые id), поэтому
+    /// наведённый на плиту выбор после раскола указывал в пустоту: `sel 1`
+    /// в логе оставался, а все слои молча пустели (у слоя 12 — `planes 0`
+    /// сразу после строки `planes: … рёбер 120`, это читалось как «слой не
+    /// публикуется»). Здесь записано, КТО продолжил тело: `resolve_sel`
+    /// переводит выбор на живых потомков, и слой показывает то, что реально
+    /// осталось от выбранной плиты.
+    pub splits: Mutex<Vec<(u64, Vec<u64>)>>,
 }
 
 impl DbgShared {
@@ -236,6 +247,7 @@ impl DbgShared {
             trace_max_pairs: max_pairs,
             trace_max_contacts: max_contacts,
             parts: Mutex::new(Vec::new()),
+            splits: Mutex::new(Vec::new()),
         })
     }
 
@@ -258,6 +270,7 @@ impl DbgShared {
     /// Drop everything (debugger off) — the store has no life of its own.
     pub fn clear_parts(&self) {
         self.parts.lock().unwrap().clear();
+        self.splits.lock().unwrap().clear();
     }
 
     /// ВСЕ опубликованные части: нужны клику (луч против многогранника идёт
@@ -275,6 +288,67 @@ impl DbgShared {
         }
         let p = self.parts.lock().unwrap();
         p.iter().filter(|b| sel.contains(&b.id)).cloned().collect()
+    }
+
+    /// Записать, что тело `parent` раскололось на `children` (ids, порядок
+    /// осколков). Пишет такт, читает кадр; ключ — id, поэтому повторная запись
+    /// того же родителя заменяет прежнюю (слотов меньше, чем раскладок — часть
+    /// могла не родиться, и старый список был бы ложью).
+    pub fn note_split(&self, parent: u64, children: &[u64]) {
+        if children.is_empty() {
+            return;
+        }
+        let mut s = self.splits.lock().unwrap();
+        if let Some(e) = s.iter_mut().find(|e| e.0 == parent) {
+            e.1 = children.to_vec();
+            return;
+        }
+        /* Потолок — про вес, а не про радиус: ~64 Б на запись, 4096 записей
+         * это 256 КБ. Дальше не копим: долгая сессия — не утечка. */
+        if s.len() >= 4096 {
+            s.remove(0);
+        }
+        s.push((parent, children.to_vec()));
+    }
+
+    /// Живые id, на которые в действительности указывает выбор.
+    ///
+    /// Выбор — это id тела, а раскол id родителя убирает. Идём по журналу
+    /// расколов: id, которого нет в `alive`, заменяется своими осколками —
+    /// и так до 8 расколов вглубь (глубже тело уже пыль). Порядок сохраняется,
+    /// дубликаты схлопываются.
+    ///
+    /// Если потомков нет вовсе (тело исчезло не от раскола — вышло за границы,
+    /// исчерпало TTL), id остаётся КАК ЕСТЬ: слои его не нарисуют, а HUD
+    /// честно скажет `not in record`. Подменять его чужим телом нельзя.
+    pub fn resolve_sel(&self, sel: &[u64], alive: &[u64]) -> Vec<u64> {
+        if sel.is_empty() {
+            return Vec::new();
+        }
+        let splits = self.splits.lock().unwrap();
+        if splits.is_empty() || sel.iter().all(|id| alive.contains(id)) {
+            return sel.to_vec();
+        }
+        let mut out: Vec<u64> = Vec::with_capacity(sel.len());
+        let mut seen: Vec<u64> = Vec::new();
+        for &id in sel {
+            resolve_one(id, 0, false, alive, &splits, &mut seen, &mut out);
+        }
+        out
+    }
+
+    /// То же, но «живые» берутся из поз кадра: тело, которое слой нарисовать
+    /// не может (мёртвое, NaN, нечисловая поза), для выбора равно исчезшему.
+    pub fn resolve_sel_poses(&self, sel: &[u64], poses: &[DbgPose]) -> Vec<u64> {
+        if sel.is_empty() {
+            return Vec::new();
+        }
+        let alive: Vec<u64> = poses
+            .iter()
+            .filter(|p| p.alive && !p.nan && p.pos.iter().all(|v| v.is_finite()))
+            .map(|p| p.id)
+            .collect();
+        self.resolve_sel(sel, &alive)
     }
 
     /// Record a tick: the oldest one is evicted by the `trace_ticks` ring.
@@ -350,6 +424,41 @@ impl DbgShared {
         let i = cur.unwrap_or(r.len() - 1);
         let i = i.max(1);
         Some((r[i - 1].clone(), r[i].clone()))
+    }
+}
+
+/// Один id: жив — оставить; нет — спуститься в осколки (см. `resolve_sel`).
+///
+/// `from_split` отличает «пользователь выбрал тело, которого уже нет» (id
+/// остаётся — HUD честно скажет `not in record`) от «осколок выбранного тела
+/// умер» (его в наборе больше нет: осколки — часть выбора, а не сам выбор).
+fn resolve_one(
+    id: u64,
+    depth: u32,
+    from_split: bool,
+    alive: &[u64],
+    splits: &[(u64, Vec<u64>)],
+    seen: &mut Vec<u64>,
+    out: &mut Vec<u64>,
+) {
+    if seen.contains(&id) {
+        return;
+    }
+    seen.push(id);
+    if alive.contains(&id) || depth >= 8 {
+        out.push(id);
+        return;
+    }
+    match splits.iter().find(|e| e.0 == id) {
+        Some((_, kids)) if !kids.is_empty() => {
+            for &k in kids {
+                resolve_one(k, depth + 1, true, alive, splits, seen, out);
+            }
+        }
+        // Осколок исчез, и своих осколков у него нет: он выбыл из выбора.
+        // Выбранное пользователем тело без раскола — оставляем как есть.
+        _ if from_split => {}
+        _ => out.push(id),
     }
 }
 
@@ -636,5 +745,68 @@ mod tests {
             assert!(!p.due(), "мир поехал сам между нажатиями");
         }
         assert_eq!(ticks, 5);
+    }
+
+    /* ── Выбор после раскола: id родителя исчезает, выбор идёт в осколки ── */
+
+    #[test]
+    fn resolve_sel_keeps_a_living_body_as_is() {
+        let d = DbgShared::new(8, 0, 0);
+        d.note_split(1, &[514, 515, 516, 517]);
+        // Родитель жив — осколки не подставляются (иначе выбор «размножится»).
+        assert_eq!(d.resolve_sel(&[1], &[1, 514, 515]), vec![1]);
+        // Выбор пуст — пуст и результат (набор «planes only» без выбора пуст).
+        assert!(d.resolve_sel(&[], &[1, 514]).is_empty());
+    }
+
+    #[test]
+    fn resolve_sel_follows_a_fractured_body_to_its_pieces() {
+        let d = DbgShared::new(8, 0, 0);
+        d.note_split(1, &[514, 515, 516, 517]);
+        // Плиты 1 больше нет (раскол) — выбор обязан стать её осколками.
+        assert_eq!(
+            d.resolve_sel(&[1], &[514, 515, 516, 517]),
+            vec![514, 515, 516, 517]
+        );
+        // Раскол второго порядка: 515 раскололся на 600/601 — идём насквозь.
+        d.note_split(515, &[600, 601]);
+        assert_eq!(
+            d.resolve_sel(&[1], &[514, 516, 517, 600, 601]),
+            vec![514, 600, 601, 516, 517]
+        );
+        // Мёртвый потомок без своих детей пропадает, живые едут дальше.
+        assert_eq!(
+            d.resolve_sel(&[1], &[516, 517, 600, 601]),
+            vec![600, 601, 516, 517]
+        );
+    }
+
+    #[test]
+    fn resolve_sel_leaves_an_id_that_did_not_fracture_alone() {
+        let d = DbgShared::new(8, 0, 0);
+        d.note_split(1, &[514, 515]);
+        // Тело исчезло не от раскола (границы/TTL): чужое тело не подставляем,
+        // слой нарисует пусто, HUD честно скажет `not in record`.
+        assert_eq!(d.resolve_sel(&[9], &[514, 515]), vec![9]);
+        // Повторный раскол того же родителя заменяет список, а не копит.
+        d.note_split(1, &[700, 701, 702]);
+        assert_eq!(d.resolve_sel(&[1], &[700, 701, 702]), vec![700, 701, 702]);
+    }
+
+    #[test]
+    fn resolve_sel_poses_skips_nan_and_dead_poses() {
+        let d = DbgShared::new(8, 0, 0);
+        d.note_split(1, &[514, 515]);
+        let dead = DbgPose { slot: 0, id: 1, alive: false, ..Default::default() };
+        let nan = DbgPose { slot: 1, id: 514, nan: true, alive: true, ..Default::default() };
+        let live = DbgPose {
+            slot: 2,
+            id: 515,
+            alive: true,
+            pos: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        // Мёртвая поза родителя и NaN-осколок — не «живые»: выбор уходит на 515.
+        assert_eq!(d.resolve_sel_poses(&[1], &[dead, nan, live]), vec![515]);
     }
 }

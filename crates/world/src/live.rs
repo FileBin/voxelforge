@@ -3760,6 +3760,12 @@ impl Live {
             touched.push(slot);
             made += 1;
         }
+        /* Дебаггеру — КТО продолжил тело (см. `split`): части получают новые
+         * id, и выбор, наведённый на родителя, иначе указывал бы в пустоту. */
+        if made > 0 && self.dbg.ctl.on() {
+            let kids: Vec<u64> = touched.iter().map(|&s| self.bodies[s].id).collect();
+            self.dbg.note_split(id, &kids);
+        }
         if self.split_log.active() {
             let born_tets: usize = touched.iter().map(|&s| self.bodies[s].tets.len()).sum();
             self.split_log
@@ -4237,6 +4243,17 @@ impl Live {
             }
         }
         let created = new_slots.len();
+        /* Дебаггеру — КТО продолжил тело. `id` родителя после раскола больше
+         * не существует (его слот занял первый осколок, остальным выданы новые
+         * id), и выбор, наведённый на тело, указывал бы в пустоту: в логе
+         * `sel 1` остаётся, а все слои молча пустеют (`planes 0` сразу после
+         * `planes: … рёбер 120`, что читалось как «слой не публикуется»).
+         * Пишем ТОЛЬКО при включённом дебаггере: вне отладки — ни замка, ни
+         * копии. */
+        if created > 0 && self.dbg.ctl.on() {
+            let kids: Vec<u64> = new_slots.iter().map(|&s| self.bodies[s].id).collect();
+            self.dbg.note_split(parent_id, &kids);
+        }
         if std::env::var("VF_DEBUG").is_ok() {
             println!(
                 "[раскол #{}] осколков {created} · с полем {with_field} · без поля {}",
