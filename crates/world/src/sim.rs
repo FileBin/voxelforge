@@ -805,8 +805,9 @@ const PIPE_BUFNS: [u32; 46] = [
     /* integrate_pos: + те же list/lcount/manif (запись итоговых λ в кэш) */
     4, 4, 4,
     7,
-    /* depenetrate: + поля тел + буфер сдвига коррекции (binding 4) */
-    5, 2, 4, 3, 8, 8, 6, 5, 2, 2, 3,
+    /* depenetrate: + поля тел + буфер сдвига коррекции (binding 4);
+     * body_aabb: + локальный бокс тела (binding 5, ступень A) */
+    5, 2, 4, 3, 8, 8, 6, 6, 2, 2, 3,
     2, 2, 4, 9, 1,
     /* sdf_contact: + таблица областей (sdf_regs), карта минимумов (sdf_blocks)
      * и СПИСОК ПРИМИТИВОВ СТАТИКИ (prims) */
@@ -1978,6 +1979,22 @@ pub struct GpuSim {
     pub reject_steps: f32,
     /// AABB тел для префильтра пар (2 vec4 на тело).
     baabb: *mut c_void,
+    /// ЛОКАЛЬНЫЙ габарит тел (`body_aabb.comp`, ступень A): 2 vec4 на тело —
+    /// `lo = (min вершин тетов в системе тела, w — «теты есть»)`,
+    /// `hi = (max, w — «тело ГРЯЗНОЕ»)`. Считается ОДИН раз при заливке
+    /// геометрии (спавн/раскол), в такте — только 8 поворотов его углов.
+    /// Раньше такт обходил ВСЕ теты тела у каждой группы: на куче 100 тел это
+    /// была крупнейшая статья такта (до 20 мс).
+    baabb_loc: *mut c_void,
+    /// ПРЕДЫДУЩИЕ локальные боксы (CPU-копия, 8 чисел на тело + признак
+    /// «теты были»). Сравнением с ними `upload_geometry` решает, кому поднять
+    /// `aabb_dirty`: меняется он ровно у тел, чей набор тетов переписан
+    /// (спавн/раскол), а не у всей сцены.
+    loc_prev: Vec<[f32; 8]>,
+    /// `VF_AABB_OLD=1` — СТАРЫЙ однопроходный путь `body_aabb.comp` (обход
+    /// тетов каждый такт). Нужен для A/B на ОДНОМ бинаре без отката кода;
+    /// по умолчанию выключен.
+    pub aabb_old: bool,
     /// ПЕРВЫЙ ТАКТ ПОСЛЕ ПЕРЕСОЗДАНИЯ `baabb`: просить `body_aabb.comp`
     /// пересчитать AABB ВСЕХ тел, включая спящих (`prm2.y`).
     ///
@@ -2548,6 +2565,19 @@ impl GpuSim {
         let part_words = old_cap * PARTS_PER_BODY * PART_WORDS * 4;
         let part_tab_data = read(self.part_tab, part_words);
         let part_cnt_data = read(self.part_cnt, old_cap * 4);
+        /* Локальные боксы тел переносятся как есть: они зависят только от
+         * набора тетов, а он у живых тел не менялся. Флаг грязного в данных
+         * ПОДНИМАЕТСЯ (w=1 в каждом hi): буфер новый, и первый такт после
+         * роста обязан подтвердить боксы точным проходом. */
+        let mut loc_data = read(self.baabb_loc, old_cap * 32);
+        for slot in loc_data.chunks_exact_mut(32) {
+            slot[28..32].copy_from_slice(&1.0f32.to_ne_bytes());
+        }
+        /* Хвост новых слотов — тоже грязный, а не мусор из свежей памяти. */
+        loc_data.resize(new_cap * 32, 0);
+        for slot in loc_data[old_cap * 32..].chunks_exact_mut(32) {
+            slot[28..32].copy_from_slice(&1.0f32.to_ne_bytes());
+        }
 
         let removed = std::cell::Cell::new(0u64);
         let free = |b: *mut c_void, bytes: usize| {
@@ -2576,6 +2606,7 @@ impl GpuSim {
         free(self.static_score, self.static_slots * 4);
         free(self.static_win, self.static_slots * 4);
         free(self.baabb, old_cap * 32);
+        free(self.baabb_loc, old_cap * 32);
         free(self.lcount, old_cap * 4);
         free(self.cbody, old_cap * 4);
         free(self.impact, old_cap * 32);
@@ -2662,6 +2693,7 @@ impl GpuSim {
              * включение дебаггера меняло бы путь аллокации и числа мира. */
             std::env::var("VF_AABB_DEBUG").is_ok()
         });
+        let baabb_loc = mk(new_cap * 32, true);
         let lcount = mk(new_cap * 4, true);
         let cbody = mk(new_cap * 4, false);
         let impact = mk(new_cap * 32, true);
@@ -2720,6 +2752,7 @@ impl GpuSim {
             };
             wr(bodies[0], &bodies0);
             wr(bodies[1], &bodies1);
+            wr(baabb_loc, &loc_data);
             wr(tets, &tets_data);
             wr(span, &span_data);
             wr(work, &work_data);
@@ -2759,6 +2792,10 @@ impl GpuSim {
         self.static_win = static_win;
         self.static_slots = static_slots;
         self.baabb = baabb;
+        self.baabb_loc = baabb_loc;
+        /* Прошлых боксов в CPU-копии больше нет: следующая заливка геометрии
+         * сочтёт их новыми и поднимет флаг грязного каждому телу. */
+        self.loc_prev = vec![[f32::NAN; 8]; new_cap];
         /* Свежий `baabb` прошлых AABB не содержит — спящие тела унаследовали бы
          * мусор (см. поле `aabb_force`). Первый же такт пересчитает ВСЕ. */
         self.aabb_force = true;
@@ -3116,6 +3153,26 @@ impl GpuSim {
         let bslots = mk(MAX_CHANGES * 4, true);
         let bstage = mk(MAX_CHANGES * BODY_BYTES, true);
         let baabb = mk(cap * 32, aabb_host);
+        /* Локальные боксы тел (ступень A): хост их ЗАПИСЫВАЕТ при заливке
+         * геометрии, поэтому буфер host-visible. 32 Б на тело — цена
+         * пренебрежима рядом с 176 Б самого тела. */
+        let baabb_loc = mk(cap * 32, true);
+        /* Боксов ещё нет: все слоты ГРЯЗНЫЕ (`hi.w = 1`), чтобы тело, до
+         * которого заливка геометрии не дошла, считалось старым путём, а не
+         * получило AABB «только по полю» (шар без поля — нулевой ящик). */
+        let dirty = {
+            let mut z = vec![0f32; cap * 8];
+            for s in z.chunks_exact_mut(8) {
+                s[7] = 1.0;
+            }
+            z
+        };
+        unsafe {
+            check_status(
+                vf_buffer_write(ctx, baabb_loc, 0, dirty.as_ptr() as *const c_void, dirty.len() * 4),
+                "init_local_boxes",
+            )
+        };
         let lcount = mk(cap * 4, true);
         let cellcnt = mk(ncells as usize * 4, false);
         let starts = mk((ncells as usize + 1) * 4, false);
@@ -3561,6 +3618,13 @@ impl GpuSim {
                 .filter(|v| *v >= 0.5 && *v <= 8.0)
                 .unwrap_or(2.0),
             baabb,
+            baabb_loc,
+            /* CPU-копия боксов пуста (NaN — «нет прошлого бокса»): каждый
+             * залитый бокс при первом сравнении окажется «новым» и получит
+             * флаг грязного — ступень B один раз подтвердит его. */
+            loc_prev: vec![[f32::NAN; 8]; cap],
+            /* СТАРЫЙ однопроходный путь — только для A/B (`VF_AABB_OLD=1`). */
+            aabb_old: std::env::var("VF_AABB_OLD").map(|v| v != "0").unwrap_or(false),
             /* Спящие тела AABB не пересчитывают (см. `body_aabb.comp`): в
              * свежем буфере прошлых значений нет, поэтому ПЕРВЫЙ такт считает
              * всех — и на создании, и после каждого роста ёмкости. */
@@ -4421,7 +4485,12 @@ impl GpuSim {
              * w — запас дешёвого отсева в шагах узла (`VF_REJECT_STEPS`). */
             prm2: [
                 self.marg_steps,
-                if self.aabb_force { 1.0 } else { 0.0 },
+                /* БИТЫ режима AABB (`body_aabb.comp`): 1 — пересчитать и
+                 * спящим (`aabb_force`), 2 — СТАРЫЙ однопроходный путь
+                 * (`VF_AABB_OLD=1`). Шейдер читает их как `mod(...,2)` и
+                 * `> 1.5`; остальные проходы поле не читают. */
+                (if self.aabb_force { 1.0 } else { 0.0 })
+                    + (if self.aabb_old { 2.0 } else { 0.0 }),
                 if self.block_map_check {
                     9.0
                 } else if self.block_skip {
@@ -5019,7 +5088,7 @@ impl GpuSim {
                     steps.push(Step {
                         indirect: None,
                         pipe: P_BODYAABB,
-                        bufs: vec![a, self.tets, self.span, self.baabb, self.sdf_desc],
+                        bufs: vec![a, self.tets, self.span, self.baabb, self.sdf_desc, self.baabb_loc],
                         push: push_ab,
                         groups: [g_aabb, 1, 1],
                     });
@@ -5740,6 +5809,93 @@ impl GpuSim {
                     "upload_work",
                 );
             }
+        }
+        /* СТУПЕНЬ A `body_aabb.comp`: локальный габарит тел — ОДИН раз здесь,
+         * а не обходом тетов в каждом такте. */
+        self.write_local_boxes(&pack);
+    }
+
+    /// ЛОКАЛЬНЫЙ габарит тел для ступени A `body_aabb.comp` (2 vec4 на тело).
+    ///
+    /// Считается из ТОГО ЖЕ, что ушло в пул (`pack.tets` по `pack.spans`), а не
+    /// из `shapes`: тело, не влезшее в пул ЦЕЛИКОМ, лежит в пуле нулём тетов, и
+    /// его бокс обязан быть пустым — иначе AABB взял бы геометрию, которой в
+    /// физике нет. Числа — те же f32, что прочтёт шейдер, min/max ассоциативны
+    /// и точны, поэтому бокс совпадает с габаритом обхода тетов ПОБИТОВО.
+    ///
+    /// `dirty` (w у `hi`) поднимается, когда бокс ИЗМЕНИЛСЯ (спавн, раскол,
+    /// смена набора тетов, первый бокс после создания/роста). Такому телу
+    /// первый такт считает AABB старым однопроходным путём и снимает флаг;
+    /// остальные тела такт не обходит вовсе. Сравнение — с CPU-копией
+    /// `loc_prev`: полный перезалив геометрии не должен поднимать флаг ВСЕМ
+    /// телам сцены из-за одного осколка.
+    fn write_local_boxes(&mut self, pack: &tet_pack::TetPack) {
+        let n = self.n.min(pack.spans.len());
+        if n == 0 {
+            return;
+        }
+        let mut words = vec![0f32; n * 8];
+        for i in 0..n {
+            let base = pack.spans[i][0] as usize;
+            let cnt = pack.spans[i][1] as usize;
+            let (mut lo, mut hi) = ([0f32; 3], [0f32; 3]);
+            let have = cnt > 0 && base + cnt <= pack.tets.len() / 4;
+            if have {
+                lo = [f32::INFINITY; 3];
+                hi = [f32::NEG_INFINITY; 3];
+                for t in base..base + cnt {
+                    for v in 0..4 {
+                        let p = &pack.tets[t * 4 + v];
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(p[k]);
+                            hi[k] = hi[k].max(p[k]);
+                        }
+                    }
+                }
+            }
+            let prev = self.loc_prev.get(i).copied().unwrap_or([f32::NAN; 8]);
+            /* `have` в сравнении тоже участвует: тело с нулём тетов не должно
+             * унаследовать флаг «грязный» от прошлого бокса. NaN в `prev` не
+             * равен ничему — первая заливка помечает все тела грязными. */
+            let same = prev[0] == lo[0]
+                && prev[1] == lo[1]
+                && prev[2] == lo[2]
+                && prev[3] == hi[0]
+                && prev[4] == hi[1]
+                && prev[5] == hi[2]
+                && (prev[6] > 0.5) == have;
+            words[i * 8..i * 8 + 3].copy_from_slice(&lo);
+            words[i * 8 + 3] = if have { 1.0 } else { 0.0 };
+            words[i * 8 + 4..i * 8 + 7].copy_from_slice(&hi);
+            words[i * 8 + 7] = if same { 0.0 } else { 1.0 };
+            self.loc_prev[i] = [
+                lo[0],
+                lo[1],
+                lo[2],
+                hi[0],
+                hi[1],
+                hi[2],
+                if have { 1.0 } else { 0.0 },
+                0.0,
+            ];
+        }
+        /* Слоты за `n` не читаются шейдером (`pc.grid.w == n`), но мусор в
+         * `loc_prev` за `n` не должен притворяться боксом: держим NaN. */
+        for slot in self.loc_prev.iter_mut().skip(n) {
+            *slot = [f32::NAN; 8];
+        }
+        self.bytes_up += (n * 32) as u64;
+        unsafe {
+            check_status(
+                vf_buffer_write(
+                    self.ctx,
+                    self.baabb_loc,
+                    0,
+                    words.as_ptr() as *const c_void,
+                    words.len() * 4,
+                ),
+                "upload_local_boxes",
+            );
         }
     }
 
@@ -8451,7 +8607,7 @@ impl GpuSim {
             Step {
                 indirect: None,
                 pipe: P_BODYAABB,
-                bufs: vec![self.bodies[0], self.tets, self.span, self.baabb, self.sdf_desc],
+                bufs: vec![self.bodies[0], self.tets, self.span, self.baabb, self.sdf_desc, self.baabb_loc],
                 push,
                 groups: [g_aabb, 1, 1],
             },
@@ -8639,7 +8795,7 @@ impl GpuSim {
             Step {
                 indirect: None,
                 pipe: P_BODYAABB,
-                bufs: vec![self.bodies[0], self.tets, self.span, self.baabb, self.sdf_desc],
+                bufs: vec![self.bodies[0], self.tets, self.span, self.baabb, self.sdf_desc, self.baabb_loc],
                 push,
                 groups: [g_aabb, 1, 1],
             },
@@ -8781,6 +8937,14 @@ impl GpuSim {
     /// отправляется отдельным submit'ом с ожиданием fence, поэтому возвращённое
     /// время — честная цена стадии на этой сцене (`vf_run` ждёт закрытия).
     /// Возвращает время стены в мс.
+    ///
+    /// Путь выбирает шейдер: ступень A (локальный бокс) или ступень B (обход
+    /// тетов) — по флагу грязного в `baabb_loc` и по `self.aabb_old`.
+    #[doc(hidden)]
+    pub fn set_aabb_old(&mut self, on: bool) {
+        self.aabb_old = on;
+    }
+
     #[doc(hidden)]
     pub fn run_body_aabb(&mut self, dt: f32) -> f32 {
         let g_body = ((self.n as u32) + WG - 1) / WG;
@@ -8791,6 +8955,7 @@ impl GpuSim {
             self.span,
             self.baabb,
             self.sdf_desc,
+            self.baabb_loc,
         ];
         let mut d = VfDispatch {
             pipeline: self.pipes[P_BODYAABB],
@@ -9749,6 +9914,7 @@ impl Drop for GpuSim {
                 self.impact_cnt,
                 self.stat,
                 self.baabb,
+                self.baabb_loc,
                 self.sdf_desc,
                 self.sdf_vals,
                 self.sdf_blocks,
