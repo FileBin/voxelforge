@@ -55,6 +55,13 @@ layout(std430, set = 0, binding = 6) buffer PairCount { uint pcnt[]; };
  * статики узлов нет, значение есть в любой точке, поэтому минимум по габариту
  * части считается аналитически (см. `pair_has_nodes`). */
 layout(std430, set = 0, binding = 7) readonly buffer Prims { uvec4 phdr; SdfPrim prims[]; };
+/* ОПОРНЫЕ ПЛОСКОСТИ ЧАСТЕЙ: 42 vec4 на часть, строка (слот·PARTS_PER_BODY +
+ * часть)·42. Плоскость `n·x ≤ d` в АБСОЛЮТНЫХ индексах узлов поля; пишет её
+ * `convex.comp` (режим PLANES) при рождении поля. */
+layout(std430, set = 0, binding = 8) readonly buffer PartsPlanes { vec4 planes[]; };
+const uint PLANES_PER_PART = 42u;
+const uint PART_VERTS = 80u;
+const uint PART_SLOT_VEC4 = 1u + PLANES_PER_PART + PART_VERTS;
 
 vec3 qrot(vec4 q, vec3 v) {
     vec3 u = q.yzw;
@@ -243,6 +250,66 @@ void part_world(uint slot, uint part, out vec3 wlo, out vec3 whi, out vec3 wctr,
     wrad = rad * st;
 }
 
+/* ОПОРА ЧАСТИ ВДОЛЬ МИРОВОГО НАПРАВЛЕНИЯ — по её 42 опорным плоскостям.
+ *
+ * `R(n) = max_i d_i/(n·n_i)` по `n·n_i > 0` — расстояние от ОСИ МИРА до
+ * плоскости вдоль луча; затем вычитаем сдвиг до центра части, и получаем
+ * опору ОТ ЦЕНТРА. Плоскости заданы в узлах, поэтому `d` переводится в метры
+ * шагом поля, а `shift` (мировой узел 0) входит аддитивно:
+ *   `n·x_abs ≤ d`  ⇒  по миру  `n_w·(w − pos) ≤ step·d + n·shift`, `n_w = qrot(q,n)`.
+ *
+ * `PART_WHOLE` (разложения нет) — опоры нет: 1e30. Такая часть пару НЕ режет
+ * (старая проверка сферой остаётся). Направление, у которого ни одна плоскость
+ * не смотрит в него (часть не объемлет начало координат), тоже 1e30 — лучше
+ * пропустить пару, чем потерять контакт. */
+float part_support(uint slot, uint part, vec3 wdir, vec3 wctr) {
+    if (part == PART_WHOLE) return 1e30;
+    Body bd = b[slot];
+    SdfDesc d = descs[slot];
+    vec3 un = qinv_rot(bd.quat, wdir);
+    vec3 plo, phi, ctr;
+    float rad;
+    part_of(slot, part, plo, phi, ctr, rad);
+    uint base = (slot * PARTS_PER_BODY + part) * PART_SLOT_VEC4;
+    uint nv = min(uint(planes[base].x), PART_VERTS);
+    if (nv == 0u) return 1e30;
+    /* ОПОРА ПО ВЕРШИНАМ МНОГОГРАННИКА. `max_i d_i/(u·n_i)` по плоскостям —
+     * НЕ опора пересечения полупространств (у треугольника/клина формула
+     * занижает: проверено, терялись пары — LOST>0). Опору даёт максимум
+     * `u·v` по вершинам: вершины считает хост из плоскостей при запекании
+     * (треугольники плоскостей, отсев по всем полупространствам). */
+    float best = -1e30;
+    for (uint k = 0u; k < nv; ++k) {
+        vec3 v = planes[base + 1u + PLANES_PER_PART + k].xyz;
+        best = max(best, dot(un, v - ctr));
+    }
+    if (best <= -1e29) return 1e30;
+    /* Вершины в узлах, wdir единичный: расстояние в метрах. */
+    return best * d.step_pad.x;
+}
+
+/* ОПОРА ТЕЛА — max по частям (`c_p·n + R_part(n)`): тело есть объединение
+ * частей, опора объединения — максимум опор. Грубая ступень ДО перебора пар
+ * частей. Если хоть одна часть без плоскостей — тело не ограничено (1e30). */
+float body_support(uint slot, vec3 wdir, vec3 wctr) {
+    uint k = parts_of(slot);
+    float best = -1e30;
+    for (uint p = 0u; p < k; ++p) {
+        uint id = pcnts[slot] == 0u ? PART_WHOLE : p;
+        if (id == PART_WHOLE) return 1e30;
+        vec3 plo, phi, ctr;
+        float rad;
+        part_of(slot, id, plo, phi, ctr, rad);
+        SdfDesc d = descs[slot];
+        vec3 cw = qrot(b[slot].quat, d.shift.xyz + ctr * d.step_pad.x) + b[slot].pos_r.xyz;
+        float r = part_support(slot, id, wdir, cw);
+        if (r > 1e29) return 1e30;
+        best = max(best, dot(cw, wdir) + r);
+    }
+    if (best <= -1e29) return 1e30;
+    return best - dot(wctr, wdir);
+}
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     uint n = uint(pc.grid.w);
@@ -263,6 +330,15 @@ void main() {
      * SDF не даёт — и его AABB, посчитанный по пустому пулу тетов, указывает в
      * начало координат. Без этой проверки такие тела давали ложные пары. */
     if (!sdf_has_field(descs[i])) return;
+
+    /* РЕЖИМ ОПОРЫ (push `prm2.z`, только этот проход его читает):
+     *   1  — опора по плоскостям (по умолчанию);
+     *   0  — только прежние сферы (A/B на одном бинаре);
+     *   2  — опора + ПРОВЕРКА ПОТЕРЬ: у срезанной пары всё равно вызывается
+     *        `pair_has_nodes`, и найденные узлы идут в SDF_PAIR_LOST.
+     * `body_aabb.comp` читает только `prm2.y`, поэтому поле свободно. */
+    bool support_on = pc.prm2.z > 0.5;
+    bool lost_check = pc.prm2.z > 1.5;
 
     vec3 alo = aabb[i * 2u].xyz;
     vec3 ahi = aabb[i * 2u + 1u].xyz;
@@ -304,6 +380,27 @@ void main() {
          * покрыто полураздутием AABB — доказательство в `body_aabb.comp`. */
         float pad = pc_marg_steps() * min(step_a, descs[j].step_pad.x)
                   + min(infl_a, 0.5 * sdf_thick_of(descs[j]));
+
+        /* ВОРОНКА: пара ВОШЛА (AABB тел пересеклись, обе не спят, поля есть). */
+        atomicAdd(pcnt[SDF_PAIR_IN], 1u);
+
+        /* ГРУБАЯ СТУПЕНЬ ПО ТЕЛУ: опора объединения частей вдоль линии центров
+         * AABB. Тело — объединение частей, `R_body(n) = max_p(c_p·n + R_p(n))`;
+         * если `|c_b−c_a| > R_a(u)+R_b(u)+pad`, между телами заведомо больше
+         * пада, и перебирать пары частей незачем. */
+        vec3 bca = 0.5 * (alo + ahi);
+        vec3 bcb = 0.5 * (blo + bhi);
+        vec3 ub = bcb - bca;
+        float dub = length(ub);
+        if (support_on && !lost_check && dub > 1e-6) {
+            ub /= dub;
+            float rba = body_support(i, ub, bca);
+            float rbb = body_support(j, -ub, bcb);
+            if (rba < 1e29 && rbb < 1e29 && dub > rba + rbb + pad) {
+                atomicAdd(pcnt[SDF_PAIR_BODYCUT], 1u);
+                continue;
+            }
+        }
         uint kb = parts_of(j);
 
         for (uint pa = 0u; pa < ka; pa++) {
@@ -314,13 +411,53 @@ void main() {
             part_world(i, ida, alo_p, ahi_p, ac, ar);
             for (uint pb = 0u; pb < kb; pb++) {
                 uint idb = pcnts[j] == 0u ? PART_WHOLE : pb;
+                atomicAdd(pcnt[SDF_PAIR_IN_PART], 1u);
                 vec3 blo_p, bhi_p, bc;
                 float br;
                 part_world(j, idb, blo_p, bhi_p, bc, br);
-                /* описанные сферы: у длинных частей боксы пересекаются по
-                 * диагонали, а тела стоят далеко */
-                float reach = ar + br + pad;
-                if (reach > 0.0 && distance(ac, bc) > reach) continue;
+                /* СТУПЕНЬ ОПОРЫ ЧАСТИ (заменила сферу части): пара режется,
+                 * если расстояние между центрами больше суммы опор вдоль
+                 * линии центров плюс пад. Опора — по 42 плоскостям, поэтому у
+                 * длинной части/клина она в разы теснее описанной сферы.
+                 * Часть без плоскостей (PART_WHOLE, луч не дошёл) — 1e30,
+                 * тогда работает прежняя сфера: пару не теряем. */
+                vec3 dvec = bc - ac;
+                float dist = length(dvec);
+                bool cut = false;
+                if (support_on && dist > 1e-6) {
+                    vec3 u = dvec / dist;
+                    float ra = part_support(i, ida, u, ac);
+                    float rb = part_support(j, idb, -u, bc);
+                    if (ra < 1e29 && rb < 1e29) {
+                        cut = dist > ra + rb + pad;
+                    } else {
+                        float reach = ar + br + pad;
+                        cut = reach > 0.0 && dist > reach;
+                    }
+                } else {
+                    float reach = ar + br + pad;
+                    cut = reach > 0.0 && dist > reach;
+                }
+                if (cut) {
+                    /* ПОТЕРЯ = опора срезала пару, которую ТОЧНЫЙ тест (AABB
+                     * частей, `gap ≤ pad`) оставил бы. Если таких нет, набор
+                     * пар — ПОДМНОЖЕСТВО прежнего (всё срезанное срезал бы и
+                     * `gap > pad`), значит позы обязаны совпасть бит-в-бит.
+                     * (`pair_has_nodes` для этой проверки не годится: его
+                     * маржа больше пада, и он «находит узлы» у пар, которые
+                     * точный тест штатно режет.) */
+                    if (lost_check) {
+                        vec3 gv = max(vec3(0.0), max(alo_p - bhi_p, blo_p - ahi_p));
+                        /* Пару с зазором > пада старый путь всё равно резал
+                         * точным тестом. Кандидат в потерю — только та, что
+                         * прошла бы и точный тест, и `pair_has_nodes`. */
+                        if (length(gv) <= pad && pair_has_nodes(i, j, ida, idb)) {
+                            atomicAdd(pcnt[SDF_PAIR_LOST], 1u);
+                        }
+                    }
+                    atomicAdd(pcnt[SDF_PAIR_PLANECUT], 1u);
+                    continue;
+                }
                 /* ТОЧНОЕ расстояние между AABB частей: длина вектора
                  * покомпонентных ПОЛОЖИТЕЛЬНЫХ зазоров. Это и есть расстояние
                  * между боксами: 0 у пересекающихся, |Δ| у разнесённых по
@@ -342,6 +479,7 @@ void main() {
                     if (max(gapv.x, max(gapv.y, gapv.z)) <= pad) {
                         atomicAdd(pcnt[SDF_PAIR_CORNER], 1u);
                     }
+                    atomicAdd(pcnt[SDF_PAIR_EXACT], 1u);
                     continue;
                 }
                 /* ШАГ 3: у пары нет ни одного узла перебора — группа контакта
@@ -352,6 +490,9 @@ void main() {
                     continue;
                 }
 
+                /* ПРОШЛО воронку: пишем (WRITE — для баланса «вошло = прошло +
+                 * отсечено», он же контакт в строке воронки). */
+                atomicAdd(pcnt[SDF_PAIR_WRITE], 1u);
                 uint slot = atomicAdd(pcnt[SDF_PAIRS], 1u);
                 /* сумма за такт: список живёт ОДИН подшаг (см. SDF_PAIR_SUM) */
                 atomicAdd(pcnt[SDF_PAIR_SUM], 1u);

@@ -817,8 +817,8 @@ const PIPE_BUFNS: [u32; 46] = [
     /* ccd: + таблица областей текстуры + буфер сдвига депенетрации (binding 8);
      * marching_tets: + таблица областей */
     12, 9, 5, 6,
-    /* convex 8; sdf_pairs_parts: + список примитивов статики (prims) 8 */
-    8, 8,
+    /* convex 10 (+ плоскости частей + нарушение); sdf_pairs_parts 9 (+ плоскости) */
+    10, 9,
     2, 1, 4,
     /* sdf_tex_probe — проба режимов текстуры */
     5, 3,
@@ -1182,12 +1182,21 @@ pub const SDF_HIST_FALSEDEF: usize = 47;
 pub const SDF_BLOCK: usize = 4;
 pub const SDF_BLOCK_STRIDE: usize = 4096;
 /// Слов в `sdf_paircnt` (1:1 с `SDF_CNT_WORDS` в `common.glsl`).
+pub const SDF_PAIR_IN: usize = 48;
+pub const SDF_PAIR_BODYCUT: usize = 49;
+pub const SDF_PAIR_PLANECUT: usize = 50;
+pub const SDF_PAIR_EXACT: usize = 51;
+pub const SDF_PAIR_WRITE: usize = 52;
+pub const SDF_PAIR_LOST: usize = 53;
+pub const SDF_PAIR_IN_PART: usize = 54;
+
+/// Слов в `sdf_paircnt` (1:1 с `SDF_CNT_WORDS` в `common.glsl`).
 ///
 /// Было 4 (пары, дроп, покрытие, сумма). Выросло под гистограмму пар: 32
 /// корзины + 5 счётчиков, плюс запас под следующие шаги (тайловый кэш пишет
 /// сюда же). Хост обнуляет буфер целиком раз в такт, шейдеры читают только
 /// слова SDF_PAIRS/… — лишние слова никого не замедляют.
-pub const SDF_CNT_WORDS: usize = 48;
+pub const SDF_CNT_WORDS: usize = 64;
 
 /// Итог гистограммы работы по парам (`GpuSim::sdf_pair_hist`).
 ///
@@ -1196,6 +1205,22 @@ pub const SDF_CNT_WORDS: usize = 48;
 /// `max_nodes` — точный максимум узлов на пару (atomicMax), `median_nodes` —
 /// середина корзины, где набирается половина работы, `pairs_top90` — сколько
 /// пар дают 90 % работы (это и есть мера «хвоста»).
+/// Счётчики ВОРОНКИ широкой фазы по частям (`sdf_pairs_parts.comp`), за ТАКТ.
+/// `entered` — пар вошло, `write` — прошло в контакт, ступени — сколько срезала
+/// каждая. Баланс `entered == write + body+planes+exact+empty`; `lost` — только
+/// под `VF_PLANES_LOST=1` и в норме 0.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PairFunnel {
+    pub entered: u32,
+    pub body: u32,
+    pub part_in: u32,
+    pub planes: u32,
+    pub exact: u32,
+    pub empty: u32,
+    pub write: u32,
+    pub lost: u32,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SdfPairHist {
     pub enabled: bool,
@@ -1244,6 +1269,15 @@ fn fmt_nodes(n: u32) -> String {
 pub const PARTS_PER_BODY: usize = crate::convex::MAX_PARTS;
 /// Слов на запись части в таблице: 4 vec4 = габарит, счётчик, центроид, метки.
 pub const PART_WORDS: usize = 16;
+/// Плоскостей на часть (12 вершин + 30 середин рёбер икосферы).
+pub const PART_PLANES: usize = crate::part_planes::PLANES_PER_PART;
+/// Вершин многогранника части (потолок Эйлера для 42 граней: V ≤ 2F−4 = 80).
+pub const PART_VERTS: usize = 80;
+/// vec4 на часть в буфере `part_planes`: [0] — число вершин, [1..=42] —
+/// плоскости, [43..=122] — вершины. Опора пары считается ПО ВЕРШИНАМ (это
+/// точная опора пересечения полупространств), плоскости нужны для отсева и
+/// отрисовки рёбер.
+pub const PART_SLOT_VEC4: usize = 1 + PART_PLANES + PART_VERTS;
 /// Вершин меша на тело в буферах рендера (совпадает с MAX_VERTS в
 /// marching_tets.comp). Вершины не делятся между треугольниками, поэтому
 /// потолок держим с запасом: у плиты на шаге 0.035 — ~24 тыс.
@@ -1952,6 +1986,9 @@ pub struct GpuSim {
     /// прошлый такт закрыт, а `clear` нового ещё не отправлен.
     hist_snap: Option<SdfPairHist>,
     pair_sum_snap: u32,
+    /// СНИМОК воронки на тот же момент, что `hist_snap`: иначе слова читаются
+    /// из разных тактов и баланс «вошло = прошло + отсечено» врёт.
+    funnel_snap: Option<PairFunnel>,
 
     /// МАРЖА КОНТАКТА В ШАГАХ УЗЛА (`VF_MARG_STEPS`, дефолт 3). Уходит в
     /// push-константу `prm2.x` и читается ОБОИМИ проходами: перебором
@@ -2067,6 +2104,14 @@ pub struct GpuSim {
     /// поля; читается широким проходом пар и контактом. Хост её только
     /// обнуляет (счётчик частей = 0 при заливке нового поля).
     part_tab: *mut c_void,
+    /// ОПОРНЫЕ ПЛОСКОСТИ ЧАСТЕЙ: 42 `vec4` на часть, строка
+    /// `(слот · PARTS_PER_BODY + часть) · PLANES_PER_PART`. Пишет `convex.comp`
+    /// (режим PLANES) при запекании поля; читает широкий проход пар и слой
+    /// многогранников дебаггера. Host-visible — как `part_tab`: атомиков нет.
+    part_planes: *mut c_void,
+    /// Нарушение многогранника по части (режимы VIOL/SHIFT `convex.comp`):
+    /// одно uint-слово на часть, `slot*PARTS_PER_BODY+part`. Хост не читает.
+    part_dg: *mut c_void,
     /// Число частей на слот (0 — разложения нет, тело = одна часть).
     part_cnt: *mut c_void,
     /// Рабочие буферы разложения ОДНОГО тела при запекании (чтобы не
@@ -2079,6 +2124,13 @@ pub struct GpuSim {
     /// Контакты по ПАРАМ ЧАСТЕЙ (по умолчанию). `VF_CONTACT_PARTS=0` — старый
     /// путь по телам: тот же шейдер контакта, но пары строит `sdf_pairs`.
     pub sdf_parts: bool,
+    /// ОТСЕВ ПО ОПОРЕ ПЛОСКОСТЕЙ (`sdf_pairs_parts`). `VF_PLANES=0` — прежний
+    /// отсев описанными сферами (A/B на одном бинаре).
+    pub planes_on: bool,
+    /// ПРОВЕРКА ПОТЕРЬ (`VF_PLANES_LOST=1`): срезанную опорой пару всё равно
+    /// прогоняем через `pair_has_nodes`; узлы есть → SDF_PAIR_LOST. Медленно,
+    /// только для приёмки.
+    pub plane_lost_check: bool,
     /// `sdf_contact` запускается ИНДИРЕКТНО по реальному числу пар из
     /// счётчика (`sdf_contact_cmd` + `vkCmdDispatchIndirect`). `VF_INDIRECT=0`
     /// — фолбэк на прямой диспатч по n·(n−1)/2 групп: откат без отката кода,
@@ -2547,6 +2599,7 @@ impl GpuSim {
         let blocks_data = read(self.sdf_blocks, old_sdf * SDF_BLOCK_STRIDE * 4);
         let part_words = old_cap * PARTS_PER_BODY * PART_WORDS * 4;
         let part_tab_data = read(self.part_tab, part_words);
+        let part_planes_data = read(self.part_planes, old_cap * PARTS_PER_BODY * PART_SLOT_VEC4 * 16);
         let part_cnt_data = read(self.part_cnt, old_cap * 4);
 
         let removed = std::cell::Cell::new(0u64);
@@ -2600,6 +2653,8 @@ impl GpuSim {
         self.mesh_retired.push(self.sdf_regs);
         free(self.sdf_pairs, sdf_pair_slots_for(old_cap) * 8);
         free(self.part_tab, part_words);
+        free(self.part_planes, old_cap * PARTS_PER_BODY * PART_SLOT_VEC4 * 16);
+        free(self.part_dg, old_cap * PARTS_PER_BODY * 4);
         free(self.part_cnt, old_cap * 4);
         free(self.ccd_claim, (CCD_PAIR_SLOTS + old_cap) * 4);
         free(self.ccd_dbg, CCD_TRACE_WORDS * 4);
@@ -2672,6 +2727,8 @@ impl GpuSim {
         let sdf_regs = mk((1 + new_sdf * 2) * 16, true);
         let sdf_pairs = mk(new_pair_slots * 8, true);
         let part_tab = mk(new_cap * PARTS_PER_BODY * PART_WORDS * 4, true);
+        let part_planes = mk(new_cap * PARTS_PER_BODY * PART_SLOT_VEC4 * 16, true);
+        let part_dg = mk(new_cap * PARTS_PER_BODY * 4, true);
         let part_cnt = mk(new_cap * 4, true);
         let ccd_claim = mk((CCD_PAIR_SLOTS + new_cap) * 4, true);
         let ccd_dbg = mk(CCD_TRACE_WORDS * 4, true);
@@ -2727,6 +2784,7 @@ impl GpuSim {
             wr(sdf_blocks, &blocks_data);
             wr(sdf_regs, &vec![0u8; (1 + new_sdf * 2) * 16]);
             wr(part_tab, &part_tab_data);
+            wr(part_planes, &part_planes_data);
             for b in bank {
                 let zeros = vec![0u8; new_cap * BODY_BYTES];
                 wr(b, &zeros);
@@ -2772,6 +2830,8 @@ impl GpuSim {
         self.sdf_regs = sdf_regs;
         self.sdf_pairs = sdf_pairs;
         self.part_tab = part_tab;
+        self.part_planes = part_planes;
+        self.part_dg = part_dg;
         self.part_cnt = part_cnt;
         self.ccd_claim = ccd_claim;
         self.ccd_dbg = ccd_dbg;
@@ -3152,6 +3212,10 @@ impl GpuSim {
          * это всплывёт в профиле, таблица уезжает в device-local и копируется
          * из staging отдельным проходом (как `sdf_vals`). */
         let part_tab = mk(cap * PARTS_PER_BODY * PART_WORDS * 4, true);
+        /* Плоскости частей: пишет convex.comp (PLANES) при запекании поля.
+         * Host-visible, как part_tab: атомиков нет, объём — 42·16 Б на часть. */
+        let part_planes = mk(cap * PARTS_PER_BODY * PART_SLOT_VEC4 * 16, true);
+        let part_dg = mk(cap * PARTS_PER_BODY * 4, true);
         let part_cnt = mk(cap * 4, true);
         /* Рабочие буферы разложения одного тела: метки — по слову на узел
          * слота, остальное — мелочь. Держим их постоянно, иначе каждый раскол
@@ -3544,6 +3608,7 @@ impl GpuSim {
             pair_hist: matches!(std::env::var("VF_PAIR_HIST").as_deref(), Ok(v) if v != "0"),
             hist_snap: None,
             pair_sum_snap: 0,
+            funnel_snap: None,
             /* Маржа контакта в шагах узла: VF_MARG_STEPS (дефолт 3). Одно
              * значение на оба прохода — см. поле `marg_steps`. */
             marg_steps: marg_steps_of(std::env::var("VF_MARG_STEPS").ok().as_deref()),
@@ -3597,6 +3662,8 @@ impl GpuSim {
             sdf_regs,
             sdf_cmd,
             part_tab,
+            part_planes,
+            part_dg,
             part_cnt,
             pb_part,
             pb_meta,
@@ -3606,6 +3673,8 @@ impl GpuSim {
              * габарита поля и у невыпуклого тела режет перебор. VF_CONTACT_PARTS=0
              * возвращает старый широкий проход по телам для сверки/отката. */
             sdf_parts: !matches!(std::env::var("VF_CONTACT_PARTS").as_deref(), Ok("0")),
+            planes_on: !matches!(std::env::var("VF_PLANES").as_deref(), Ok("0")),
+            plane_lost_check: matches!(std::env::var("VF_PLANES_LOST").as_deref(), Ok("1")),
             /* Индирект по реальному числу пар — по умолчанию. VF_INDIRECT=0
              * возвращает прямой диспатч n(n−1)/2 групп (старое поведение:
              * 89 % групп выходили пустыми). */
@@ -4819,7 +4888,10 @@ impl GpuSim {
          * с перебором контакта. Ни AABB, ни CCD этот путь не читают: раздутие
          * AABB и пад пары — константы тела (0.5·толщины + 3 шага узла), поэтому
          * цена контактов не зависит от скорости. */
-        let push_ab = self.push(h, g_body);
+        let mut push_ab = self.push(h, g_body);
+        /* `prm2.z` этого прохода — режим опоры (см. `sdf_pairs_parts.comp`):
+         * 0 — сферы (A/B), 1 — опора, 2 — опора + проверка потерь. */
+        push_ab.prm2[2] = if !self.planes_on { 0.0 } else if self.plane_lost_check { 2.0 } else { 1.0 };
         /* `lo.w` — длина ПОДШАГА: её читает `sdf_ccd_pairs.comp` (порог пары и
          * коридор считаются по подшагу). В `ccd.comp` это же поле несёт
          * подшаг для порога continuous, а `lo.w` других проходов — порог
@@ -5045,6 +5117,8 @@ impl GpuSim {
                                 /* примитивы статики — для «есть ли узлы» у пары со
                                  * статик-телом (см. `pair_has_nodes`) */
                                 self.static_prims,
+                                /* опорные плоскости частей (binding 8) */
+                                self.part_planes,
                             ]
                         } else {
                             vec![a, self.baabb, self.sdf_pairs, self.sdf_paircnt, self.sdf_desc]
@@ -7786,10 +7860,12 @@ impl GpuSim {
         if !self.perf_on() {
             self.hist_snap = None;
             self.pair_sum_snap = 0;
+            self.funnel_snap = None;
             return;
         }
         self.hist_snap = Some(self.sdf_pair_hist());
         self.pair_sum_snap = self.read_sdf_pair_sum();
+        self.funnel_snap = Some(self.pair_funnel());
     }
 
     /// Пока гистограмма выключена (`VF_PAIR_HIST` не задан), доля 90 % и узлы
@@ -7811,11 +7887,12 @@ impl GpuSim {
         } else {
             String::new()
         };
+        let funnel = self.funnel_line();
         if !h.enabled || h.pairs == 0 {
-            return format!("[pairs] {pairs} · 90% -- · nodes --/-- · contact {contact:.1} ms{cut}");
+            return format!("[pairs] {pairs} · 90% -- · nodes --/-- · contact {contact:.1} ms{cut}{funnel}");
         }
         format!(
-            "[pairs] {pairs} · 90% in {} ({:.1}%) · nodes {}/med {} · vis {} · blk {:.0}% · contact {:.1} ms{cut}",
+            "[pairs] {pairs} · 90% in {} ({:.1}%) · nodes {}/med {} · vis {} · blk {:.0}% · contact {:.1} ms{cut}{funnel}",
             h.pairs_top90,
             h.share_top90,
             fmt_nodes(h.max_nodes),
@@ -7823,6 +7900,67 @@ impl GpuSim {
             fmt_nodes(h.visited),
             100.0 * h.blocks_skip as f64 / h.blocks.max(1) as f64,
             contact,
+        )
+    }
+
+    /// ВОРОНКА ШИРОКОЙ ФАЗЫ по частям: сколько пар вошло и сколько срезала
+    /// каждая ступень (за ТАКТ — счётчики копятся по подшагам).
+    pub fn pair_funnel(&self) -> PairFunnel {
+        /* Читаем одним куском от `SDF_PAIR_EMPTY` (41) до `SDF_PAIR_LOST` (53):
+         * `EMPTY` живёт раньше новых слотов, отдельным чтением не хочется. */
+        const BASE: usize = 41;
+        let mut w = [0u32; SDF_PAIR_IN_PART - BASE + 1];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_paircnt,
+                    BASE * 4,
+                    w.as_mut_ptr() as *mut c_void,
+                    w.len() * 4,
+                ),
+                "read_pair_funnel",
+            );
+        }
+        if std::env::var_os("VF_FUNNEL_RAW").is_some() {
+            eprintln!("[funnel-raw] 41..53 = {:?}", w);
+        }
+        PairFunnel {
+            entered: w[SDF_PAIR_IN - BASE],
+            body: w[SDF_PAIR_BODYCUT - BASE],
+            part_in: w[SDF_PAIR_IN_PART - BASE],
+            planes: w[SDF_PAIR_PLANECUT - BASE],
+            exact: w[SDF_PAIR_EXACT - BASE],
+            empty: w[SDF_PAIR_EMPTY - BASE],
+            write: w[SDF_PAIR_WRITE - BASE],
+            lost: w[SDF_PAIR_LOST - BASE],
+        }
+    }
+
+    /// Строка воронки для `[pairs]`/HUD: `aabb → body → planes → exact →
+    /// contact · cut N · LOST L`. Если `вошло != прошло + отсечено` —
+    /// `MISMATCH` (счётчики разъехались, а значит воронка врёт).
+    pub fn funnel_line(&self) -> String {
+        if !self.sdf_parts {
+            return String::new();
+        }
+        let f = self.funnel_snap.unwrap_or_else(|| self.pair_funnel());
+        /* Баланс — НА УРОВНЕ ПАР ЧАСТЕЙ (IN тела считает пары ТЕЛ, а WRITE —
+         * пары ЧАСТЕЙ: у тела k частей их k·k'). */
+        let cut = f.planes + f.exact + f.empty;
+        let body = f.entered.saturating_sub(f.body);
+        let parts = f.part_in;
+        let planes = parts.saturating_sub(f.planes);
+        let exact = planes.saturating_sub(f.exact);
+        let contact = f.write;
+        let mism = if parts != contact + cut {
+            format!(" · MISMATCH parts {} != pass {}+cut {}", parts, contact, cut)
+        } else {
+            String::new()
+        };
+        format!(
+            " · funnel aabb {} → body {} (cut {}) → parts {} → planes {} → exact {} → contact {} · cut {} · LOST {}{mism}",
+            f.entered, body, f.body, parts, planes, exact, contact, cut, f.lost
         )
     }
 
@@ -8110,6 +8248,90 @@ impl GpuSim {
         }
     }
 
+    /// ПОСЧИТАТЬ ВЕРШИНЫ МНОГОГРАННИКОВ частей слота из плоскостей, которые
+    /// только что положил `convex.comp` (режим PLANES).
+    ///
+    /// Зачем не в шейдере: вершина — пересечение ТРЁХ плоскостей с проверкой по
+    /// всем 42; перебор 42³/6 = 11 480 троек с дедупом на GPU стоил бы либо
+    /// атомарной записи без дедупа (и переполнения), либо второго прохода.
+    /// Запекание поля — НЕ горячий путь (спавн/раскол), хост здесь посредник:
+    /// он читает 42 vec4 на часть (host-visible, как `part_tab`) и кладёт
+    /// вершины рядом. Широкий проход пары читает готовые вершины (не более 80).
+    fn fill_part_vertices(&mut self, slots: &[usize]) {
+        for &slot in slots {
+            if slot >= self.cap {
+                continue;
+            }
+            let mut cnt = [0u32; 1];
+            unsafe {
+                check_status(
+                    vf_buffer_read(self.ctx, self.part_cnt, slot * 4, cnt.as_mut_ptr() as *mut c_void, 4),
+                    "fill_part_vertices: cnt",
+                );
+            }
+            let k = (cnt[0] as usize).min(PARTS_PER_BODY);
+            if k == 0 {
+                continue;
+            }
+            let off = slot * PARTS_PER_BODY * PART_SLOT_VEC4 * 16;
+            let words = k * PART_SLOT_VEC4 * 4;
+            let mut buf = vec![0f32; words];
+            unsafe {
+                check_status(
+                    vf_buffer_read(
+                        self.ctx,
+                        self.part_planes,
+                        off,
+                        buf.as_mut_ptr() as *mut c_void,
+                        words * 4,
+                    ),
+                    "fill_part_vertices: planes",
+                );
+            }
+            let mut over = 0;
+            for p in 0..k {
+                let base = p * PART_SLOT_VEC4 * 4;
+                let mut pl = [[0f32; 4]; PART_PLANES];
+                for q in 0..PART_PLANES {
+                    let o = base + (1 + q) * 4;
+                    pl[q] = [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]];
+                }
+                let verts = crate::part_planes::polytope_vertices(&pl);
+                buf[base] = verts.len() as f32;
+                if verts.len() <= PART_VERTS {
+                    for (j, v) in verts.iter().enumerate() {
+                        let o = base + (1 + PART_PLANES + j) * 4;
+                        buf[o] = v[0];
+                        buf[o + 1] = v[1];
+                        buf[o + 2] = v[2];
+                        buf[o + 3] = 0.0;
+                    }
+                } else {
+                    /* Не влезло — НЕ режем вершины (потеря вершины = занижённая
+                     * опора = потерянный контакт): часть остаётся без опоры,
+                     * пара считается по сфере. */
+                    buf[base] = 0.0;
+                    over += 1;
+                }
+            }
+            unsafe {
+                check_status(
+                    vf_buffer_write(
+                        self.ctx,
+                        self.part_planes,
+                        off,
+                        buf.as_ptr() as *const c_void,
+                        words * 4,
+                    ),
+                    "fill_part_vertices: write",
+                );
+            }
+            if over > 0 && std::env::var("VF_PLANES_CHECK").is_ok() {
+                eprintln!("[planes] слот {slot}: {over} частей с > {PART_VERTS} вершин — опора по сфере");
+            }
+        }
+    }
+
     /// ВЫПУКЛОЕ РАЗЛОЖЕНИЕ полей НА УСТРОЙСТВЕ с публикацией в таблицу частей.
     ///
     /// Зовётся на ЗАЛИВКУ поля (спавн, раскол, сброс), а не в такте: цена — как
@@ -8131,9 +8353,9 @@ impl GpuSim {
         if !self.sdf_collide || !self.sdf_parts {
             return;
         }
-        /* 27 диспатчей на слот: CLEAR, INIT, BUILD_LIST, 4 раунда по 5,
-         * финальный замер из 2 и публикация из 2. */
-        const MODES_PER_SLOT: usize = 27;
+        /* 30 диспатчей на слот: CLEAR, INIT, BUILD_LIST, 4 раунда по 5,
+         * финальный замер из 2, публикация из 2, плоскости и их сдвиг (3). */
+        const MODES_PER_SLOT: usize = 30;
         /* Слоты в одной пачке: submit обязан остаться короче `VF_PERF_MAX`
          * (2048 диспатчей), иначе сбор стадий выключится на весь контекст. */
         const BAKE_CHUNK: usize = 24;
@@ -8142,13 +8364,16 @@ impl GpuSim {
         /* Ёмкость РЕЗЕРВИРУЕТСЯ: `VfDispatch` держит сырые указатели на push и
          * на окна, и рост вектора посреди пачки сделал бы их висячими. */
         let mut pushes: Vec<ConvexPush> = Vec::with_capacity(cap);
-        let mut offs_all: Vec<[u64; 8]> = Vec::with_capacity(cap);
-        let mut lens_all: Vec<[u64; 8]> = Vec::with_capacity(cap);
+        let mut offs_all: Vec<[u64; 10]> = Vec::with_capacity(cap);
+        let mut lens_all: Vec<[u64; 10]> = Vec::with_capacity(cap);
         let mut ds: Vec<VfDispatch> = Vec::with_capacity(cap);
         let mut seq: Vec<(u32, u32)> = Vec::with_capacity(MODES_PER_SLOT);
         let mut done = 0u32;
+        /* Слоты текущей пачки: после `vf_run` для них считаются вершины
+         * многогранников (плоскости уже на устройстве, буфер host-visible). */
+        let mut chunk_slots: Vec<usize> = Vec::with_capacity(BAKE_CHUNK);
         let pipe = self.pipes[P_CONVEX];
-        let mut bufs: [*mut c_void; 8] = [
+        let mut bufs: [*mut c_void; 10] = [
             self.sdf_vals,
             self.pb_part,
             self.pb_meta,
@@ -8159,6 +8384,10 @@ impl GpuSim {
             self.pb_list,
             self.part_tab,
             self.part_cnt,
+            /* Опорные плоскости частей (binding 8, режим PLANES). */
+            self.part_planes,
+            /* Нарушение многогранника (binding 9, режимы VIOL/SHIFT). */
+            self.part_dg,
         ];
         let maxp = PARTS_PER_BODY as u32;
         for (slot, item) in items.iter().enumerate().take(self.cap) {
@@ -8177,8 +8406,8 @@ impl GpuSim {
             let grid = [f.dims[0] as u32, f.dims[1] as u32, f.dims[2] as u32, n as u32];
             let lo_bits = [f.lo[0] as u32, f.lo[1] as u32, f.lo[2] as u32, slot as u32];
             let stride = crate::convex::sample_stride(n) as u32;
-            let mut ofs = [0u64; 8];
-            let mut len = [0u64; 8];
+            let mut ofs = [0u64; 10];
+            let mut len = [0u64; 10];
             /* ОКНО на поле этого слота в пуле значений: шейдер индексирует от
              * начала окна, как если бы поле было своим буфером. Смещение кратно
              * 2048 байтам (слот · 65024 слов), то есть подходит под любое
@@ -8207,6 +8436,9 @@ impl GpuSim {
             seq.push((2u32, n as u32));
             seq.push((12u32, 1)); /* PUBLISH_COUNT: число частей по слоту */
             seq.push((11u32, maxp)); /* PUBLISH: строки частей */
+            seq.push((13u32, maxp)); /* PLANES: 42 опорные плоскости части */
+            seq.push((14u32, n as u32)); /* VIOL: максимум нарушения по части */
+            seq.push((15u32, maxp)); /* SHIFT: плоскости наружу на нарушение */
             for &(mode, elems) in seq.iter() {
                 pushes.push(ConvexPush {
                     grid,
@@ -8224,8 +8456,8 @@ impl GpuSim {
                     push_bytes: std::mem::size_of::<ConvexPush>() as u32,
                     groups: [elems.div_ceil(64).max(1), 1, 1],
                     stage: P_CONVEX as u32,
-                    buf_off: &offs_all[k] as *const [u64; 8] as *const u64,
-                    buf_range: &lens_all[k] as *const [u64; 8] as *const u64,
+                    buf_off: &offs_all[k] as *const [u64; 10] as *const u64,
+                    buf_range: &lens_all[k] as *const [u64; 10] as *const u64,
                     /* Окна дескриптора + прямой диспатч. */
                     indirect: std::ptr::null_mut(),
                     indirect_off: 0,
@@ -8233,10 +8465,15 @@ impl GpuSim {
             }
             self.parts_stamp[slot] = stamp;
             done += 1;
+            chunk_slots.push(slot);
             if done as usize % BAKE_CHUNK == 0 {
                 unsafe {
                     check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "bake_parts");
                 }
+                /* Плоскости частей уже записаны: считаем вершины (опора пары
+                 * идёт по НИМ, а не по формуле плоскостей — см. `part_support`). */
+                self.fill_part_vertices(&chunk_slots);
+                chunk_slots.clear();
                 /* Указатели больше не нужны: `vf_run` ждёт fence. */
                 ds.clear();
                 pushes.clear();
@@ -8248,6 +8485,8 @@ impl GpuSim {
             unsafe {
                 check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "bake_parts");
             }
+            self.fill_part_vertices(&chunk_slots);
+            chunk_slots.clear();
         }
         self.parts_built = done;
         self.last_parts_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -9785,6 +10024,8 @@ impl Drop for GpuSim {
                  * валидация считает утечку при vkDestroyDevice
                  * (VUID-vkDestroyDevice-device-05137 — 7 буферов и их память). */
                 self.part_tab,
+                self.part_planes,
+                self.part_dg,
                 self.part_cnt,
                 self.pb_part,
                 self.pb_meta,
@@ -10449,7 +10690,11 @@ impl GpuSim {
          * таблицу тел, это разовое разложение одного поля для сверки. */
         let bptab = mk(PARTS_PER_BODY * PART_WORDS * 4, false);
         let bpcount = mk(4, true);
-        let mut bufs = [bval, bpart, bmeta, bglob, bstage, blist, bptab, bpcount];
+        /* Плоскости здесь не считаются (режим PLANES в этот прогон не входит),
+         * но binding 8/9 обязаны быть связаны — даём минимальные буферы. */
+        let bplanes = mk(16, false);
+        let bpdg = mk(4, false);
+        let mut bufs = [bval, bpart, bmeta, bglob, bstage, blist, bptab, bpcount, bplanes, bpdg];
         let grid = [nx as u32, ny as u32, nz as u32, n as u32];
         let lo_bits = [f.lo[0] as u32, f.lo[1] as u32, f.lo[2] as u32, 0u32];
         let stride = crate::convex::sample_stride(n) as u32;

@@ -15,6 +15,7 @@ pub mod capacity;
 pub mod ccd;
 pub mod field;
 pub mod convex;
+pub mod part_planes;
 pub mod parts;
 pub mod perf;
 pub mod sdf_contact;

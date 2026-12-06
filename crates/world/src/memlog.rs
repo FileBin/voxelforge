@@ -22,8 +22,8 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
 use crate::sim::{
-    BODY_BYTES, CAP, MESH_SLOT_IDX, MESH_SLOT_VERTS, PART_WORDS, PARTS_PER_BODY, SDF_STRIDE,
-    STATIC_CH,
+    BODY_BYTES, CAP, MESH_SLOT_IDX, MESH_SLOT_VERTS, PART_SLOT_VEC4, PART_WORDS, PARTS_PER_BODY,
+    SDF_STRIDE, STATIC_CH,
 };
 
 /// Рабочая группа свёрток (`WG` в `sim.rs`). Копия, а не ссылка: `WG` там
@@ -190,6 +190,7 @@ pub fn freed_for_cap(cap: usize, sdf: usize) -> u64 {
         + s * SDF_STRIDE as u64 * 4
         + pair_slots(c) * 8
         + c * PARTS_PER_BODY as u64 * PART_WORDS as u64 * 4
+        + c * PARTS_PER_BODY as u64 * PART_SLOT_VEC4 as u64 * 16
         + c * 4
         + (crate::sim::CCD_PAIR_SLOTS as u64 + c) * 4
         + c * 32
@@ -216,6 +217,7 @@ pub fn alloc_for_cap(cap: usize) -> u64 {
         + sdf * SDF_STRIDE as u64 * 4
         + pair_slots(c) * 8
         + c * PARTS_PER_BODY as u64 * PART_WORDS as u64 * 4
+        + c * PARTS_PER_BODY as u64 * PART_SLOT_VEC4 as u64 * 16
         + c * 4
         + (crate::sim::CCD_PAIR_SLOTS as u64 + c) * 4
         + 2 * c * BODY_BYTES as u64

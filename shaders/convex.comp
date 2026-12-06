@@ -52,6 +52,15 @@ layout(std430, binding = 6) buffer PartsT { vec4 ptab[]; };
 /* Число частей тела по слоту: 0 — разложения нет, тело считается ОДНОЙ
  * частью во весь свой габарит (см. `sdf_pairs_parts.comp`). */
 layout(std430, binding = 7) buffer PartCnt { uint pcnt[]; };
+/* ОПОРНЫЕ ПЛОСКОСТИ ЧАСТЕЙ (режим PLANES, 13): 42 vec4 на часть,
+ * строка (слот * MAX_PARTS + часть) * PLANES_PER_PART. Плоскость — `n·x ≤ d`,
+ * в АБСОЛЮТНЫХ индексах узлов поля. Читает широкий проход пар
+ * (`sdf_pairs_parts.comp`) и дебаггера слой многогранников. */
+layout(std430, binding = 8) buffer Planes { vec4 planes[]; };
+/* НАРУШЕНИЕ МНОГОГРАННИКА по части (режимы VIOL/SHIFT): максимум
+ * `n_k·x − d_k` по ВСЕМ занятым узлам части, в упорядоченном uint
+ * (см. `f2o`/`o2f`). Одно слово на часть: slot*MAX_PARTS + часть. */
+layout(std430, binding = 9) buffer PartDg { uint part_dg[]; };
 
 layout(push_constant) uniform PC {
     uvec4 grid;    // nx, ny, nz, всего узлов
@@ -84,6 +93,40 @@ const float SURFACE_BAND = 1.5;
 /* Сколько поверхностных узлов обязано попасть в выборку части: меньше —
  * статистики нет, часть дробится по одной ступеньке сетки (см. `convex::MIN_SURF`). */
 const uint MIN_SURF = 8u;
+/* Плоскостей на часть: 12 вершин икосаэдра + 30 середин рёбер. Совпадает с
+ * `part_planes::PLANES_PER_PART` (проверяет `shader_caps_match_sim`). */
+const uint PLANES_PER_PART = 42u;
+const uint PART_VERTS = 80u;
+/* vec4 на часть: [0] — число вершин, [1..=42] — плоскости, [43..] — вершины. */
+const uint PART_SLOT_VEC4 = 1u + PLANES_PER_PART + PART_VERTS;
+
+/* 42 направления икосферы. Вершины — те же, что в `part_planes::ICO_VERTS`. */
+const vec3 ICO_V[12] = vec3[12](
+    vec3(0.0, -0.5257311, -0.8506508),
+    vec3(-0.5257311, -0.8506508, 0.0),
+    vec3(-0.8506508, 0.0, -0.5257311),
+    vec3(0.0, -0.5257311, 0.8506508),
+    vec3(-0.5257311, 0.8506508, 0.0),
+    vec3(0.8506508, 0.0, -0.5257311),
+    vec3(0.0, 0.5257311, -0.8506508),
+    vec3(0.5257311, -0.8506508, 0.0),
+    vec3(-0.8506508, 0.0, 0.5257311),
+    vec3(0.0, 0.5257311, 0.8506508),
+    vec3(0.5257311, 0.8506508, 0.0),
+    vec3(0.8506508, 0.0, 0.5257311));
+const ivec2 ICO_E[30] = ivec2[30](
+    ivec2(0, 1), ivec2(0, 2), ivec2(0, 5), ivec2(0, 6), ivec2(0, 7),
+    ivec2(1, 2), ivec2(1, 3), ivec2(1, 7), ivec2(1, 8), ivec2(2, 4),
+    ivec2(2, 6), ivec2(2, 8), ivec2(3, 7), ivec2(3, 8), ivec2(3, 9),
+    ivec2(3, 11), ivec2(4, 6), ivec2(4, 8), ivec2(4, 9), ivec2(4, 10),
+    ivec2(5, 6), ivec2(5, 7), ivec2(5, 10), ivec2(5, 11), ivec2(6, 10),
+    ivec2(7, 11), ivec2(8, 9), ivec2(9, 10), ivec2(9, 11), ivec2(10, 11));
+
+vec3 ico_dir(uint k) {
+    if (k < 12u) return ICO_V[k];
+    ivec2 e = ICO_E[k - 12u];
+    return normalize(ICO_V[e.x] + ICO_V[e.y]);
+}
 
 uint nx() { return pc.grid.x; }
 uint ny() { return pc.grid.y; }
@@ -103,6 +146,36 @@ float at3(int x, int y, int z) {
     y = clamp(y, 0, b);
     z = clamp(z, 0, c);
     return val[(uint(z) * ny() + uint(y)) * nx() + uint(x)];
+}
+
+/* Узел по ЛОКАЛЬНЫМ индексам с зажимом — для метки части. */
+uint idx3(int x, int y, int z) {
+    int a = clamp(x, 0, int(nx()) - 1);
+    int b = clamp(y, 0, int(ny()) - 1);
+    int c = clamp(z, 0, int(nz()) - 1);
+    return (uint(c) * ny() + uint(b)) * nx() + uint(a);
+}
+
+/* Нормаль поля в точке — центральные разности по узлам (как в MEAS_DEF). */
+vec3 grad_node(vec3 p) {
+    ivec3 q = ivec3(round(p));
+    vec3 g = vec3(
+        at3(q.x + 1, q.y, q.z) - at3(q.x - 1, q.y, q.z),
+        at3(q.x, q.y + 1, q.z) - at3(q.x, q.y - 1, q.z),
+        at3(q.x, q.y, q.z + 1) - at3(q.x, q.y, q.z - 1));
+    float l = length(g);
+    return l > 1e-6 ? g / l : vec3(0.0);
+}
+
+/* ПЕРЕВОД float ↔ упорядоченный uint для atomicMax по знаковым числам:
+ * у float биты монотонны только внутри одного знака. */
+uint f2o(float f) {
+    uint u = floatBitsToUint(f);
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+float o2f(uint o) {
+    if (o == 0u) return 0.0;
+    return (o & 0x80000000u) != 0u ? uintBitsToFloat(o & 0x7FFFFFFFu) : uintBitsToFloat(~o);
 }
 
 void main() {
@@ -394,6 +467,156 @@ void main() {
         ptab[base + 1u] = vec4(bh, float(cnt));
         ptab[base + 2u] = vec4(ctr, 0.0);
         ptab[base + 3u] = vec4(float(slot), float(gid), 0.0, 0.0);
+        return;
+    }
+
+    if (mode == 13u) {
+        /* PLANES: 42 ОПОРНЫЕ ПЛОСКОСТИ части. Луч из центроида по 42
+         * направлениям икосферы до изоповерхности; в точке выхода — нормаль
+         * поля, плоскость `n·x ≤ d`, `d = n·p`. Если луч вышел из ЧАСТИ, а
+         * поле ещё отрицательно (грань разреза), нормаль — ось разреза: разрезы
+         * разложения аксиальны, и грань лежит на габарите части. Плоскости —
+         * в АБСОЛЮТНЫХ индексах узлов (как габариты в `part_tab`). */
+        if (gid >= MAX_PARTS) {
+            return;
+        }
+        uint slot = pc.lo_slot.w;
+        uint base = (slot * MAX_PARTS + gid) * PART_SLOT_VEC4 + 1u;
+        part_dg[slot * MAX_PARTS + gid] = 0u;
+        uint cnt = meta[midx(gid, M_COUNT)];
+        for (uint k = 0u; k < PLANES_PER_PART; ++k) {
+            planes[base + k] = vec4(0.0, 0.0, 0.0, 1e30);
+        }
+        if (cnt == 0u) {
+            return;
+        }
+        vec3 c = vec3(float(meta[midx(gid, M_SUM + 0u)]),
+                      float(meta[midx(gid, M_SUM + 1u)]),
+                      float(meta[midx(gid, M_SUM + 2u)])) / float(cnt);
+        float cv = at3(int(round(c.x)), int(round(c.y)), int(round(c.z)));
+        /* Центр вне части (тонкая дуга): плоскостей нет, опора не ограничена. */
+        if (cv >= 0.0) {
+            return;
+        }
+        vec3 lo_i = vec3(float(int(pc.lo_slot.x)), float(int(pc.lo_slot.y)),
+                         float(int(pc.lo_slot.z)));
+        vec3 blo = vec3(float(meta[midx(gid, M_LO + 0u)]), float(meta[midx(gid, M_LO + 1u)]),
+                        float(meta[midx(gid, M_LO + 2u)]));
+        vec3 bhi = vec3(float(meta[midx(gid, M_HI + 0u)]), float(meta[midx(gid, M_HI + 1u)]),
+                        float(meta[midx(gid, M_HI + 2u)]));
+        float max_ext = max(bhi.x - blo.x, max(bhi.y - blo.y, bhi.z - blo.z)) + 1.0;
+        float max_t = 3.0 * max_ext + 4.0;
+        vec3 dimsf = vec3(float(nx() - 1u), float(ny() - 1u), float(nz() - 1u));
+        for (uint k = 0u; k < PLANES_PER_PART; ++k) {
+            vec3 u = ico_dir(k);
+            float t = 0.0;
+            vec3 prev = c;
+            float pv = cv;
+            for (int it = 0; it < 256; ++it) {
+                t += max(-pv * 0.8, 0.5);
+                if (t > max_t) {
+                    break;
+                }
+                vec3 cur = c + u * t;
+                if (any(lessThan(cur, vec3(0.0))) || any(greaterThan(cur, dimsf))) {
+                    break;
+                }
+                ivec3 q = ivec3(round(cur));
+                float v = at3(q.x, q.y, q.z);
+                if (v >= 0.0) {
+                    /* Пересечение нуля между prev и cur. */
+                    float den = pv - v;
+                    float fr = den > 1e-6 ? clamp(pv / den, 0.0, 1.0) : 0.0;
+                    vec3 pt = mix(prev, cur, fr);
+                    vec3 n = grad_node(pt);
+                    if (length(n) < 0.5) {
+                        break;
+                    }
+                    float d = dot(n, pt + lo_i);
+                    planes[base + k] = vec4(n, d);
+                    break;
+                }
+                if (part[idx3(q.x, q.y, q.z)] != gid) {
+                    /* Грань разреза: ось — та, по которой точка дальше всего
+                     * от габарита части; плоскость по габариту содержит часть. */
+                    vec3 pt = 0.5 * (prev + cur);
+                    int axis = 0;
+                    float best = -1e30;
+                    float sg = 1.0;
+                    for (int a = 0; a < 3; ++a) {
+                        float up = pt[a] - (bhi[a] + 0.5);
+                        float dn = (blo[a] - 0.5) - pt[a];
+                        float dm = max(up, dn);
+                        if (dm > best) {
+                            best = dm;
+                            axis = a;
+                            sg = up >= dn ? 1.0 : -1.0;
+                        }
+                    }
+                    float bb = sg > 0.0
+                        ? (bhi[axis] + 0.5 + lo_i[axis])
+                        : -(blo[axis] - 0.5 + lo_i[axis]);
+                    vec3 n = vec3(0.0);
+                    n[axis] = sg;
+                    planes[base + k] = vec4(n, bb);
+                    break;
+                }
+                prev = cur;
+                pv = v;
+            }
+        }
+        return;
+    }
+
+    if (mode == 14u) {
+        /* VIOL: максимум нарушения `n_k·x − d_k` по занятым узлам части.
+         * Максимум линейной функции достигается на границе, поэтому узлы вне
+         * SURFACE_BAND не нужны — но берём ВСЕ занятые: так содержатся и
+         * внутренние узлы. Одно слово на часть (atomicMax). */
+        if (gid >= total()) {
+            return;
+        }
+        if (val[gid] >= 0.0) {
+            return;
+        }
+        uint p = part[gid];
+        if (p == EMPTY || p >= MAX_PARTS) {
+            return;
+        }
+        uint slot = pc.lo_slot.w;
+        vec3 lo_i = vec3(float(int(pc.lo_slot.x)), float(int(pc.lo_slot.y)),
+                         float(int(pc.lo_slot.z)));
+        vec3 xa = vec3(float(x), float(y), float(z)) + lo_i;
+        uint base = (slot * MAX_PARTS + p) * PART_SLOT_VEC4 + 1u;
+        float worst = -1e30;
+        for (uint k = 0u; k < PLANES_PER_PART; ++k) {
+            vec4 pl = planes[base + k];
+            worst = max(worst, dot(pl.xyz, xa) - pl.w);
+        }
+        atomicMax(part_dg[slot * MAX_PARTS + p], f2o(worst));
+        return;
+    }
+
+    if (mode == 15u) {
+        /* SHIFT: касательные плоскости части могут резать её же, если часть
+         * НЕ выпукла (дефект до 5 %). Сдвигаем ВСЕ плоскости наружу на
+         * измеренный максимум нарушения — многогранник становится содержащим
+         * часть по построению, и опора уже не занижает. */
+        if (gid >= MAX_PARTS) {
+            return;
+        }
+        uint slot = pc.lo_slot.w;
+        uint o = part_dg[slot * MAX_PARTS + gid];
+        float v = o2f(o);
+        if (v <= 0.0) {
+            return;
+        }
+        uint base = (slot * MAX_PARTS + gid) * PART_SLOT_VEC4 + 1u;
+        for (uint k = 0u; k < PLANES_PER_PART; ++k) {
+            if (planes[base + k].w < 1e20) {
+                planes[base + k].w += v + 0.05;
+            }
+        }
         return;
     }
 

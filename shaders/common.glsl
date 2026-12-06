@@ -360,9 +360,21 @@ const uint SDF_HIST_SKIP = 45u;
  * режиме в эти слова не пишет никто. */
 const uint SDF_HIST_FALSESKIP = 46u;
 const uint SDF_HIST_FALSEDEF = 47u;
+/* ВОРОНКА ШИРОКОЙ ФАЗЫ ПО ЧАСТЯМ (`sdf_pairs_parts.comp`): сколько пар
+ * ВОШЛО (пересеклись AABB тел, обе не спят, есть поля) и сколько срезала
+ * каждая ступень. Баланс `вошло == прошло + отсечено` проверяет хост и печатает
+ * MISMATCH, если не сходится. */
+const uint SDF_PAIR_IN = 48u;       /* ПАР ТЕЛ вошло (AABB пересеклись) */
+const uint SDF_PAIR_BODYCUT = 49u;  /* срезала грубая ступень по телу (опора) */
+const uint SDF_PAIR_PLANECUT = 50u; /* срезала ступень плоскостей ЧАСТИ */
+const uint SDF_PAIR_EXACT = 51u;    /* срезала точная дистанция AABB частей */
+const uint SDF_PAIR_WRITE = 52u;    /* записано пар в буфер (до дропов) */
+const uint SDF_PAIR_LOST = 53u;     /* ПРОВЕРКА: опора срезала пару, чей зазор
+                                     * AABB ≤ пада (её оставил бы точный тест). */
+const uint SDF_PAIR_IN_PART = 54u;  /* ПАР ЧАСТЕЙ вошло в перебор */
 
 /* Слов в `sdf_paircnt` (sim::SDF_CNT_WORDS) — с запасом под следующие шаги. */
-const uint SDF_CNT_WORDS = 48u;
+const uint SDF_CNT_WORDS = 64u;
 
 /* ---------- ГАБАРИТ ПОЛЯ: ПОЛУРАЗМЕР И ТОЛЩИНА ----------
  * `sdf_half_of`  — ПОЛУРАЗМЕР габарита поля (максимальный, метры), «свой
