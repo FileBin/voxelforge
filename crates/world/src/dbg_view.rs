@@ -10,7 +10,7 @@
 //! Слои — те же номера, что у `sim::dbg_layer_of` (спека
 //! `docs/plan-physics-debugger.md`): 1 боксы, 2 широкая фаза, 3 пары,
 //! 4 карта минимумов, 5 контакты, 6 импульсы, 7 депенетрация, 8 CCD,
-//! 9 интеграция, 10 сон, 11 ЦМ/отвес (выбранные тела). Слои 2 и 4 рисуют
+//! 9 интеграция, 10 сон, 11 ЦМ/отвес (выбранные тела; без выбора — все живые). Слои 2 и 4 рисуют
 //! только счётчики в HUD: сетка занята внутри GPU, наружу уходят её
 //! гистограммы.
 //!
@@ -41,8 +41,9 @@ pub struct DbgLines {
     /// Центры нарисованных каркасов: тест сверяет, что боксы стоят в РАЗНЫХ местах.
     pub centers: Vec<[f32; 3]>,
     pub hud: String,
-    /// Числа слоя 11 (ЦМ/отвес) без префикса: та же строка уходит в HUD и в
-    /// консольный `[dbg] com …` — приёмка сверяет числа по логу, не по экрану.
+    /// Числа слоя 11 (ЦМ/отвес) без префикса: строка КОНСОЛИ (`[dbg] com …`),
+    /// по-русски — приёмка сверяет числа по логу, не по экрану. В HUD идёт
+    /// ASCII-вариант (`hud`), потому что шрифт панели 5x7 не знает кириллицы.
     pub com: String,
     /// Линии ЦМ/отвеса (слой 11) — ОТДЕЛЬНАЯ форма. Так кадр рисует их
     /// последними и без теста глубины: маркер обязан быть виден поверх тел и
@@ -88,18 +89,28 @@ struct Bld<'a> {
     arrows: usize,
     points: usize,
     centers: Vec<[f32; 3]>,
+    /// Потолок линий этой сборки: у слоёв 1–10 он общий (`MAX_LINES`), у слоя
+    /// 11 — фактический (форма ЦМ растёт под число тел, а не режет их).
+    cap: usize,
 }
 
 impl<'a> Bld<'a> {
     fn new(pts: &'a mut Vec<f32>, cols: &'a mut Vec<f32>) -> Self {
-        Self { pts, cols, n: 0, boxes: 0, arrows: 0, points: 0, centers: Vec::new() }
+        Self { pts, cols, n: 0, boxes: 0, arrows: 0, points: 0, centers: Vec::new(), cap: MAX_LINES }
+    }
+
+    /// Сборка без общего потолка: слой 11 не обрезается по числу тел.
+    fn unbounded(pts: &'a mut Vec<f32>, cols: &'a mut Vec<f32>) -> Self {
+        let mut b = Self::new(pts, cols);
+        b.cap = usize::MAX;
+        b
     }
 
     /// Одна линия. Переполнение — тихий сброс: форма на стороне окна
     /// обрезала бы те же вершины, а NaN-координаты ушли бы за экран
     /// линиями через полсцены, поэтому нечислам вход закрыт.
     fn line(&mut self, a: [f32; 3], b: [f32; 3], rgb: [f32; 3], alpha: f32) {
-        if self.n >= MAX_LINES {
+        if self.n >= self.cap {
             return;
         }
         if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
@@ -350,9 +361,20 @@ pub const COM_FLOOR_LIFT: f32 = 0.002;
 /// один контакт — это точка, а не пятно, и совпасть с ней надо по-настоящему.
 pub const COM_HULL_TOL: f32 = 0.001;
 
-/// Потолок линий слоя 11: отдельная форма кадра создаётся один раз с этой
-/// ёмкостью. 14 линий на тело + запас: 512 хватает на 36 выбранных тел.
+/// Стартовая ёмкость формы слоя 11 (линий). Список тел НЕ обрезается: кадр
+/// растит форму под факт (`[dbg] com grow`), а это число — первый буфер,
+/// 512 линий = 36 тел, чего хватает на типичную сцену.
 pub const MAX_COM_LINES: usize = 512;
+
+/// Линий на одно тело: крест 3 + отвес 1 + кольцо 8 + крест на полу 2.
+/// Одно число на всех: по нему считается ёмкость формы (тест `COM_PER_BODY`
+/// сверяет ту же раскладку).
+pub const COM_LINES_PER_BODY: usize = 14;
+
+/// Альфа маркера по ВСЕМ телам (`slots.is_empty()`, набор «com only» без
+/// выбора): тонко и тускло — это фон для обзора, а не «выбранное». У выбранных
+/// тел альфа 1 и они читаются поверх.
+pub const COM_ALL_ALPHA: f32 = 0.5;
 
 
 /// Точки контакта ТЕЛА в плоскости XZ (дубли сняты: контакт пишется с обеих
@@ -441,7 +463,28 @@ fn in_hull(hull: &[[f32; 2]], q: [f32; 2], tol: f32) -> bool {
     }
 }
 
-/// Слой 11: ЦМ/отвес по каждому выбранному телу.
+/// Итог слоя 11: две строки одного смысла.
+///
+/// HUD рисуется встроенным шрифтом 5x7 (только ASCII 32..126), поэтому в
+/// панели — `com: all 26` / `com: sel 2`, а в консольный `[dbg] com …` уходит
+/// русская формулировка владельца: `com: все 26` / `com: выбранных 2`.
+struct ComOut {
+    /// Строка панели (ASCII).
+    hud: String,
+    /// Строка лога `[dbg] com …` (UTF-8, кириллица разрешена).
+    log: String,
+    /// Короткая `com→contact …` — HUD набора «контакты» (только с выбором).
+    short: String,
+}
+
+impl ComOut {
+    fn none() -> Self {
+        Self { hud: String::new(), log: String::new(), short: String::new() }
+    }
+}
+
+/// Слой 11: ЦМ/отвес по каждому ВЫБРАННОМУ телу; без выбора — по ВСЕМ живым
+/// телам такта, тонко и полупрозрачно (обзор, а не выбор).
 ///
 /// Возвращает две строки: полную (HUD/лог `[dbg] com …`) и короткую —
 /// `com→contact 75 мм · ВНЕ пятна` — её HUD показывает в наборе «контакты»,
@@ -451,17 +494,36 @@ fn com_layer(
     poses: &[DbgPose],
     contacts: &[crate::dbg::DbgContact],
     slots: &[u32],
-) -> (String, String) {
-    if slots.is_empty() {
-        return (String::new(), String::new());
+) -> ComOut {
+    /* Пустой набор — это «не выбирал», а НЕ «показывать нечего»: в режиме
+     * «com only» без выбора слой раньше молчал, и кадр читался как «ничего не
+     * рисуется». Теперь он ведёт себя ровно как слой контактов: нет выбора —
+     * маркер по ВСЕМ живым телам такта, есть выбор — только по выбранным.
+     *
+     * Список тел НЕ обрезается: ёмкость формы кадр растит под факт
+     * (`[dbg] com grow`), поэтому тела из картины не выпадают.
+     *
+     * Камеры в этом API нет — порядок тел такой, как записан в такте. */
+    let alive = |p: &DbgPose| p.alive && !p.nan && p.pos.iter().all(|v| v.is_finite());
+    let all = slots.is_empty();
+    let targets: Vec<&DbgPose> = if all {
+        poses.iter().filter(|p| alive(p)).collect()
+    } else {
+        slots
+            .iter()
+            .filter_map(|s| pose_by_slot(poses, *s))
+            .filter(|p| alive(p))
+            .collect()
+    };
+    if targets.is_empty() {
+        return ComOut::none();
     }
+    /* Тонко/тускло для «всех» и полноценно для выбранных: пайплайн рисует
+     * 1 px на линию, поэтому «толщина» выражается альфой. */
+    let alpha = if all { COM_ALL_ALPHA } else { 1.0 };
     let mut parts: Vec<String> = Vec::new();
     let mut shorts: Vec<String> = Vec::new();
-    for &slot in slots {
-        let Some(p) = pose_by_slot(poses, slot) else { continue };
-        if !p.alive || p.nan || !p.pos.iter().all(|v| v.is_finite()) {
-            continue;
-        }
+    for p in targets.iter().copied() {
         let c = p.pos;
         /* Крест в ЦМ: три отрезка по 10 см, непрозрачные — виден с любого
          * ракурса и не тонет в цветах контактов (альфа 1 = «толщина» как у
@@ -472,12 +534,12 @@ fn com_layer(
             let mut d = c;
             a[k] -= COM_CROSS;
             d[k] += COM_CROSS;
-            b.line(a, d, COM_COLOR, 1.0);
+            b.line(a, d, COM_COLOR, alpha);
         }
         // Отвес: строго −Y до пола, той же мадженты и той же непрозрачности.
         let h = c[1] - FLOOR_Y;
         if h > 1e-4 {
-            b.line(c, [c[0], FLOOR_Y, c[2]], COM_COLOR, 1.0);
+            b.line(c, [c[0], FLOOR_Y, c[2]], COM_COLOR, alpha);
         }
         /* Метка опоры на полу: кольцо из 8 отрезков (видно, куда смотрит
          * проекция) + крест по X/Z — маленькая «грань» в плоскости пола,
@@ -488,7 +550,7 @@ fn com_layer(
             let ang = i as f32 * std::f32::consts::TAU / 8.0;
             let q = [c[0] + COM_MARK_R * ang.cos(), y, c[2] + COM_MARK_R * ang.sin()];
             if let Some(pr) = prev {
-                b.line(pr, q, COM_COLOR, 1.0);
+                b.line(pr, q, COM_COLOR, alpha);
             }
             prev = Some(q);
         }
@@ -496,16 +558,22 @@ fn com_layer(
             [c[0] - COM_MARK_R, y, c[2]],
             [c[0] + COM_MARK_R, y, c[2]],
             COM_COLOR,
-            1.0,
+            alpha,
         );
         b.line(
             [c[0], y, c[2] - COM_MARK_R],
             [c[0], y, c[2] + COM_MARK_R],
             COM_COLOR,
-            1.0,
+            alpha,
         );
+        /* Числа — только по выбранным: 36 строк по 90 символов в HUD не
+         * влезли бы ни в панель (64 колонки × 6 строк), ни в кадровый
+         * `[dbg] com`; для обзора достаточно счётчика. */
+        if all {
+            continue;
+        }
         // Числа: ближайший контакт этого тела и флаг пятна опоры.
-        let pts = contact_xz(contacts, slot);
+        let pts = contact_xz(contacts, p.slot);
         let proj = [c[0], c[2]];
         let d = pts.iter().map(|q| dist_xz(proj, *q)).fold(f32::INFINITY, f32::min);
         let inside = in_hull(&hull_xz(pts.clone()), proj, COM_HULL_TOL);
@@ -543,10 +611,22 @@ fn com_layer(
             h.max(0.0)
         ));
     }
-    if parts.is_empty() {
-        return (String::new(), String::new());
+    let n = targets.len();
+    /* HUD — ASCII (шрифт 5x7 знает только 32..126: кириллица вышла бы рядом
+     * знаков вопроса), лог — формулировкой владельца. Число тел в обоих. */
+    let (mut hud, mut log) = if all {
+        (format!("com: all {n}"), format!("com: все {n}"))
+    } else {
+        (format!("com: sel {n}"), format!("com: выбранных {n}"))
+    };
+    let tail = parts.join(" ; ");
+    if !tail.is_empty() {
+        hud.push_str(" | ");
+        hud.push_str(&tail);
+        log.push_str(" | ");
+        log.push_str(&tail);
     }
-    (parts.join(" ; "), shorts.join(" ; "))
+    ComOut { hud, log, short: shorts.join(" ; ") }
 }
 
 /// Хвост HUD слоя 11: полная строка, а в наборе «только контакты» — ещё и
@@ -930,27 +1010,28 @@ pub fn draw_tick_sel(t: &TraceTick, layer_set: u32, sel: &[u64]) -> DbgLines {
     // Сон был вызван вне on(10): в наборах «пары»/«контакты» из него
     // текли штыри, и послойный счётчик (`VF_DBG_LAYER`) показывал не слой.
     let n_sleep = if on(10) { sleep_layer(&mut b, &t.poses) } else { 0 };
-    /* Слой 11: ЦМ и отвес — по каждому ВЫБРАННОМУ телу (без выбора пусто:
-     * слой показывает именно выбор, а не все тела). Контакты — из этого же
-     * такта, поэтому `d` совпадает с тем, что рисует слой 5.
+    /* Слой 11: ЦМ и отвес — по каждому ВЫБРАННОМУ телу; БЕЗ выбора — по всем
+     * живым телам такта (тонко и полупрозрачно, `COM_ALL_ALPHA`): пустой набор
+     * значит «не выбирал», а не «показывать нечего», иначе режим «com only»
+     * молчит вместо картинки. Контакты — из этого же такта, поэтому `d`
+     * совпадает с тем, что рисует слой 5.
      *
      * Собирается в СВОЙ буфер: кадр рисует эту форму последней и БЕЗ теста
      * глубины, то есть маркер виден поверх тел и поверх подсветки выбора,
      * которая рисуется после слоёв. */
     let mut com_pts: Vec<f32> = Vec::new();
     let mut com_cols: Vec<f32> = Vec::new();
-    let (com_hud, com_short) = if on(11) {
-        let out;
-        {
-            let mut cb = Bld::new(&mut com_pts, &mut com_cols);
-            out = com_layer(&mut cb, &t.poses, &t.contacts, &sel_slots);
-        }
-        out
+    let com = if on(11) {
+        /* Без общего потолка: список тел не режется, ёмкость формы растит
+         * кадр (`[dbg] com grow`). */
+        let mut cb = Bld::unbounded(&mut com_pts, &mut com_cols);
+        com_layer(&mut cb, &t.poses, &t.contacts, &sel_slots)
     } else {
-        (String::new(), String::new())
+        ComOut::none()
     };
     // В наборе «контакты» хвост HUD несёт и короткую строку ЦМ.
-    let com_hud = com_hud_for(layer_set, com_hud, com_short);
+    let com_hud = com_hud_for(layer_set, com.hud, com.short);
+    let com_log = com.log;
     /* Соседи выбранных — СИНИМ ТИНТОМ МЕША (кадр, `view_mesh.frag`), а не
      * линиями оверлея: здесь боксов у соседей нет вовсе, счётчик `boxes`
      * от выбора не растёт. Выбранные — янтарной рамкой поверх слоёв. */
@@ -984,10 +1065,8 @@ pub fn draw_tick_sel(t: &TraceTick, layer_set: u32, sel: &[u64]) -> DbgLines {
             t.contacts.len()
         ));
     }
-    if com_pts.len() > MAX_COM_LINES * 6 {
-        com_pts.truncate(MAX_COM_LINES * 6);
-        com_cols.truncate(MAX_COM_LINES * 8);
-    }
+    /* Обрезки НЕТ: список тел слоя 11 не режется, форму кадр растит под факт
+     * (`[dbg] com grow`). Иначе при >36 телах пропадали бы целые маркеры. */
     let com_n = com_pts.len() / 6;
     let (n, boxes, arrows, points, centers) = (b.n, b.boxes, b.arrows, b.points, b.centers.clone());
     drop(b);
@@ -1000,7 +1079,7 @@ pub fn draw_tick_sel(t: &TraceTick, layer_set: u32, sel: &[u64]) -> DbgLines {
         points,
         centers,
         hud,
-        com: com_hud,
+        com: com_log,
         com_pts,
         com_cols,
         com_n,
@@ -1139,11 +1218,6 @@ fn merge(into: &mut DbgLines, other: DbgLines) {
     into.com_pts.extend_from_slice(&other.com_pts);
     into.com_cols.extend_from_slice(&other.com_cols);
     into.com_n += other.com_n;
-    if into.com_n > MAX_COM_LINES {
-        into.com_n = MAX_COM_LINES;
-        into.com_pts.truncate(MAX_COM_LINES * 6);
-        into.com_cols.truncate(MAX_COM_LINES * 8);
-    }
 }
 
 /// Показать одну стадию ЗАПИСАННОГО такта: слой снимка + опорные позы
@@ -1250,28 +1324,23 @@ pub fn draw_stage_with_sel(
      * глубины (см. `draw_tick_sel`). */
     let mut com_pts: Vec<f32> = Vec::new();
     let mut com_cols: Vec<f32> = Vec::new();
-    let (com_hud, com_short) = if on(11) {
+    let com = if on(11) {
         let cons: &[crate::dbg::DbgContact] = if s.contacts.is_empty() {
             fallback.map(|t| t.contacts.as_slice()).unwrap_or(&[])
         } else {
             &s.contacts
         };
-        let out;
-        {
-            let mut cb = Bld::new(&mut com_pts, &mut com_cols);
-            out = com_layer(&mut cb, poses, cons, &sel_slots);
-        }
-        out
+        let mut cb = Bld::unbounded(&mut com_pts, &mut com_cols);
+        com_layer(&mut cb, poses, cons, &sel_slots)
     } else {
-        (String::new(), String::new())
+        ComOut::none()
     };
-    let com_hud = com_hud_for(layer_set, com_hud, com_short);
+    let com_hud = com_hud_for(layer_set, com.hud, com.short);
+    let com_log = com.log;
     let (n, boxes, arrows, points, centers) = (b.n, b.boxes, b.arrows, b.points, b.centers.clone());
     drop(b);
-    if com_pts.len() > MAX_COM_LINES * 6 {
-        com_pts.truncate(MAX_COM_LINES * 6);
-        com_cols.truncate(MAX_COM_LINES * 8);
-    }
+    /* Обрезки нет: см. `draw_tick_sel` — список тел не режется, форму растит
+     * кадр. */
     let com_n = com_pts.len() / 6;
     let mut out = DbgLines {
         pts,
@@ -1282,7 +1351,7 @@ pub fn draw_stage_with_sel(
         points,
         centers,
         hud: String::new(),
-        com: com_hud.clone(),
+        com: com_log.clone(),
         com_pts,
         com_cols,
         com_n,
@@ -1295,10 +1364,14 @@ pub fn draw_stage_with_sel(
      * как «дебаггер сломался», а на самом деле шаг просто стоит на служебной
      * стадии или на стадии, которой пары не достались. */
     let mut note = String::new();
-    /* Пустота кадра — это ОБЕ формы: набор «центр масс» даёт линии только в
-     * слое 11, и при `out.n == 0` подставной такт залил бы поверх маркера
-     * чужие слои. */
-    if out.n == 0 && out.com_n == 0 {
+    /* Пустота кадра — это ОБЕ формы: в наборе «только ЦМ» (4 / `VF_DBG_LAYER=11`)
+     * линии есть лишь в слое 11, и подставной такт залил бы поверх маркера
+     * чужие слои. Набор ЦМ поэтому определяется НАБОРОМ, а не числом линий
+     * `com_n`: слой 11 теперь рисует ЦМ и без выбора (все живые тела, тонко),
+     * и проверка `com_n == 0` навсегда выключила бы подстановку последнего
+     * такта для пустой стадии в наборах «всё»/«пары»/«контакты». */
+    let com_only = layer_set == 4 || (layer_set >= 100 && layer_set - 100 == 11);
+    if out.n == 0 && !com_only {
         let what = stage_layer_empty(s, poses).unwrap_or("no data");
         let substitute = match fallback {
             // Свой слой стадии разрешён набором Tab — берём ИМЕННО его.
@@ -1310,12 +1383,20 @@ pub fn draw_stage_with_sel(
             Some(t) => Some(draw_tick_sel(t, layer_set, sel)),
             None => None,
         };
-        if let Some(d) = substitute {
+        if let Some(mut d) = substitute {
+            /* Свои маркеры ЦМ уже стоят (по всем телам): форму подставного
+             * такта не дублируем — она бы удвоила `com_n`. */
+            if out.com_n > 0 {
+                d.com_pts.clear();
+                d.com_cols.clear();
+                d.com_n = 0;
+                d.com.clear();
+            }
             if d.total_lines() > 0 {
                 merge(&mut out, dimmed(d, FALLBACK_DIM));
             }
         }
-        if out.n == 0 && out.com_n == 0 && !anchors.is_empty() {
+        if out.n == 0 && (out.com_n == 0 || !com_only) && !anchors.is_empty() {
             let (mut p2, mut c2) = (Vec::new(), Vec::new());
             {
                 let mut bb = Bld::new(&mut p2, &mut c2);
@@ -2063,7 +2144,8 @@ mod tests {
     }
 
     /// 14 линий на тело: крест 3 + отвес 1 + кольцо 8 + крест на полу 2.
-    const COM_PER_BODY: usize = 14;
+    /// Число берётся из модуля — тест не должен разъезжаться с потолком тел.
+    const COM_PER_BODY: usize = COM_LINES_PER_BODY;
 
     #[test]
     fn com_cross_plumb_and_floor_mark_stand_in_the_centre_of_mass() {
@@ -2232,10 +2314,16 @@ mod tests {
             assert!(!d.hud.contains("отвес"), "set {set}: {}", d.hud);
             assert!(!d.hud.contains("com→contact"), "set {set}: {}", d.hud);
         }
-        // Без выбора слой пуст: крестов по ВСЕМ телам нет.
+        // Без выбора слой НЕ пуст: маркер ставится по всем живым телам такта
+        // (в этом такте оба тела у пола, у второго отвеса нет — 13 линий).
         let none = draw_tick_sel(&t, 4, &[]);
-        assert_eq!(none.total_lines(), 0);
-        assert!(!none.hud.contains("отвес"));
+        assert!(magenta_lines(&none) > 0, "«com only» без выбора показывает пустоту");
+        assert!(none.hud.contains("com: all 2"), "{}", none.hud);
+        assert!(none.com.contains("com: все 2"), "{}", none.com);
+        assert!(
+            none.com_cols.chunks_exact(4).all(|c| (c[3] - COM_ALL_ALPHA).abs() < 1e-6),
+            "маркер по всем телам обязан быть полупрозрачным"
+        );
         // Набор «всё» включает слой 11: те же 14 линий на выбранное тело.
         let all = draw_tick_sel(&t, 0, &[500]);
         assert_eq!(magenta_lines(&all), COM_PER_BODY);
@@ -2247,6 +2335,60 @@ mod tests {
         assert_eq!(only11.arrows, 0);
         assert_eq!(only11.points, 0);
         assert_eq!(magenta_lines(&only11), COM_PER_BODY);
+    }
+
+    #[test]
+    fn com_set_without_selection_marks_every_alive_body_dimly() {
+        let mut t = sample_tick();
+        for p in &mut t.poses {
+            p.pos[1] = 0.35; // выше пола: отвес есть у обоих тел
+        }
+        let d = draw_tick_sel(&t, 4, &[]);
+        assert_eq!(magenta_lines(&d), 2 * COM_PER_BODY, "по маркеру на каждое живое тело");
+        assert_eq!(d.com_n, 2 * COM_PER_BODY);
+        assert!(
+            d.com_cols.chunks_exact(4).all(|c| (c[3] - COM_ALL_ALPHA).abs() < 1e-6),
+            "без выбора маркер тонкий/тусклый: альфа {COM_ALL_ALPHA}"
+        );
+        assert!(d.hud.contains("com: all 2"), "{}", d.hud);
+        assert!(d.com.contains("com: все 2"), "{}", d.com);
+        // Мёртвое или нечисловое тело маркер не получает.
+        t.poses[1].alive = false;
+        assert_eq!(magenta_lines(&draw_tick_sel(&t, 4, &[])), COM_PER_BODY);
+        t.poses[1].alive = true;
+        t.poses[1].nan = true;
+        assert_eq!(magenta_lines(&draw_tick_sel(&t, 4, &[])), COM_PER_BODY);
+        t.poses[1].nan = false;
+        // С выбором — только выбранное, толсто/ярко (альфа 1) и с числами.
+        let sel = draw_tick_sel(&t, 4, &[500]);
+        assert_eq!(magenta_lines(&sel), COM_PER_BODY);
+        assert!(sel.com_cols.chunks_exact(4).all(|c| (c[3] - 1.0).abs() < 1e-6));
+        assert!(sel.hud.contains("com: sel 1"), "{}", sel.hud);
+        assert!(sel.com.contains("com: выбранных 1"), "{}", sel.com);
+        assert!(!sel.hud.contains("com: all"), "{}", sel.hud);
+    }
+
+    #[test]
+    fn com_set_without_selection_never_caps_the_body_list() {
+        // Слой ведёт себя как контакты: нет выбора — маркер по ВСЕМ живым
+        // телам такта. Список тел не обрезается (ёмкость формы растит кадр),
+        // поэтому 200 тел дают 200 маркеров, а не первые 36/64.
+        let mut t = sample_tick();
+        t.poses = (0..200)
+            .map(|i| {
+                let mut p = pose(i as u32, i as f32 * 0.01);
+                p.pos[1] = 0.3;
+                p
+            })
+            .collect();
+        let d = draw_tick_sel(&t, 4, &[]);
+        assert_eq!(magenta_lines(&d), 200 * COM_PER_BODY, "ни одного тела не выпало");
+        assert_eq!(d.com_n, 200 * COM_PER_BODY);
+        assert_eq!(d.com_pts.len(), d.com_n * 6, "форма не обрезана ёмкостью");
+        assert!(d.hud.contains("com: all 200"), "{}", d.hud);
+        assert!(d.com.contains("com: все 200"), "{}", d.com);
+        // Выбор по-прежнему рисует РОВНО выбранные тела.
+        assert_eq!(magenta_lines(&draw_tick_sel(&t, 4, &[534])), COM_PER_BODY);
     }
 
     #[test]

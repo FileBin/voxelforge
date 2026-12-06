@@ -2193,6 +2193,10 @@ fn main() {
      * их ПОСЛЕДНИМИ и с xray=1: маркер виден поверх тел и подсветки, а режим
      * глубины прочих слоёв остаётся прежним. */
     let mut dbg_com_id: i32 = -1;
+    /* Ёмкость (в линиях) формы ЦМ/отвеса, созданной сейчас. Слой 11 ведёт себя
+     * как контакты — без выбора рисует ВСЕ живые тела, — поэтому список тел не
+     * режется, а форма растёт под факт (`[dbg] com grow`). */
+    let mut dbg_com_cap: usize = 0;
     /* Отрисована ли HUD-строка: при выключении её надо снять одним NULL. */
     let mut dbg_hud_shown = false;
     /* Нарисован ли бейдж PLAY/PAUSE: при выключении снимается одним NULL. */
@@ -3467,6 +3471,33 @@ fn main() {
                                 let czc = vec![0f32; ccap * 8];
                                 dbg_com_id =
                                     vf_view_add_lines_rgb(view, cz.as_ptr(), czc.as_ptr(), ccap as u32);
+                                if dbg_com_id >= 0 {
+                                    dbg_com_cap = ccap;
+                                }
+                            }
+                            /* Форма ЦМ растёт под ФАКТ (тела не обрезаются):
+                             * только новый буфер формы, пайплайн и прочие слои
+                             * не трогаются. Шаг роста — вдвое от факта, чтобы
+                             * не пересоздавать на каждом кадре. */
+                            if dl.com_n > dbg_com_cap {
+                                let ccap = (dl.com_n * 2)
+                                    .max(voxelforge_world::dbg_view::MAX_COM_LINES);
+                                let cz = vec![0f32; ccap * 6];
+                                let czc = vec![0f32; ccap * 8];
+                                let id = vf_view_add_lines_rgb(
+                                    view,
+                                    cz.as_ptr(),
+                                    czc.as_ptr(),
+                                    ccap as u32,
+                                );
+                                if id >= 0 {
+                                    println!(
+                                        "[dbg] com grow: {} lines, cap {} -> {}",
+                                        dl.com_n, dbg_com_cap, ccap
+                                    );
+                                    dbg_com_id = id;
+                                    dbg_com_cap = ccap;
+                                }
                             }
                             /* Единичная матрица: координаты мировые; tint.a —
                              * МНОЖИТЕЛЬ альфы каждой вершины (`view_line_rgb.vert`):
