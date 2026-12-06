@@ -19,6 +19,16 @@
 //!
 //! Тест GPU-шный: нужен Vulkan и SPIR-V (`VF_SHADERS`), без них — паника «нет
 //! SPIR-V», как и у остальных оракулов устройства.
+//!
+//! ВТОРАЯ СТУПЕНЬ (`body_aabb_fast_path_contains_old`). Обычный такт больше не
+//! обходит теты: он поворачивает 8 углов ЛОКАЛЬНОГО бокса тела, который хост
+//! посчитал один раз при заливке геометрии. Такой AABB ШИРЕ прежнего (габарит
+//! повёрнутого бокса ⊇ габарит повёрнутых точек), поэтому позы НЕ бит-в-бит:
+//! пара-кандидат может добавиться, а контакт в ней не найдётся. Тест держит
+//! ровно то, что обязано выполняться всегда: ступень A СОДЕРЖИТ прежний AABB
+//! (ни одна пара не потеряна) и хотя бы у одного тела она шире (иначе путь не
+//! проверен). Точный старый путь остаётся доступен флагом `VF_AABB_OLD=1`
+//! (`GpuSim::set_aabb_old`) — им и снят оракул.
 
 use crate::field::NodeField;
 use crate::live::{Kind, Live};
@@ -265,6 +275,9 @@ fn body_aabb_matches_old_loop_on_all_shapes() {
         posed[*slot].ang_i = [0.0; 4];
     }
     w.gpu.write_bodies(&posed);
+    /* Оракул — ПРЕЖНИЙ однопроходный путь: включаем его явно, иначе проход
+     * пойдёт ступенью A (локальный бокс) и сверка «бит в бит» потеряет смысл. */
+    w.gpu.set_aabb_old(true);
     w.gpu.run_body_aabb(1.0 / 20.0);
 
     let aabb = w.gpu.read_body_aabb();
@@ -332,4 +345,89 @@ fn body_aabb_matches_old_loop_on_all_shapes() {
     /* Тел больше одного — значит и групп в диспатче больше одной: тело 0 не
      * может «посчитать за всех». */
     assert!(aabb.len() > 1, "в сцене меньше двух тел — групп тоже");
+}
+
+/// СТУПЕНЬ A: такт не обходит теты, но AABB обязан СОДЕРЖАТЬ прежний (ни одна
+/// пара не потеряна) и хотя бы у одного тела быть ШИРЕ — иначе проверен не тот
+/// путь (например, флаг грязного не снялся и оба прохода ушли в ступень B).
+#[test]
+fn body_aabb_fast_path_contains_old() {
+    unsafe { std::env::set_var("VF_AABB_DEBUG", "1") };
+    let sh = find_shaders(None).expect("нет SPIR-V: задайте VF_SHADERS (nix build .#spirv)");
+    let mut w = Live::new(&sh);
+
+    let poses = [
+        [0.0f64, 8.0, 0.0],
+        [3.0, 8.0, 0.0],
+        [-3.0, 8.0, 0.0],
+        [0.0, 8.0, -3.0],
+        [0.0, 8.0, 3.0],
+    ];
+    let mut slots: Vec<(&'static str, usize)> = Vec::new();
+    for ((name, tb), pos) in shapes().into_iter().zip(poses) {
+        let _ = tb.sdf();
+        let slot = w
+            .spawn_tet(&tb, pos, [0.0; 3], Kind::Target)
+            .unwrap_or_else(|| panic!("{name}: тело не создано (пул/ёмкость)"));
+        slots.push((name, slot));
+    }
+
+    /* Один такт: он заливает геометрию и локальные боксы, а ступень B в нём же
+     * снимает флаг грязного — дальше тела идут ступенью A. */
+    w.step(1.0 / 20.0, 2, 2);
+    let quats: [[f32; 4]; 5] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.9238795, 0.0, 0.0, 0.3826834], // 45° вокруг Z
+        [0.8191520, 0.5735764, 0.0, 0.0], // 70° вокруг X
+        [0.7071067, 0.0, 0.7071067, 0.0], // 90° вокруг Y
+        [0.5, 0.5, 0.5, 0.5],             // 120° вокруг (1,1,1)
+    ];
+    let mut posed = w.gpu.read_bodies();
+    for ((_, slot), q) in slots.iter().zip(quats) {
+        posed[*slot].quat = q;
+        posed[*slot].vel_m = [0.0; 4];
+        posed[*slot].ang_i = [0.0; 4];
+    }
+    w.gpu.write_bodies(&posed);
+
+    /* Ступень A (флаг снят тактом), затем точный путь — на ТОЙ ЖЕ позе. */
+    w.gpu.set_aabb_old(false);
+    w.gpu.run_body_aabb(1.0 / 20.0);
+    let fast = w.gpu.read_body_aabb();
+    w.gpu.set_aabb_old(true);
+    w.gpu.run_body_aabb(1.0 / 20.0);
+    let slow = w.gpu.read_body_aabb();
+
+    let snap = w.gpu.read_bodies();
+    let mut wider = 0usize;
+    let mut checked = 0usize;
+    for (name, slot) in &slots {
+        if snap[*slot].misc[1] > 0.5 {
+            continue;
+        }
+        let (flo, fhi) = fast[*slot];
+        let (slo, shi) = slow[*slot];
+        for k in 0..3 {
+            assert!(
+                flo[k] <= slo[k] + 1e-5 && fhi[k] >= shi[k] - 1e-5,
+                "{name}: ступень A ПОТЕРЯЛА объём — ось {k}: A [{}, {}] не содержит B [{}, {}]",
+                flo[k],
+                fhi[k],
+                slo[k],
+                shi[k]
+            );
+        }
+        let grew = (fhi[0] - flo[0] - (shi[0] - slo[0]))
+            .max(fhi[1] - flo[1] - (shi[1] - slo[1]))
+            .max(fhi[2] - flo[2] - (shi[2] - slo[2]));
+        if grew > 1e-5 {
+            wider += 1;
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, slots.len(), "часть тел не сверена (уснули?)");
+    assert!(
+        wider >= 1,
+        "ступень A не шире прежнего ни у одного тела — проверен не тот путь"
+    );
 }
