@@ -2189,6 +2189,10 @@ fn main() {
     /* Идентификатор RGB-формы линий; -1 — форма ещё не создана (создаётся
      * на первом кадре с включённым дебаггером, ёмкость — потолок слоёв). */
     let mut dbg_rgb_id: i32 = -1;
+    /* Вторая форма — только линии ЦМ/отвеса (слой 11). Нужна, чтобы рисовать
+     * их ПОСЛЕДНИМИ и с xray=1: маркер виден поверх тел и подсветки, а режим
+     * глубины прочих слоёв остаётся прежним. */
+    let mut dbg_com_id: i32 = -1;
     /* Отрисована ли HUD-строка: при выключении её надо снять одним NULL. */
     let mut dbg_hud_shown = false;
     /* Нарисован ли бейдж PLAY/PAUSE: при выключении снимается одним NULL. */
@@ -3414,8 +3418,8 @@ fn main() {
                              * бокса — разные вещи; по сумме не видно, ПОЧЕМУ
                              * боксов на экране меньше, чем пар. */
                             println!(
-                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {}) alpha {:.3} | badge {} {} | sel {} | filter {}",
-                                dl.n,
+                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {}) alpha {:.3} | badge {} {} | sel {} | filter {} | com {} (ЦМ/отвес, xray)",
+                                dl.total_lines(),
                                 dl.boxes,
                                 dl.distinct_centers(0.01),
                                 dl.arrows,
@@ -3438,7 +3442,8 @@ fn main() {
                                 match filt {
                                     Some((kp, tp, kc, tc)) => format!("pairs {kp}/{tp} contacts {kc}/{tc}"),
                                     None => "none".to_string(),
-                                }
+                                },
+                                dl.com_n
                             );
                             /* Числа слоя 11 (ЦМ/отвес) — в консоль: приёмка
                              * сверяет ЦМ и расстояние до контакта по логу, а
@@ -3455,7 +3460,24 @@ fn main() {
                                 let zc = vec![0f32; cap * 8];
                                 dbg_rgb_id =
                                     vf_view_add_lines_rgb(view, z.as_ptr(), zc.as_ptr(), cap as u32);
+                                /* Вторая форма — под ЦМ/отвес: своя ёмкость,
+                                 * свой draw (последним, с xray). */
+                                let ccap = voxelforge_world::dbg_view::MAX_COM_LINES;
+                                let cz = vec![0f32; ccap * 6];
+                                let czc = vec![0f32; ccap * 8];
+                                dbg_com_id =
+                                    vf_view_add_lines_rgb(view, cz.as_ptr(), czc.as_ptr(), ccap as u32);
                             }
+                            /* Единичная матрица: координаты мировые; tint.a —
+                             * МНОЖИТЕЛЬ альфы каждой вершины (`view_line_rgb.vert`):
+                             * с 0 все линии гасли в нулевую альфу, и SRC_ALPHA-
+                             * смешивание выдавало ровно фон. Не притенять = 1. */
+                            const IDENT: [f32; 16] = [
+                                1.0, 0.0, 0.0, 0.0,
+                                0.0, 1.0, 0.0, 0.0,
+                                0.0, 0.0, 1.0, 0.0,
+                                0.0, 0.0, 0.0, 1.0,
+                            ];
                             if dbg_rgb_id >= 0 && dl.n > 0 {
                                 vf_view_update_lines_rgb(
                                     view,
@@ -3464,21 +3486,30 @@ fn main() {
                                     dl.cols.as_ptr(),
                                     dl.n as u32,
                                 );
-                                /* Единичная матрица: координаты мировые;
-                                 * xray — дебаггер видно сквозь тела.
-                                 * tint.a — МНОЖИТЕЛЬ альфы каждой вершины
-                                 * (view_line_rgb.vert): с 0 все линии гасли в
-                                 * нулевую альфу, и SRC_ALPHA-смешивание
-                                 * выдавало ровно фон. Не притенять = 1. */
-                                const IDENT: [f32; 16] = [
-                                    1.0, 0.0, 0.0, 0.0,
-                                    0.0, 1.0, 0.0, 0.0,
-                                    0.0, 0.0, 1.0, 0.0,
-                                    0.0, 0.0, 0.0, 1.0,
-                                ];
+                                /* Слои 1–10: как раньше — один draw, xray 1. */
                                 vf_view_draw_lines_rgb(
                                     view,
                                     dbg_rgb_id,
+                                    IDENT.as_ptr(),
+                                    [1.0f32, 1.0, 1.0, 1.0].as_ptr(),
+                                    1,
+                                );
+                            }
+                            /* ЦМ и отвес — ПОСЛЕДНИМ draw'ом и БЕЗ теста
+                             * глубины (xray 1): маркер стоит в центре тела, и с
+                             * тестом глубины он виден только снаружи габарита —
+                             * то есть практически никогда. */
+                            if dbg_com_id >= 0 && dl.com_n > 0 {
+                                vf_view_update_lines_rgb(
+                                    view,
+                                    dbg_com_id,
+                                    dl.com_pts.as_ptr(),
+                                    dl.com_cols.as_ptr(),
+                                    dl.com_n as u32,
+                                );
+                                vf_view_draw_lines_rgb(
+                                    view,
+                                    dbg_com_id,
                                     IDENT.as_ptr(),
                                     [1.0f32, 1.0, 1.0, 1.0].as_ptr(),
                                     1,

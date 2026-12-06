@@ -363,7 +363,10 @@ pub fn layer_allowed(layer_set: u32, layer: u32) -> bool {
     match layer_set {
         0 => true,
         1 => layer == 3 || layer == 4, // pairs only
-        2 => layer == 5 || layer == 6 || layer == 7 || layer == 8, // contacts
+        // contacts: ЦМ и отвес (11) входят ОБЯЗАТЕЛЬНО — в этом наборе ищут
+        // именно «где ЦМ относительно пятна опоры», и маркер без контактов
+        // (или контакты без маркера) ответить на вопрос не могут.
+        2 => layer == 5 || layer == 6 || layer == 7 || layer == 8 || layer == 11,
         3 => layer == 1 || layer == 2 || layer == 10, // "statics"/geometry
         4 => layer == 11, // центр масс и отвес
         _ => true,
@@ -468,8 +471,13 @@ mod tests {
         for l in 1..=11 {
             assert!((0..=4).any(|s| layer_allowed(s, l)), "layer {l} lost");
         }
-        // Слой 11 — только в «всё» и в своём наборе: чужие наборы не тронуты.
-        for s in 1..=3 {
+        // Контакты (набор 2) ОБЯЗАНЫ нести ЦМ и отвес: в этом наборе их и
+        // ищут. Слои 1–4 при этом в набор не протекают.
+        assert!(layer_allowed(2, 11), "набор контактов без слоя 11");
+        for l in [1u32, 2, 3, 4, 9, 10] {
+            assert!(!layer_allowed(2, l), "слой {l} протёк в набор «контакты»");
+        }
+        for s in [1u32, 3] {
             assert!(!layer_allowed(s, 11), "set {s} не должен включать слой 11");
         }
         assert!(layer_allowed(4, 11));
