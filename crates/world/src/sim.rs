@@ -1272,12 +1272,34 @@ pub const PART_WORDS: usize = 16;
 /// Плоскостей на часть (12 вершин + 30 середин рёбер икосферы).
 pub const PART_PLANES: usize = crate::part_planes::PLANES_PER_PART;
 /// Вершин многогранника части (потолок Эйлера для 42 граней: V ≤ 2F−4 = 80).
-pub const PART_VERTS: usize = 80;
+pub const PART_VERTS: usize = 96;
 /// vec4 на часть в буфере `part_planes`: [0] — число вершин, [1..=42] —
 /// плоскости, [43..=122] — вершины. Опора пары считается ПО ВЕРШИНАМ (это
 /// точная опора пересечения полупространств), плоскости нужны для отсева и
 /// отрисовки рёбер.
 pub const PART_SLOT_VEC4: usize = 1 + PART_PLANES + PART_VERTS;
+/// Одна часть, как её видит отладочный слой многогранников (12): всё в
+/// АБСОЛЮТНЫХ узлах поля, как в `part_planes`/`part_tab`.
+pub struct PartDebugPart {
+    pub planes: Vec<[f32; 4]>,
+    pub verts: Vec<[f32; 3]>,
+    /// Центроид занятых узлов части (начало лучей, `ptab[2].xyz`), узлы.
+    pub centroid: [f32; 3],
+    /// Занятых узлов части (слово `ptab[1].w`) — объём по SDF.
+    pub n_nodes: f32,
+    /// `max|Δ|` многогранника до сдвига плоскостей, шагов узла (из `part_dg`).
+    pub dev: f32,
+    /// Сколько плоскостей конечны (остальные — вырожденные `d = 1e30`).
+    pub planes_n: u16,
+    /// Вершины, отброшенные как «шипы» (за габаритом больше узла). Их считает
+    /// тот же `polytope_verts`, что строит вершины физики: число в дебаггере
+    /// обязано совпадать с тем, что отбросила опора.
+    pub spikes: usize,
+}
+/// Части одного слота для отладки: читается один раз на запекании.
+pub struct PartDebugRaw {
+    pub parts: Vec<PartDebugPart>,
+}
 /// Вершин меша на тело в буферах рендера (совпадает с MAX_VERTS в
 /// marching_tets.comp). Вершины не делятся между треугольниками, поэтому
 /// потолок держим с запасом: у плиты на шаге 0.035 — ~24 тыс.
@@ -8296,6 +8318,10 @@ impl GpuSim {
                 );
             }
             let mut over = 0;
+            let mut spikes = 0usize;
+            /* Сколько частей вылезло за собственный габарит — приёмочное
+             * «V ≤ объём габарита». 0 — норма. */
+            let mut beyond_box = 0usize;
             let check = std::env::var("VF_PLANES_CHECK").is_ok();
             let mut v_poly = 0.0f64;
             let mut v_nodes = 0.0f64;
@@ -8339,11 +8365,18 @@ impl GpuSim {
                     let o = base + (1 + q) * 4;
                     pl[q] = [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]];
                 }
-                let verts = crate::part_planes::polytope_vertices(&pl);
-                buf[base] = verts.len() as f32;
-                n_verts += verts.len();
-                if verts.len() <= PART_VERTS {
-                    for (j, v) in verts.iter().enumerate() {
+                /* ВЕРШИНЫ: перебор троек плоскостей с отбросом «шипов» —
+                 * вершин за габаритом (см. `part_planes::polytope_verts`).
+                 * Счётчик шипов уходит в заголовок строки: его читает слой 12
+                 * (числа дебаггера обязаны быть теми же, что у физики) и
+                 * печатает `VF_PLANES_CHECK`. */
+                let vs = crate::part_planes::polytope_verts(&pl);
+                spikes += vs.spikes;
+                buf[base] = vs.verts.len() as f32;
+                buf[base + 1] = vs.spikes as f32;
+                n_verts += vs.verts.len();
+                if vs.verts.len() <= PART_VERTS {
+                    for (j, v) in vs.verts.iter().enumerate() {
                         let o = base + (1 + PART_PLANES + j) * 4;
                         buf[o] = v[0];
                         buf[o + 1] = v[1];
@@ -8351,8 +8384,17 @@ impl GpuSim {
                         buf[o + 3] = 0.0;
                     }
                     if check {
-                        v_poly += crate::part_planes::polytope_volume(&pl);
+                        let vp = crate::part_planes::volume_of(&pl, &vs.verts);
+                        v_poly += vp;
                         v_nodes += cnts[p] as f64;
+                        if let Some((lo, hi)) = crate::part_planes::plane_box(&pl) {
+                            let bx = (0..3)
+                                .map(|a| (hi[a] - lo[a]).max(0.0) as f64)
+                                .product::<f64>();
+                            if vp > bx + 1e-6 {
+                                beyond_box += 1;
+                            }
+                        }
                     }
                 } else {
                     /* Не влезло — НЕ режем вершины (потеря вершины = занижённая
@@ -8391,7 +8433,7 @@ impl GpuSim {
                     worst = worst.max(v);
                 }
                 eprintln!(
-                    "[planes] слот {slot}: K {k} · planes 42 · V {v_poly:.3e} (SDF {v_nodes:.3e}, {rel:+.2} %) · max|Δ|до сдвига {worst:.3} · вершин {n_verts}"
+                    "[planes] слот {slot}: K {k} · плоскостей 48=42+6 · V {v_poly:.3e} (SDF {v_nodes:.3e}, {rel:+.2} %) · max|Δ| {worst:.3} · вершин {n_verts} · spike {spikes} · сверх габарита {beyond_box}"
                 );
             }
         }
@@ -8412,11 +8454,11 @@ impl GpuSim {
     /// Диспатчи идут пачками (`BAKE_CHUNK` слотов), чтобы submit оставался
     /// короче потолка меток производительности (`VF_PERF_MAX`): длинный submit
     /// выключил бы сбор стадий на весь контекст.
-    pub fn bake_parts(&mut self, items: &[Option<(&crate::field::NodeField, [f32; 3])>]) {
+    pub fn bake_parts(&mut self, items: &[Option<(&crate::field::NodeField, [f32; 3])>]) -> Vec<usize> {
         /* Контакты по полям выключены (VF_COLLIDE=gpu) или части не нужны
          * (VF_CONTACT_PARTS=0) — разложение некому читать. */
         if !self.sdf_collide || !self.sdf_parts {
-            return;
+            return Vec::new();
         }
         /* 30 диспатчей на слот: CLEAR, INIT, BUILD_LIST, 4 раунда по 5,
          * финальный замер из 2, публикация из 2, плоскости и их сдвиг (3). */
@@ -8437,6 +8479,9 @@ impl GpuSim {
         /* Слоты текущей пачки: после `vf_run` для них считаются вершины
          * многогранников (плоскости уже на устройстве, буфер host-visible). */
         let mut chunk_slots: Vec<usize> = Vec::with_capacity(BAKE_CHUNK);
+        /* Все запечённые в этом вызове слоты: по ним отладочный слой 12
+         * обновляет многогранники (только при включённом дебаггере). */
+        let mut baked: Vec<usize> = Vec::with_capacity(16);
         let pipe = self.pipes[P_CONVEX];
         let mut bufs: [*mut c_void; 10] = [
             self.sdf_vals,
@@ -8538,7 +8583,7 @@ impl GpuSim {
                 /* Плоскости частей уже записаны: считаем вершины (опора пары
                  * идёт по НИМ, а не по формуле плоскостей — см. `part_support`). */
                 self.fill_part_vertices(&chunk_slots);
-                chunk_slots.clear();
+                baked.append(&mut chunk_slots);
                 /* Указатели больше не нужны: `vf_run` ждёт fence. */
                 ds.clear();
                 pushes.clear();
@@ -8551,7 +8596,7 @@ impl GpuSim {
                 check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "bake_parts");
             }
             self.fill_part_vertices(&chunk_slots);
-            chunk_slots.clear();
+            baked.append(&mut chunk_slots);
         }
         self.parts_built = done;
         self.last_parts_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -8561,6 +8606,114 @@ impl GpuSim {
                 self.last_parts_ms
             );
         }
+        baked
+    }
+
+    /// ПРОЧИТАТЬ ГОТОВУЮ ГЕОМЕТРИЮ ЧАСТЕЙ слота для слоя многогранников (12).
+    ///
+    /// Читает то, что уже лежит на устройстве: плоскости и вершины
+    /// многогранника из `part_planes`, счётчики узлов и центроиды из
+    /// `part_tab`, `max|Δ|` из `part_dg`. Ничего не пересчитывает — хост и так
+    /// посчитал вершины при запекании (`fill_part_vertices`); отладке остаётся
+    /// перевести числа в метры и нарисовать.
+    ///
+    /// Зовётся ТОЛЬКО при включённом дебаггере и только на запекании/включении
+    /// F7 — не в такте и не в кадре.
+    pub fn read_part_debug(&mut self, slot: usize) -> Option<PartDebugRaw> {
+        if slot >= self.cap {
+            return None;
+        }
+        let mut cnt = [0u32; 1];
+        unsafe {
+            check_status(
+                vf_buffer_read(self.ctx, self.part_cnt, slot * 4, cnt.as_mut_ptr() as *mut c_void, 4),
+                "read_part_debug: cnt",
+            );
+        }
+        let k = (cnt[0] as usize).min(PARTS_PER_BODY);
+        if k == 0 {
+            return None;
+        }
+        let pw = k * PART_SLOT_VEC4 * 4;
+        let mut pb = vec![0f32; pw];
+        let mut pt = vec![0f32; k * PART_WORDS];
+        let mut dg = vec![0u32; k];
+        unsafe {
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.part_planes,
+                    slot * PARTS_PER_BODY * PART_SLOT_VEC4 * 16,
+                    pb.as_mut_ptr() as *mut c_void,
+                    pw * 4,
+                ),
+                "read_part_debug: planes",
+            );
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.part_tab,
+                    slot * PARTS_PER_BODY * PART_WORDS * 4,
+                    pt.as_mut_ptr() as *mut c_void,
+                    k * PART_WORDS * 4,
+                ),
+                "read_part_debug: ptab",
+            );
+            check_status(
+                vf_buffer_read(
+                    self.ctx,
+                    self.part_dg,
+                    slot * PARTS_PER_BODY * 4,
+                    dg.as_mut_ptr() as *mut c_void,
+                    k * 4,
+                ),
+                "read_part_debug: dg",
+            );
+        }
+        let mut parts = Vec::with_capacity(k);
+        for p in 0..k {
+            let base = p * PART_SLOT_VEC4 * 4;
+            let nv = (pb[base] as usize).min(PART_VERTS);
+            let spikes = pb[base + 1].max(0.0) as usize;
+            let mut planes = Vec::with_capacity(PART_PLANES);
+            let mut finite = 0u16;
+            for q in 0..PART_PLANES {
+                let o = base + (1 + q) * 4;
+                planes.push([pb[o], pb[o + 1], pb[o + 2], pb[o + 3]]);
+                if pb[o + 3] < 1e20 {
+                    finite += 1;
+                }
+            }
+            let verts: Vec<[f32; 3]> = (0..nv)
+                .map(|j| {
+                    let o = base + (1 + PART_PLANES + j) * 4;
+                    [pb[o], pb[o + 1], pb[o + 2]]
+                })
+                .collect();
+            /* Занятых узлов части — слово ptab[1].w (`parts_record`). */
+            let n_nodes = pt[p * PART_WORDS + 7];
+            let centroid = [pt[p * PART_WORDS + 8], pt[p * PART_WORDS + 9], pt[p * PART_WORDS + 10]];
+            /* `max|Δ|` до сдвига — то же слово, что печатает VF_PLANES_CHECK:
+             * упорядоченный uint, знак — старший бит. */
+            let o = dg[p];
+            let dev = if o == 0 {
+                0.0
+            } else if (o & 0x8000_0000) != 0 {
+                f32::from_bits(o & 0x7FFF_FFFF)
+            } else {
+                f32::from_bits(!o)
+            };
+            parts.push(PartDebugPart {
+                planes,
+                verts,
+                centroid,
+                n_nodes,
+                dev,
+                planes_n: finite,
+                spikes,
+            });
+        }
+        Some(PartDebugRaw { parts })
     }
 
     /// Сырая таблица `span[]` с устройства (не больше ёмкости буфера).
@@ -11324,6 +11477,14 @@ mod shader_caps {
             ("common.glsl", "SDF_HIST_FALSESKIP", SDF_HIST_FALSESKIP),
             ("common.glsl", "SDF_HIST_FALSEDEF", SDF_HIST_FALSEDEF),
             ("common.glsl", "SDF_CNT_WORDS", SDF_CNT_WORDS),
+            /* Раскладка опор частей: писатель (`convex.comp`), читатель
+             * (`sdf_pairs_parts.comp`) и хост (`part_planes`) обязаны считать
+             * одну и ту же строку. Сдвиг на плоскости — опора чужой части. */
+            ("convex.comp", "PLANE_DIRS", crate::part_planes::PLANE_DIRS),
+            ("convex.comp", "PLANES_PER_PART", PART_PLANES),
+            ("convex.comp", "PART_VERTS", PART_VERTS),
+            ("sdf_pairs_parts.comp", "PLANES_PER_PART", PART_PLANES),
+            ("sdf_pairs_parts.comp", "PART_VERTS", PART_VERTS),
         ];
         let mut bad = Vec::new();
         for (file, name, want) in cases {

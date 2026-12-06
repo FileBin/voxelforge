@@ -55,12 +55,16 @@ layout(std430, set = 0, binding = 6) buffer PairCount { uint pcnt[]; };
  * статики узлов нет, значение есть в любой точке, поэтому минимум по габариту
  * части считается аналитически (см. `pair_has_nodes`). */
 layout(std430, set = 0, binding = 7) readonly buffer Prims { uvec4 phdr; SdfPrim prims[]; };
-/* ОПОРНЫЕ ПЛОСКОСТИ ЧАСТЕЙ: 42 vec4 на часть, строка (слот·PARTS_PER_BODY +
- * часть)·42. Плоскость `n·x ≤ d` в АБСОЛЮТНЫХ индексах узлов поля; пишет её
- * `convex.comp` (режим PLANES) при рождении поля. */
+/* ОПОРНЫЕ ПЛОСКОСТИ ЧАСТЕЙ: PLANES_PER_PART vec4 на часть, строка
+ * (слот·PARTS_PER_BODY + часть)·PLANES_PER_PART. Плоскость `n·x ≤ d` в
+ * АБСОЛЮТНЫХ индексах узлов поля; пишет её `convex.comp` (режим PLANES) при
+ * рождении поля: 42 опоры по направлениям + 6 плоскостей замыкания габаритом. */
 layout(std430, set = 0, binding = 8) readonly buffer PartsPlanes { vec4 planes[]; };
-const uint PLANES_PER_PART = 42u;
-const uint PART_VERTS = 80u;
+/* Опор на часть по направлениям и плоскостей всего: 42 опоры + 6 замыкания
+ * габаритом. Вершин — с запасом на 2·F−4 = 80 при 42 гранях (см. `sim.rs`). */
+const uint PLANE_DIRS = 42u;
+const uint PLANES_PER_PART = 48u;
+const uint PART_VERTS = 96u;
 const uint PART_SLOT_VEC4 = 1u + PLANES_PER_PART + PART_VERTS;
 
 vec3 qrot(vec4 q, vec3 v) {

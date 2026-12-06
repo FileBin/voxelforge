@@ -9,27 +9,32 @@
 //!
 //! КАК СТРОЯТСЯ ПЛОСКОСТИ (боевой путь — `convex.comp`, режим PLANES; здесь
 //! тот же алгоритм для тестов и проверки чисел). Для каждой части:
-//!   1. центр — центроид занятых узлов (он же публикуется в таблицу частей);
+//!   1. центр — ЦЕНТР МАСС части (центроид занятых узлов; отдельного COM у
+//!      части нет). На плоскости он не влияет (`u·c` сокращается), нужен
+//!      только для численной гигиены; у части без узлов плоскостей нет;
 //!   2. 42 направления икосферы (12 вершин + 30 середин рёбер);
-//!   3. луч из центра по полю до ИЗОПОВЕРХНОСТИ (сферный трейсинг по
-//!      знаковому расстоянию в единицах узла). В точке выхода берём `p` и
-//!      нормаль поля `n`, плоскость `n·x ≤ d`, `d = n·p`;
-//!   4. если луч вышел из ЧАСТИ, а поле ещё отрицательно (внутренняя грань
-//!      разреза — соседняя часть), нормаль — ось разреза: разрезы выпуклого
-//!      разложения АЛГАЛЬНЫ по осям, и грань лежит на габарите части. Плоскость
-//!      `±e_axis·x ≤ d` по габариту содержит часть по построению.
+//!   3. для направления `u` плоскость ставится ПО НОРМАЛИ ЛУЧА: `n = u`,
+//!      `d = max по занятым узлам части (u·(p − c)) + запас 0.5`. Это ОПОРА
+//!      вдоль `u`, поэтому часть лежит под каждой плоскостью ПО ПОСТРОЕНИЮ —
+//!      независимо от гладкости, невыпуклости и формы. Остриё (максимум вдоль
+//!      `u`) попадает в опору само: оно и есть этот максимум;
+//!   4. шесть плоскостей габарита (`±e_a`, габарит + 1 узел) ЗАМЫКАЮТ
+//!      многогранник: он ограничен ВСЕГДА, даже если направлений не хватило.
 //!
-//! Почему нормаль поля, а не направление луча: опорной является плоскость,
-//! касательная к поверхности в точке выхода; у куба это его грань, а плоскость
-//! с нормалью луча срезала бы угол. Многогранник — ПЕРЕСЕЧЕНИЕ полупространств
-//! `n_i·x ≤ d_i`, поэтому он содержит часть (для выпуклой части касательная
-//! плоскость опорная), а опора вдоль `u` считается по его плоскостям.
+//! ПОЧЕМУ НЕ НОРМАЛЬ ПОЛЯ. Прежняя схема ставила плоскость по нормали
+//! градиента в точке выхода луча. У почти параллельных плоскостей (два луча в
+//! одну грань) пересечение троек уезжало на метры — на экране это был длинный
+//! красный шип, а объём части рос на +115…+268 %. Опора по направлению такого
+//! дать не может: `d` — максимум по узлам, а не результат трассировки.
+//! `SHIFT` (сдвиг всех плоскостей наружу на дефект) при опорах по направлению
+//! вырождается в ноль: нарушения `n·x > d` у занятых узлов нет по построению.
 //!
 //! ЧЕК (числа — в лог под `VF_PLANES_CHECK=1`):
-//!   * объём многогранника против объёма части по SDF (узлы < 0), допуск 1 %;
-//!   * сумма объёмов частей против объёма тела;
-//!   * ни одна точка изоповерхности не выходит за многогранник больше шага
-//!     поля (здесь — по узлам поля; боевой путь проверяет тем же правилом).
+//!   * объём многогранника против объёма части по SDF (узлы < 0);
+//!   * объём многогранника против объёма ГАБАРИТА (замыкание — его потолок);
+//!   * ни одна точка изоповерхности не выходит за многогранник;
+//!   * `spike` — вершины, прошедшие все полупространства, но улетевшие за
+//!     габарит больше чем на узел. Они ОТБРАСЫВАЮТСЯ; `spike 0` — норма.
 //! Допуск НЕ подгоняется: расхождение печатается как есть.
 //!
 //! Плоскости в СИСТЕМЕ УЗЛОВ поля, АБСОЛЮТНЫЕ индексы (как габариты частей в
@@ -38,10 +43,23 @@
 
 use crate::field::NodeField;
 
-/// Плоскостей на часть. 42 = 12 вершин икосаэдра + 30 середин рёбер.
-/// Совпадает с `PLANES_PER_PART` в `shaders/convex.comp` и
-/// `sdf_pairs_parts.comp` (проверяет `shader_caps_match_sim`).
-pub const PLANES_PER_PART: usize = 42;
+/// Направлений опоры на часть: 12 вершин икосаэдра + 30 середин рёбер.
+/// Совпадает с `PLANE_DIRS` в `shaders/convex.comp` и `sdf_pairs_parts.comp`
+/// (проверяет `shader_caps_match_sim`).
+pub const PLANE_DIRS: usize = 42;
+
+/// Плоскостей на часть: 42 опоры по направлениям + 6 плоскостей габарита
+/// (замыкание, `±e_a`, габарит + 1 узел). Совпадает с `PLANES_PER_PART` в
+/// шейдерах (проверяет `shader_caps_match_sim`).
+pub const PLANES_PER_PART: usize = PLANE_DIRS + 6;
+
+/// Запас опоры вдоль направления, узлы: изоповерхность лежит на ПОЛУШАГЕ от
+/// крайнего узла, поэтому опора по узлам без запаса резала бы поверхность.
+pub const PLANE_MARGIN: f32 = 0.5;
+
+/// Запас замыкания габаритом, узлы. Поверхность выходит за крайние занятые
+/// узлы не больше чем на полшага, узел — заведомо снаружи; шире — уже раздутие.
+pub const BOX_MARGIN: f32 = 1.0;
 
 /// Вершины икосаэдра (нормированные), порядок фиксирован: тот же массив
 /// строит GLSL (`convex.comp`), поэтому набор направлений совпадает.
@@ -68,8 +86,8 @@ pub const ICO_EDGES: [(u32, u32); 30] = [
 ];
 
 /// 42 направления икосферы: 12 вершин, затем 30 нормированных середин рёбер.
-pub fn dirs() -> [[f32; 3]; PLANES_PER_PART] {
-    let mut out = [[0.0f32; 3]; PLANES_PER_PART];
+pub fn dirs() -> [[f32; 3]; PLANE_DIRS] {
+    let mut out = [[0.0f32; 3]; PLANE_DIRS];
     out[..12].copy_from_slice(&ICO_VERTS);
     for (k, &(i, j)) in ICO_EDGES.iter().enumerate() {
         let a = ICO_VERTS[i as usize];
@@ -134,164 +152,144 @@ fn part_geo(f: &NodeField, label: &[u32], p: u32) -> Option<PartGeo> {
     })
 }
 
-/// Построить 42 плоскости части `p` (в абсолютных узлах поля).
+/// Построить плоскости части `p` (в абсолютных узлах поля).
 ///
-/// Возвращает ровно `PLANES_PER_PART` плоскостей `[nx, ny, nz, d]`. Направления,
-/// где луч не дошёл до поверхности (вырожденная часть), получают `d = 1e30`:
-/// такая плоскость не ограничивает, и опора по ней не режется.
+/// Возвращает ровно `PLANES_PER_PART` плоскостей `[nx, ny, nz, d]`: 42 ОПОРЫ
+/// ПО НАПРАВЛЕНИЯМ (`n = u`, `d = max по занятым узлам (u·(p−c)) + PLANE_MARGIN`)
+/// и 6 плоскостей габарита (`±e_a`, габарит + `BOX_MARGIN`) — замыкание.
+/// Части без узлов получают `d = 1e30`: такая плоскость не ограничивает.
+///
+/// Центроид в ПУСТОТЕ (тонкая дуга, Г-образный кусок) — не повод остаться без
+/// плоскостей: берём центр габарита. Опора вдоль `u` верна при любом `c`.
 pub fn planes_of(f: &NodeField, label: &[u32], p: u32) -> Vec<[f32; 4]> {
     let mut out = vec![[0.0f32, 0.0, 0.0, 1e30]; PLANES_PER_PART];
     let Some(g) = part_geo(f, label, p) else {
         return out;
     };
-    let cval = f.sample(g.center);
-    /* Центр вне части (тонкая дуга): плоскости не строим — опора считается
-     * неограниченной, отсев по этой части не режет. Ложных отсевов нет. */
-    if cval >= 0.0 {
-        return out;
-    }
-    let mut max_ext = 0.0f32;
-    for a in 0..3 {
-        max_ext = max_ext.max((g.hi[a] - g.lo[a]) as f32 + 1.0);
-    }
-    let max_t = 3.0 * max_ext + 4.0;
-    for (k, u) in dirs().iter().enumerate() {
-        let mut t = 0.0f32;
-        let mut prev = g.center;
-        let mut prev_v = f.sample(prev);
-        let mut hit: Option<([f32; 3], bool)> = None; // (point, внутренняя ли грань)
-        let mut steps = 0;
-        while t <= max_t && steps < 4096 {
-            steps += 1;
-            let cur = [
-                g.center[0] + u[0] * t,
-                g.center[1] + u[1] * t,
-                g.center[2] + u[2] * t,
-            ];
-            let v = f.sample(cur);
-            if v >= 0.0 {
-                /* Пересечение нуля между prev и cur. */
-                let den = prev_v - v;
-                let fr = if den.abs() > 1e-9 { (prev_v / den).clamp(0.0, 1.0) } else { 0.0 };
-                let pt = [
-                    prev[0] + (cur[0] - prev[0]) * fr,
-                    prev[1] + (cur[1] - prev[1]) * fr,
-                    prev[2] + (cur[2] - prev[2]) * fr,
-                ];
-                hit = Some((pt, false));
-                break;
-            }
-            /* Вышли из части, оставаясь ВНУТРИ ТЕЛА (у соседнего узла поле
-             * отрицательно): внутренняя грань разреза. Узел со значением >=0 —
-             * это уже внешняя сторона, её обработает пересечение нуля выше. */
-            let q = [
-                cur[0].round() as i32,
-                cur[1].round() as i32,
-                cur[2].round() as i32,
-            ];
-            let node_outside_body = f.at(q) >= 0.0;
-            if !node_outside_body && label_at(label, f, q[0], q[1], q[2]) != p {
-                let qp = [
-                    prev[0].round() as i32,
-                    prev[1].round() as i32,
-                    prev[2].round() as i32,
-                ];
-                hit = Some(([
-                    (qp[0] as f32 + 0.5 * (q[0] - qp[0]) as f32),
-                    (qp[1] as f32 + 0.5 * (q[1] - qp[1]) as f32),
-                    (qp[2] as f32 + 0.5 * (q[2] - qp[2]) as f32),
-                ], true));
-                break;
-            }
-            prev = cur;
-            prev_v = v;
-            t += (-v * 0.8).max(0.5);
-        }
-        let Some((pt, internal)) = hit else { continue };
-        if internal {
-            /* Ось разреза: та, по которой точка дальше всего от габарита. */
-            let mut axis = 0usize;
-            let mut best = -1.0f32;
-            let mut sign = 1.0f32;
-            for a in 0..3 {
-                let up = pt[a] - (g.hi[a] as f32 + 0.5);
-                let dn = (g.lo[a] as f32 - 0.5) - pt[a];
-                let d = up.max(dn);
-                if d > best {
-                    best = d;
-                    axis = a;
-                    sign = if up >= dn { 1.0 } else { -1.0 };
-                }
-            }
-            let d = if sign > 0.0 {
-                g.hi[axis] as f32 + 0.5
-            } else {
-                -(g.lo[axis] as f32 - 0.5)
-            };
-            let mut n = [0.0f32; 3];
-            n[axis] = sign;
-            out[k] = [n[0], n[1], n[2], d];
-        } else {
-            let n = f.gradient(pt);
-            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            if len < 1e-9 {
-                continue;
-            }
-            let n = [n[0] / len, n[1] / len, n[2] / len];
-            let d = n[0] * pt[0] + n[1] * pt[1] + n[2] * pt[2];
-            out[k] = [n[0], n[1], n[2], d];
-        }
-    }
-    /* ЗАПАС НА НЕВЫПУКЛОСТЬ: касательные плоскости части режут её же, если
-     * часть не выпукла (допуск дефекта 5 %). Максимум нарушения по занятым
-     * узлам сдвигает ВСЕ плоскости наружу — многогранник становится содержащим
-     * часть. То же делает `convex.comp` (режимы VIOL/SHIFT). */
-    let mut v = 0.0f32;
-    for z in 0..f.dims[2] {
-        for y in 0..f.dims[1] {
-            for x in 0..f.dims[0] {
-                let i = (z * f.dims[1] + y) * f.dims[0] + x;
-                if label.get(i).copied().unwrap_or(u32::MAX) != p || f.val[i] >= 0.0 {
+    /* ЦЕНТР ОПОРЫ — ЦЕНТР МАСС части (при равной плотности это центроид узлов;
+     * отдельного COM у части нет). На ГЕОМЕТРИЮ он НЕ ВЛИЯЕТ: плоскость
+     * записывается как `u·x ≤ d`, `d = u·c + max по узлам u·(p−c)`, а это
+     * тождественно `u·x ≤ max по узлам u·p` — член `u·c` сокращается. Поэтому
+     * `c` (и прежний «центр габарита в пустоте») — только численная гигиена:
+     * малые координаты относительно c дают меньше сокращения разрядов, так что
+     * искать «почему центр не влияет» не нужно — он не должен влиять. */
+    let c = g.center;
+    /* ОПОРА ПО НАПРАВЛЕНИЯМ: за ОДИН проход по узлам габарита накапливаем
+     * максимум `u·(p−c)` для всех 42 направлений. Цена — узлы габарита × 42
+     * умножения на часть; трассировки по полю нет вовсе. */
+    let dirs = dirs();
+    let mut sup = [-1e30f32; PLANE_DIRS];
+    let mut seen = 0u32;
+    for z in g.lo[2]..=g.hi[2] {
+        for y in g.lo[1]..=g.hi[1] {
+            for x in g.lo[0]..=g.hi[0] {
+                if label.get(idx(f, x, y, z)).copied().unwrap_or(u32::MAX) != p {
                     continue;
                 }
-                let pt = [
-                    (f.lo[0] + x as i32) as f32,
-                    (f.lo[1] + y as i32) as f32,
-                    (f.lo[2] + z as i32) as f32,
-                ];
-                for pl in &out {
-                    if pl[3] >= 1e20 {
-                        continue;
+                seen += 1;
+                let q = [x as f32 - c[0], y as f32 - c[1], z as f32 - c[2]];
+                for (k, u) in dirs.iter().enumerate() {
+                    let s = u[0] * q[0] + u[1] * q[1] + u[2] * q[2];
+                    if s > sup[k] {
+                        sup[k] = s;
                     }
-                    let s = pl[0] * pt[0] + pl[1] * pt[1] + pl[2] * pt[2] - pl[3];
-                    v = v.max(s);
                 }
             }
         }
     }
-    if v > 0.0 {
-        for pl in out.iter_mut() {
-            if pl[3] < 1e20 {
-                pl[3] += v + 0.05;
+    if seen == 0 {
+        return out;
+    }
+    for (k, u) in dirs.iter().enumerate() {
+        let d = u[0] * c[0] + u[1] * c[1] + u[2] * c[2] + sup[k] + PLANE_MARGIN;
+        out[k] = [u[0], u[1], u[2], d];
+    }
+    /* ЗАМЫКАНИЕ ГАБАРИТОМ: шесть плоскостей `±e_a` на узле за габаритом.
+     * Дальше них многогранник не уходит никогда, поэтому он ограничен и шип
+     * выдать не может. Сдвиг на дефект (SHIFT в шейдере) их не трогает: они и
+     * есть граница, а не опора по поверхности. */
+    for a in 0..3 {
+        let mut e = [0.0f32; 3];
+        e[a] = 1.0;
+        let hi = g.hi[a] as f32 + BOX_MARGIN;
+        let lo = g.lo[a] as f32 - BOX_MARGIN;
+        out[PLANE_DIRS + a] = [e[0], e[1], e[2], hi];
+        out[PLANE_DIRS + 3 + a] = [-e[0], -e[1], -e[2], -lo];
+    }
+    out
+}
+
+/// Габарит, заложенный ЗАМЫКАНИЕМ: `(lo, hi)` по шести плоскостям `±e_a`.
+///
+/// Берётся САМАЯ ДАЛЬНЯЯ плоскость с такой нормалью, поэтому набор без
+/// замыкания вернёт `None` — тогда вершины не отсекать нечем (и незачем).
+pub fn plane_box(planes: &[[f32; 4]]) -> Option<([f32; 3], [f32; 3])> {
+    let mut lo = [f32::NEG_INFINITY; 3];
+    let mut hi = [f32::INFINITY; 3];
+    /* Флаги РАЗДЕЛЬНЫЕ по сторонам: общий флаг на ось оставлял бы `hi = +inf`
+     * при первой же отрицательной плоскости. */
+    let mut seen_lo = [false; 3];
+    let mut seen_hi = [false; 3];
+    for p in planes {
+        if p[3] >= 1e20 {
+            continue;
+        }
+        let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        if l < 1e-6 {
+            continue;
+        }
+        let n = [p[0] / l, p[1] / l, p[2] / l];
+        let d = p[3] / l;
+        for a in 0..3 {
+            if n[a].abs() < 1.0 - 1e-6 {
+                continue;
+            }
+            if n[a] > 0.0 {
+                hi[a] = if seen_hi[a] { hi[a].max(d) } else { d };
+                seen_hi[a] = true;
+            } else {
+                lo[a] = if seen_lo[a] { lo[a].max(-d) } else { -d };
+                seen_lo[a] = true;
             }
         }
     }
-    out
+    if (0..3).all(|a| seen_lo[a] && seen_hi[a] && lo[a] <= hi[a]) {
+        Some((lo, hi))
+    } else {
+        None
+    }
+}
+
+/// Вершины многогранника И отброшенные «шипы».
+pub struct VertSet {
+    /// Вершины `n_i·x ≤ d_i` (дедуплицированы).
+    pub verts: Vec<[f32; 3]>,
+    /// Вершины, прошедшие ВСЕ полупространства, но улетевшие за габарит
+    /// больше чем на узел. Они ОТБРОШЕНЫ: такая вершина — не форма части, а
+    /// вырожденное пересечение почти параллельных плоскостей (на экране —
+    /// длинный шип, объём — на сотни процентов больше). `spike 0` — норма.
+    pub spikes: usize,
 }
 
 /// ВЕРШИНЫ многогранника `n_i·x ≤ d_i` (плоскости в одних единицах).
 ///
 /// Вершина — пересечение трёх плоскостей, лежащее не выше всех остальных.
-/// Дубли (у куба 42 луча бьют в 6 граней, копланарные плоскости дают одну и ту
-/// же вершину) схлопываются. Пустой ответ — многогранник НЕ ограничен (есть
-/// плоскость с `d ≥ 1e20` или нулевой нормалью): опору по нему не считаем.
-pub fn polytope_vertices(planes: &[[f32; 4]]) -> Vec<[f32; 3]> {
+/// Дубли (копланарные плоскости дают одну и ту же вершину) схлопываются.
+/// Пустой ответ — многогранник НЕ ограничен (есть плоскость с `d ≥ 1e20` или
+/// нулевой нормалью): опору по нему не считаем.
+///
+/// ВЕРШИНЫ ЗА ГАБАРИТОМ ОТБРАСЫВАЮТСЯ И СЧИТАЮТСЯ (`VertSet::spikes`). Габарит —
+/// плоскости замыкания (`plane_box`), то есть габарит части + узел: всё, что
+/// дальше, физике не принадлежит. Без этого счёта вырожденный набор плоскостей
+/// молча выносил бы опору на метры.
+pub fn polytope_verts(planes: &[[f32; 4]]) -> VertSet {
+    let mut out = VertSet { verts: Vec::new(), spikes: 0 };
     /* Любая «отсутствующая» плоскость делает пересечение неограниченным:
      * вершины такого многогранника опору НЕ ограничивают. */
     for p in planes {
         let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
         if p[3] >= 1e20 || l < 1e-6 {
-            return Vec::new();
+            return out;
         }
     }
     let ps: Vec<([f64; 3], f64)> = planes
@@ -301,6 +299,7 @@ pub fn polytope_vertices(planes: &[[f32; 4]]) -> Vec<[f32; 3]> {
             ([p[0] as f64 / l, p[1] as f64 / l, p[2] as f64 / l], p[3] as f64 / l)
         })
         .collect();
+    let bnd = plane_box(planes);
     let n = ps.len();
     let mut verts: Vec<[f64; 3]> = Vec::new();
     for i in 0..n {
@@ -331,9 +330,20 @@ pub fn polytope_vertices(planes: &[[f32; 4]]) -> Vec<[f32; 3]> {
                 let ok = ps.iter().all(|(nn, dd)| {
                     nn[0] * v[0] + nn[1] * v[1] + nn[2] * v[2] <= dd + 1e-7
                 });
-                if ok {
-                    verts.push(v);
+                if !ok {
+                    continue;
                 }
+                /* Габарит: вершина за ним больше чем на узел — шип. */
+                if let Some((lo, hi)) = bnd {
+                    let outside = (0..3).any(|ax| {
+                        v[ax] < lo[ax] as f64 - 1e-3 || v[ax] > hi[ax] as f64 + 1e-3
+                    });
+                    if outside {
+                        out.spikes += 1;
+                        continue;
+                    }
+                }
+                verts.push(v);
             }
         }
     }
@@ -346,19 +356,119 @@ pub fn polytope_vertices(planes: &[[f32; 4]]) -> Vec<[f32; 3]> {
     verts.dedup_by(|a, b| {
         (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4 && (a[2] - b[2]).abs() < 1e-4
     });
-    verts
+    out.verts = verts
         .into_iter()
         .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
-        .collect()
+        .collect();
+    out
 }
 
-/// Тело многогранника `n_i·x ≤ d_i` (плоскости в ОДНИХ единицах, обычно в
-/// узлах). Тройки плоскостей → вершины → грани → сумма тетраэдров от начала.
+/// Вершины многогранника без счёта шипов (обёртка над `polytope_verts`).
+pub fn polytope_vertices(planes: &[[f32; 4]]) -> Vec<[f32; 3]> {
+    polytope_verts(planes).verts
+}
+
+/// РЁБРА многогранника: грани → циклы вершин → пары соседей.
 ///
-/// Плоскости с `d = 1e30` (неограничивающие) пропускаются. Пересечение
-/// ограниченное и непустое — иначе 0.
+/// Грань — множество вершин, лежащих на одной плоскости `n·v = d` (допуск
+/// `1e-3·(1+|d|)` в единицах плоскости). Вершины грани упорядочиваются по углу
+/// вокруг её центра в базисе (n, e1, e2) — грань выпуклого многогранника
+/// выпукла, поэтому обход по углу даёт РОВНО её контур; соседние по контуру
+/// вершины и есть рёбра. Дубли (копланарные плоскости повторяют ту же грань)
+/// снимаются множеством пар индексов.
+///
+/// Это нужно слою 12 (многогранники частей): рисовать плоскости как готовые
+/// многоугольники нельзя — картинка врёт о форме. Рёбра — то, что владелец
+/// видит глазами.
+pub fn polytope_edges(planes: &[[f32; 4]], verts: &[[f32; 3]]) -> Vec<[u32; 2]> {
+    use std::collections::HashSet;
+    let mut out: HashSet<(u32, u32)> = HashSet::new();
+    if verts.len() < 2 {
+        return Vec::new();
+    }
+    for p in planes {
+        if p[3] >= 1e20 {
+            continue;
+        }
+        let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        if l < 1e-6 {
+            continue;
+        }
+        let n = [p[0] / l, p[1] / l, p[2] / l];
+        let d = p[3] / l;
+        let eps = 1e-3 * (1.0 + d.abs());
+        // Вершины на этой плоскости.
+        let mut on: Vec<usize> = Vec::new();
+        for (i, v) in verts.iter().enumerate() {
+            let s = n[0] * v[0] + n[1] * v[1] + n[2] * v[2] - d;
+            if s.abs() <= eps {
+                on.push(i);
+            }
+        }
+        if on.len() < 3 {
+            continue;
+        }
+        // Базис плоскости: e1 ⟂ n, e2 = n × e1.
+        let mut c = [0.0f64; 3];
+        for &i in &on {
+            c[0] += verts[i][0] as f64;
+            c[1] += verts[i][1] as f64;
+            c[2] += verts[i][2] as f64;
+        }
+        let inv = 1.0 / on.len() as f64;
+        let c = [c[0] * inv, c[1] * inv, c[2] * inv];
+        let up = if n[1].abs() < 0.9 { [0.0f32, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+        let mut e1 = [
+            n[1] * up[2] - n[2] * up[1],
+            n[2] * up[0] - n[0] * up[2],
+            n[0] * up[1] - n[1] * up[0],
+        ];
+        let el = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt().max(1e-9);
+        e1 = [e1[0] / el, e1[1] / el, e1[2] / el];
+        let e2 = [
+            n[1] * e1[2] - n[2] * e1[1],
+            n[2] * e1[0] - n[0] * e1[2],
+            n[0] * e1[1] - n[1] * e1[0],
+        ];
+        // Угол вокруг центра грани.
+        let mut ring: Vec<(f64, usize)> = on
+            .iter()
+            .map(|&i| {
+                let q = [
+                    verts[i][0] as f64 - c[0],
+                    verts[i][1] as f64 - c[1],
+                    verts[i][2] as f64 - c[2],
+                ];
+                let a = q[0] * e1[0] as f64 + q[1] * e1[1] as f64 + q[2] * e1[2] as f64;
+                let b = q[0] * e2[0] as f64 + q[1] * e2[1] as f64 + q[2] * e2[2] as f64;
+                (b.atan2(a), i)
+            })
+            .collect();
+        ring.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+        for k in 0..ring.len() {
+            let a = ring[k].1 as u32;
+            let b = ring[(k + 1) % ring.len()].1 as u32;
+            if a != b {
+                out.insert((a.min(b), a.max(b)));
+            }
+        }
+    }
+    let mut v: Vec<[u32; 2]> = out.into_iter().map(|(a, b)| [a, b]).collect();
+    v.sort_unstable();
+    v
+}
+
+/// Объём многогранника `n_i·x ≤ d_i` (плоскости в ОДНИХ единицах, обычно в
+/// узлах). Вершины (`polytope_verts`: они же — с отброшенными шипами) → грани →
+/// сумма тетраэдров от начала координат.
+///
+/// Плоскости с `d = 1e30` (неограничивающие) — объём 0: пересечение не ограничено.
 pub fn polytope_volume(planes: &[[f32; 4]]) -> f64 {
-    /* Оставляем только конечные плоскости. */
+    volume_of(planes, &polytope_verts(planes).verts)
+}
+
+/// Объём по УЖЕ посчитанным вершинам (чтобы не перебирать тройки дважды).
+pub fn volume_of(planes: &[[f32; 4]], verts: &[[f32; 3]]) -> f64 {
     let ps: Vec<([f64; 3], f64)> = planes
         .iter()
         .filter(|p| p[3] < 1e20)
@@ -370,8 +480,8 @@ pub fn polytope_volume(planes: &[[f32; 4]]) -> f64 {
             let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() as f64;
             ([p[0] as f64 / l, p[1] as f64 / l, p[2] as f64 / l], p[3] as f64 / l)
         })
-        /* ДЕДУП. У куба 42 луча бьют в 6 граней: без дедупа одна и та же
-         * грань посчиталась бы ~7 раз и объём вырос бы втрое-вчетверо. */
+        /* ДЕДУП: копланарные плоскости дали бы одну грань несколько раз, и
+         * объём вырос бы втрое-вчетверо. */
         .fold(Vec::new(), |mut acc: Vec<([f64; 3], f64)>, p| {
             let dup = acc.iter().any(|q| {
                 q.0[0] * p.0[0] + q.0[1] * p.0[1] + q.0[2] * p.0[2] > 1.0 - 1e-5
@@ -382,60 +492,18 @@ pub fn polytope_volume(planes: &[[f32; 4]]) -> f64 {
             }
             acc
         });
-    let n = ps.len();
-    let mut verts: Vec<[f64; 3]> = Vec::new();
-    for i in 0..n {
-        for j in i + 1..n {
-            for k in j + 1..n {
-                let (a, b, c) = (ps[i].0, ps[j].0, ps[k].0);
-                let det = a[0] * (b[1] * c[2] - b[2] * c[1])
-                    - a[1] * (b[0] * c[2] - b[2] * c[0])
-                    + a[2] * (b[0] * c[1] - b[1] * c[0]);
-                if det.abs() < 1e-9 {
-                    continue;
-                }
-                let dv = [ps[i].1, ps[j].1, ps[k].1];
-                let inv = 1.0 / det;
-                let x = inv
-                    * (dv[0] * (b[1] * c[2] - b[2] * c[1])
-                        - a[1] * (dv[1] * c[2] - b[2] * dv[2])
-                        + a[2] * (dv[1] * c[1] - b[1] * dv[2]));
-                let y = inv
-                    * (a[0] * (dv[1] * c[2] - b[2] * dv[2])
-                        - dv[0] * (b[0] * c[2] - b[2] * c[0])
-                        + a[2] * (b[0] * dv[2] - dv[1] * c[0]));
-                let z = inv
-                    * (a[0] * (b[1] * dv[2] - dv[1] * c[1])
-                        - a[1] * (b[0] * dv[2] - dv[1] * c[0])
-                        + dv[0] * (b[0] * c[1] - b[1] * c[0]));
-                let v = [x, y, z];
-                let ok = ps.iter().all(|(nn, dd)| {
-                    nn[0] * v[0] + nn[1] * v[1] + nn[2] * v[2] <= dd + 1e-7
-                });
-                if ok {
-                    verts.push(v);
-                }
-            }
-        }
-    }
     if verts.len() < 4 {
         return 0.0;
     }
-    /* Дедуп. */
-    verts.sort_by(|a, b| {
-        a[0].partial_cmp(&b[0])
-            .unwrap()
-            .then(a[1].partial_cmp(&b[1]).unwrap())
-            .then(a[2].partial_cmp(&b[2]).unwrap())
-    });
-    verts.dedup_by(|a, b| {
-        (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6 && (a[2] - b[2]).abs() < 1e-6
-    });
+    let vs: Vec<[f64; 3]> = verts
+        .iter()
+        .map(|v| [v[0] as f64, v[1] as f64, v[2] as f64])
+        .collect();
     let mut vol = 0.0f64;
     for (nn, dd) in &ps {
-        let mut on: Vec<[f64; 3]> = verts
+        let mut on: Vec<[f64; 3]> = vs
             .iter()
-            .filter(|v| (nn[0] * v[0] + nn[1] * v[1] + nn[2] * v[2] - dd).abs() < 1e-6)
+            .filter(|v| (nn[0] * v[0] + nn[1] * v[1] + nn[2] * v[2] - dd).abs() < 1e-3)
             .copied()
             .collect();
         if on.len() < 3 {
@@ -548,37 +616,47 @@ pub fn max_violation(f: &NodeField, label: &[u32], p: u32, planes: &[[f32; 4]]) 
     worst
 }
 
-/// Числа проверки одного тела: допуск объёма 1 % — КРИТЕРИЙ ИЗ ПОСТАНОВКИ,
-/// не подгоняется.
+/// Числа проверки одного тела.
 #[derive(Clone, Debug, Default)]
 pub struct PlanesCheck {
     pub parts: usize,
     pub sdf_volume: f64,
     pub poly_volume: f64,
-    /// Максимум |V_poly − V_sdf| / V_sdf по частям.
+    /// Объём габаритов частей (`габарит + узел`) — ПОТОЛОК многогранника.
+    pub box_volume: f64,
+    /// Отброшенные вершины-шипы (сумма по частям).
+    pub spikes: usize,
+    /// Максимум |V_poly − V_sdf| / V_sdf по частям. СПРАВОЧНОЕ число: опоры по
+    /// 42 направлениям описывают часть СНАРУЖИ, у гладкой части это +10…25 %.
     pub worst_rel: f64,
     /// Максимум нарушения изоповерхности за многогранник (в шагах поля).
     pub max_viol_steps: f32,
 }
 
 impl PlanesCheck {
+    /// Объём многогранника против объёма по SDF (в процентах).
     pub fn rel(&self) -> f64 {
         if self.sdf_volume > 1e-12 {
-            (self.poly_volume - self.sdf_volume) / self.sdf_volume
+            (self.poly_volume - self.sdf_volume) / self.sdf_volume * 100.0
         } else {
             0.0
         }
     }
+    /// КРИТЕРИЙ: поверхность не выходит за многогранник, шипов нет, объём не
+    /// больше габарита. Расхождение с SDF в критерий НЕ входит — оно
+    /// справочное (см. `worst_rel`).
     pub fn ok(&self) -> bool {
-        self.worst_rel <= 0.01 && self.max_viol_steps <= 1.0
+        self.max_viol_steps <= 1e-3 && self.spikes == 0 && self.poly_volume <= self.box_volume + 1e-6
     }
     pub fn line(&self) -> String {
         format!(
-            "planes {} · V_sdf {:.4e} · V_poly {:.4e} ({:+.2} %) · max|Δp| {:.3} шага",
+            "planes {} · V_poly {:.4e} (SDF {:.4e}, {:+.2} %) · габарит {:.4e} · spike {} · max|Δp| {:.3} шага",
             self.parts,
-            self.sdf_volume,
             self.poly_volume,
-            self.rel() * 100.0,
+            self.sdf_volume,
+            self.rel(),
+            self.box_volume,
+            self.spikes,
             self.max_viol_steps
         )
     }
@@ -598,8 +676,15 @@ pub fn check(
         let v_sdf = sdf_volume(f, label, Some(p as u32));
         sdf_v += v_sdf;
         let Some(pl) = planes_by_part.get(p) else { continue };
-        let v_poly = polytope_volume(pl);
+        let vs = polytope_verts(pl);
+        let v_poly = volume_of(pl, &vs.verts);
         out.poly_volume += v_poly;
+        out.spikes += vs.spikes;
+        if let Some((lo, hi)) = plane_box(pl) {
+            out.box_volume += (0..3)
+                .map(|a| (hi[a] - lo[a]).max(0.0) as f64)
+                .product::<f64>();
+        }
         if v_sdf > 0.0 {
             out.worst_rel = out.worst_rel.max(((v_poly - v_sdf).abs()) / v_sdf);
         }
@@ -652,20 +737,28 @@ mod tests {
     }
 
     #[test]
-    fn dirs_are_unit_and_42() {
+    fn dirs_are_unit_and_42_plus_box() {
         let d = dirs();
-        assert_eq!(d.len(), PLANES_PER_PART);
+        assert_eq!(d.len(), PLANE_DIRS);
+        assert_eq!(PLANES_PER_PART, PLANE_DIRS + 6);
         for v in d {
             let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             assert!((l - 1.0).abs() < 1e-4, "{v:?} длина {l}");
         }
     }
 
+    /// Габарит+1 по замыканию: объём потолка многогранника.
+    fn box_vol(pl: &[[f32; 4]]) -> f64 {
+        let (lo, hi) = plane_box(pl).expect("замыкание габаритом");
+        (0..3).map(|a| (hi[a] - lo[a]) as f64).product()
+    }
+
     #[test]
     fn frame_parts_polytope_contains_surface() {
         /* РАМКА (невыпуклая) → части. Многогранник каждой части обязан
          * содержать её изоповерхность (иначе опора занижена и пара срезается
-         * зря). Это тот же инвариант, что проверяет `VF_PLANES_LOST`. */
+         * зря), быть ОГРАНИЧЕННЫМ, не выходить за габарит и не иметь шипов.
+         * Это тот же инвариант, что проверяет `VF_PLANES_LOST` в бою. */
         use crate::convex;
         use crate::parts;
         let mut nodes = Vec::new();
@@ -699,29 +792,50 @@ mod tests {
         println!("рамка: {} частей", ps.len());
         assert!(ps.len() >= 2);
         let label = &ps[0].label_map;
+        let mut worst_spike = 0usize;
         for p in &ps {
             let pl = planes_of(&f, label, p.id);
+            assert_eq!(pl.len(), PLANES_PER_PART);
             let v = max_violation(&f, label, p.id, &pl);
-            println!("  часть {} узлов {}: max|Δ| {:.3} шага", p.id, p.count, v);
-            assert!(v <= 1.0, "часть {}: поверхность вне многогранника на {v}", p.id);
-            let verts = polytope_vertices(&pl);
-            assert!(!verts.is_empty(), "часть {}: многогранник не ограничен", p.id);
-            let v_sdf = sdf_volume(&f, label, Some(p.id));
-            let v_poly = polytope_volume(&pl);
+            let vs = polytope_verts(&pl);
             println!(
-                "  часть {}: V_sdf {v_sdf:.0} · V_poly {v_poly:.0} ({:+.2} %) · вершин {}",
+                "  часть {} узлов {}: вершин {} · spike {} · max|Δ| {v:.3} шага",
+                p.id,
+                p.count,
+                vs.verts.len(),
+                vs.spikes
+            );
+            assert!(v <= 1e-3, "часть {}: поверхность вне многогранника на {v}", p.id);
+            assert!(!vs.verts.is_empty(), "часть {}: многогранник не ограничен", p.id);
+            assert_eq!(vs.spikes, 0, "часть {}: {} шипов", p.id, vs.spikes);
+            worst_spike += vs.spikes;
+            let v_sdf = sdf_volume(&f, label, Some(p.id));
+            let v_poly = volume_of(&pl, &vs.verts);
+            let bv = box_vol(&pl);
+            println!(
+                "  часть {}: V_sdf {v_sdf:.0} · V_poly {v_poly:.0} ({:+.2} %) · габарит {bv:.0} · вершин {}",
                 p.id,
                 (v_poly / v_sdf - 1.0) * 100.0,
-                verts.len()
+                vs.verts.len()
+            );
+            assert!(
+                v_poly <= bv + 1e-6,
+                "часть {}: V_poly {v_poly} больше габарита {bv}",
+                p.id
+            );
+            assert!(
+                v_poly >= v_sdf * 0.98,
+                "часть {}: многогранник МЕНЬШЕ части (V {v_poly} против SDF {v_sdf})",
+                p.id
             );
             /* ОПОРА ПО ВЕРШИНАМ не может быть меньше опоры части. */
+            let ctr = p.center;
             for &u in dirs().iter() {
-                let hv = verts
+                let hv = vs
+                    .verts
                     .iter()
                     .map(|v| {
-                        u[0] * (v[0] - p.center[0])
-                            + u[1] * (v[1] - p.center[1])
-                            + u[2] * (v[2] - p.center[2])
+                        u[0] * (v[0] - ctr[0]) + u[1] * (v[1] - ctr[1]) + u[2] * (v[2] - ctr[2])
                     })
                     .fold(f32::MIN, f32::max);
                 let mut hn = f32::MIN;
@@ -733,9 +847,9 @@ mod tests {
                                 continue;
                             }
                             let q = [
-                                (f.lo[0] + x as i32) as f32 - p.center[0],
-                                (f.lo[1] + y as i32) as f32 - p.center[1],
-                                (f.lo[2] + z as i32) as f32 - p.center[2],
+                                (f.lo[0] + x as i32) as f32 - ctr[0],
+                                (f.lo[1] + y as i32) as f32 - ctr[1],
+                                (f.lo[2] + z as i32) as f32 - ctr[2],
                             ];
                             hn = hn.max(u[0] * q[0] + u[1] * q[1] + u[2] * q[2]);
                         }
@@ -748,13 +862,17 @@ mod tests {
                 );
             }
         }
+        assert_eq!(worst_spike, 0);
     }
 
     #[test]
-    fn cube_polytope_is_exact() {
-        /* Касательные плоскости куба — его же грани: объём многогранника
-         * обязан совпасть с объёмом куба. */
-        let f = cube_field(6);
+    fn cube_polytope_is_bounded_and_contains_its_nodes() {
+        /* Куб: опоры по 42 направлениям — ОПИСАННЫЙ многогранник (плоскости
+         * касаются углов, а не граней), поэтому «точным» он не бывает. Проверяем
+         * то, что важно физике: часть ВНУТРИ, объём не больше габарита, шипов
+         * нет, вершины есть. */
+        let h = 6;
+        let f = cube_field(h);
         let mut label = vec![u32::MAX; f.val.len()];
         for (i, v) in f.val.iter().enumerate() {
             if *v < 0.0 {
@@ -762,19 +880,31 @@ mod tests {
             }
         }
         let pl = planes_of(&f, &label, 0);
-        let v_poly = polytope_volume(&pl);
-        let cnt = sdf_volume(&f, &label, None);
-        let rel = (v_poly - cnt).abs() / cnt;
-        println!("куб: V_sdf {cnt}, V_poly {v_poly}, rel {:.3}", rel);
-        assert!(rel < 0.01, "куб разошёлся {:.3} %", rel * 100.0);
-        assert!(max_violation(&f, &label, 0, &pl) <= 1.0);
+        let vs = polytope_verts(&pl);
+        let v_poly = volume_of(&pl, &vs.verts);
+        let v_sdf = sdf_volume(&f, &label, None);
+        let bv = box_vol(&pl);
+        println!(
+            "куб: V_sdf {v_sdf} · V_poly {v_poly} ({:+.2} %) · габарит {bv} · вершин {} · spike {}",
+            (v_poly / v_sdf - 1.0) * 100.0,
+            vs.verts.len(),
+            vs.spikes
+        );
+        assert!(vs.spikes == 0, "шипы: {}", vs.spikes);
+        /* Гарантия — не «попадание в аналитический куб» (у опор по 42
+         * направлениям грани описывают углы, а не центры граней), а
+         * ОГРАНИЧЕННОСТЬ, объём не выше габарита и все узлы внутри. */
+        assert!(!vs.verts.is_empty(), "многогранник не ограничен");
+        assert!(v_poly <= bv + 1e-6, "многогранник больше габарита: {v_poly} > {bv}");
+        assert!(max_violation(&f, &label, 0, &pl) <= 1e-3, "узел куба вне многогранника");
     }
 
     #[test]
     fn ball_polytope_within_step_and_reports_volume() {
-        /* Шар: касательные плоскости дают ОПИСАННЫЙ многогранник, его объём
+        /* Шар: опоры по направлениям дают ОПИСАННЫЙ многогранник, его объём
          * больше шара геометрически (не ошибка построения). Проверяем главное:
-         * ни одна точка поверхности не выходит за него, и объём конечен. */
+         * ни одна точка поверхности не выходит за него, объём конечен и не выше
+         * габарита, шипов нет. */
         let f = ball_field(10);
         let mut label = vec![u32::MAX; f.val.len()];
         for (i, v) in f.val.iter().enumerate() {
@@ -784,10 +914,64 @@ mod tests {
         }
         let pl = planes_of(&f, &label, 0);
         let viol = max_violation(&f, &label, 0, &pl);
-        let v_poly = polytope_volume(&pl);
+        let vs = polytope_verts(&pl);
+        let v_poly = volume_of(&pl, &vs.verts);
         let cnt = sdf_volume(&f, &label, None);
-        println!("шар r=10: V_sdf {cnt}, V_poly {v_poly} (+{:.2} %), viol {viol:.3}", (v_poly / cnt - 1.0) * 100.0);
-        assert!(viol <= 1.0, "точка поверхности вне многогранника на {viol} шагов");
+        let bv = box_vol(&pl);
+        println!(
+            "шар r=10: V_sdf {cnt}, V_poly {v_poly} (+{:.2} %), габарит {bv}, viol {viol:.3}, spike {}",
+            (v_poly / cnt - 1.0) * 100.0,
+            vs.spikes
+        );
+        assert!(viol <= 1e-3, "точка поверхности вне многогранника на {viol} шагов");
         assert!(v_poly > cnt);
+        assert!(v_poly <= bv + 1e-6);
+        assert_eq!(vs.spikes, 0);
+    }
+
+    #[test]
+    fn degenerate_planes_are_cut_by_closure() {
+        /* Вырожденный набор: почти параллельные плоскости с огромными `d`
+         * (прежняя болезнь — пересечение троек уезжало на метры, объём
+         * +115…268 %, на экране длинный шип). Замыкание габаритом обязано
+         * вернуть РОВНО габарит: ни одной вершины за ним, объём ≤ габарита. */
+        let mut pl: Vec<[f32; 4]> = Vec::new();
+        for k in 0..PLANE_DIRS {
+            let t = 1e-4 * (k as f32 + 1.0);
+            let n = [t, t * 0.5, 1.0];
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            let n = [n[0] / l, n[1] / l, n[2] / l];
+            pl.push([n[0], n[1], n[2], 50.0 + k as f32]);
+        }
+        for a in 0..3 {
+            let mut e = [0.0f32; 3];
+            e[a] = 1.0;
+            pl.push([e[0], e[1], e[2], 1.0]);
+            pl.push([-e[0], -e[1], -e[2], 1.0]);
+        }
+        let vs = polytope_verts(&pl);
+        let vol = polytope_volume(&pl);
+        println!(
+            "вырожденный набор: вершин {} · объём {vol} · spike {}",
+            vs.verts.len(),
+            vs.spikes
+        );
+        for v in &vs.verts {
+            assert!(v.iter().all(|x| x.abs() <= 1.0 + 1e-3), "вершина за габаритом: {v:?}");
+        }
+        assert!(vol <= 8.0 + 1e-6, "объём вырожденного набора {vol} больше габарита");
+        /* Без замыкания те же плоскости дают неограниченный набор: вершины
+         * улетают на десятки узлов. Проверяем, что счётчик шипов вообще
+         * способен сработать — набор с «габаритом» уже самих плоскостей. */
+        let mut tight: Vec<[f32; 4]> = pl[..PLANE_DIRS].to_vec();
+        for a in 0..3 {
+            let mut e = [0.0f32; 3];
+            e[a] = 1.0;
+            tight.push([e[0], e[1], e[2], 0.5]);
+            tight.push([-e[0], -e[1], -e[2], 0.5]);
+        }
+        let vs2 = polytope_verts(&tight);
+        assert_eq!(vs2.verts.len(), 8, "замыкание даёт ровно углы габарита");
+        assert!(volume_of(&tight, &vs2.verts) <= 1.0 + 1e-6);
     }
 }

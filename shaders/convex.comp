@@ -52,10 +52,11 @@ layout(std430, binding = 6) buffer PartsT { vec4 ptab[]; };
 /* Число частей тела по слоту: 0 — разложения нет, тело считается ОДНОЙ
  * частью во весь свой габарит (см. `sdf_pairs_parts.comp`). */
 layout(std430, binding = 7) buffer PartCnt { uint pcnt[]; };
-/* ОПОРНЫЕ ПЛОСКОСТИ ЧАСТЕЙ (режим PLANES, 13): 42 vec4 на часть,
+/* ОПОРНЫЕ ПЛОСКОСТИ ЧАСТЕЙ (режим PLANES, 13): PLANES_PER_PART vec4 на часть,
  * строка (слот * MAX_PARTS + часть) * PLANES_PER_PART. Плоскость — `n·x ≤ d`,
- * в АБСОЛЮТНЫХ индексах узлов поля. Читает широкий проход пар
- * (`sdf_pairs_parts.comp`) и дебаггера слой многогранников. */
+ * в АБСОЛЮТНЫХ индексах узлов поля: 42 опоры по направлениям + 6 плоскостей
+ * замыкания габаритом (последние, `±e_a`). Читает широкий проход пар
+ * (`sdf_pairs_parts.comp`) и слой многогранников дебаггера. */
 layout(std430, binding = 8) buffer Planes { vec4 planes[]; };
 /* НАРУШЕНИЕ МНОГОГРАННИКА по части (режимы VIOL/SHIFT): максимум
  * `n_k·x − d_k` по ВСЕМ занятым узлам части, в упорядоченном uint
@@ -70,6 +71,11 @@ layout(push_constant) uniform PC {
 
 const uint EMPTY = 0xFFFFFFFFu;
 const uint MAX_PARTS = 64u;
+/* Запас опоры вдоль направления, узлы (изоповерхность — на полушаге за
+ * крайним узлом) и запас замыкания габаритом. Числа — те же, что
+ * `part_planes::PLANE_MARGIN`/`BOX_MARGIN` (проверяет `shader_caps_match_sim`). */
+const float PLANE_MARGIN = 0.5;
+const float BOX_MARGIN = 1.0;
 /* Смещения слов описания части. */
 const uint M_COUNT = 0u;
 const uint M_SURF = 1u;
@@ -93,11 +99,17 @@ const float SURFACE_BAND = 1.5;
 /* Сколько поверхностных узлов обязано попасть в выборку части: меньше —
  * статистики нет, часть дробится по одной ступеньке сетки (см. `convex::MIN_SURF`). */
 const uint MIN_SURF = 8u;
-/* Плоскостей на часть: 12 вершин икосаэдра + 30 середин рёбер. Совпадает с
- * `part_planes::PLANES_PER_PART` (проверяет `shader_caps_match_sim`). */
-const uint PLANES_PER_PART = 42u;
-const uint PART_VERTS = 80u;
-/* vec4 на часть: [0] — число вершин, [1..=42] — плоскости, [43..] — вершины. */
+/* Направлений опоры на часть: 12 вершин икосаэдра + 30 середин рёбер. */
+const uint PLANE_DIRS = 42u;
+/* Плоскостей на часть: 42 опоры по направлениям + 6 замыкания габаритом.
+ * Совпадает с `part_planes::PLANES_PER_PART` (проверяет `shader_caps_match_sim`). */
+const uint PLANES_PER_PART = 48u; /* = PLANE_DIRS + 6, литералом: тест парсит */
+/* Вершин многогранника на часть: у многогранника из 42 граней ровно 2·F−4 = 80
+ * вершин (формула Эйлера для тривалентного), запас — на 6 плоскостей замыкания
+ * и численный мусор. Не влезло — часть остаётся без опоры (см. хост). */
+const uint PART_VERTS = 96u;
+/* vec4 на часть: [0] — число вершин (+ [1] — счётчик шипов), [2..] — плоскости,
+ * затем вершины. Порядок совпадает с `sim::PART_SLOT_VEC4`. */
 const uint PART_SLOT_VEC4 = 1u + PLANES_PER_PART + PART_VERTS;
 
 /* 42 направления икосферы. Вершины — те же, что в `part_planes::ICO_VERTS`. */
@@ -471,12 +483,28 @@ void main() {
     }
 
     if (mode == 13u) {
-        /* PLANES: 42 ОПОРНЫЕ ПЛОСКОСТИ части. Луч из центроида по 42
-         * направлениям икосферы до изоповерхности; в точке выхода — нормаль
-         * поля, плоскость `n·x ≤ d`, `d = n·p`. Если луч вышел из ЧАСТИ, а
-         * поле ещё отрицательно (грань разреза), нормаль — ось разреза: разрезы
-         * разложения аксиальны, и грань лежит на габарите части. Плоскости —
-         * в АБСОЛЮТНЫХ индексах узлов (как габариты в `part_tab`). */
+        /* PLANES: ОПОРЫ ПО НАПРАВЛЕНИЯМ + ЗАМЫКАНИЕ ГАБАРИТОМ.
+         *
+         * Для направления `u` (42 точки икосферы) плоскость ставится по
+         * НОРМАЛИ ЛУЧА: `n = u`, `d = max по занятым узлам части (u·(p−c)) +
+         * запас`. Это опора вдоль `u`, поэтому часть лежит под каждой
+         * плоскостью ПО ПОСТРОЕНИЮ — при любой форме, гладкой или нет, и без
+         * всякой трассировки. Остриё ловится само: оно и есть максимум вдоль
+         * `u`.
+         *
+         * Шесть плоскостей габарита (`±e_a`, габарит + узел) ЗАМЫКАЮТ
+         * многогранник: он ограничен ВСЕГДА. Раньше плоскости шли по нормали
+         * поля и у почти параллельных пар плоскостей вершина уезжала на метры
+         * (длинный шип на экране, объём +115…268 %).
+         *
+         * ЦЕНТР — ЦЕНТР МАСС части (центроид занятых узлов). На ГЕОМЕТРИЮ он НЕ
+         * ВЛИЯЕТ: `d = u·c + max по узлам u·(p−c)` тождественно равно
+         * `max по узлам u·p` — член `u·c` сокращается, поэтому искать «почему
+         * центр не влияет» не нужно. Малые координаты относительно `c` — только
+         * численная гигиена (меньше сокращения разрядов).
+         *
+         * Плоскости — в АБСОЛЮТНЫХ индексах узлов (как габариты в `part_tab`).
+         */
         if (gid >= MAX_PARTS) {
             return;
         }
@@ -490,80 +518,45 @@ void main() {
         if (cnt == 0u) {
             return;
         }
-        vec3 c = vec3(float(meta[midx(gid, M_SUM + 0u)]),
-                      float(meta[midx(gid, M_SUM + 1u)]),
-                      float(meta[midx(gid, M_SUM + 2u)])) / float(cnt);
-        float cv = at3(int(round(c.x)), int(round(c.y)), int(round(c.z)));
-        /* Центр вне части (тонкая дуга): плоскостей нет, опора не ограничена. */
-        if (cv >= 0.0) {
-            return;
-        }
         vec3 lo_i = vec3(float(int(pc.lo_slot.x)), float(int(pc.lo_slot.y)),
                          float(int(pc.lo_slot.z)));
         vec3 blo = vec3(float(meta[midx(gid, M_LO + 0u)]), float(meta[midx(gid, M_LO + 1u)]),
                         float(meta[midx(gid, M_LO + 2u)]));
         vec3 bhi = vec3(float(meta[midx(gid, M_HI + 0u)]), float(meta[midx(gid, M_HI + 1u)]),
                         float(meta[midx(gid, M_HI + 2u)]));
-        float max_ext = max(bhi.x - blo.x, max(bhi.y - blo.y, bhi.z - blo.z)) + 1.0;
-        float max_t = 3.0 * max_ext + 4.0;
-        vec3 dimsf = vec3(float(nx() - 1u), float(ny() - 1u), float(nz() - 1u));
-        for (uint k = 0u; k < PLANES_PER_PART; ++k) {
-            vec3 u = ico_dir(k);
-            float t = 0.0;
-            vec3 prev = c;
-            float pv = cv;
-            for (int it = 0; it < 256; ++it) {
-                t += max(-pv * 0.8, 0.5);
-                if (t > max_t) {
-                    break;
-                }
-                vec3 cur = c + u * t;
-                if (any(lessThan(cur, vec3(0.0))) || any(greaterThan(cur, dimsf))) {
-                    break;
-                }
-                ivec3 q = ivec3(round(cur));
-                float v = at3(q.x, q.y, q.z);
-                if (v >= 0.0) {
-                    /* Пересечение нуля между prev и cur. */
-                    float den = pv - v;
-                    float fr = den > 1e-6 ? clamp(pv / den, 0.0, 1.0) : 0.0;
-                    vec3 pt = mix(prev, cur, fr);
-                    vec3 n = grad_node(pt);
-                    if (length(n) < 0.5) {
-                        break;
+        vec3 c = vec3(float(meta[midx(gid, M_SUM + 0u)]), float(meta[midx(gid, M_SUM + 1u)]),
+                      float(meta[midx(gid, M_SUM + 2u)])) / float(cnt);
+        /* Направления — в локальный массив: `ico_dir` для k ≥ 12 нормирует. */
+        vec3 dir[PLANE_DIRS];
+        float sup[PLANE_DIRS];
+        for (uint k = 0u; k < PLANE_DIRS; ++k) {
+            dir[k] = ico_dir(k);
+            sup[k] = -1e30;
+        }
+        /* ОДИН проход по узлам габарита части: чтение узла оплачивает все 42
+         * опоры. Трассировки по полю нет — цена это узлы × 42 умножения. */
+        for (int z = int(blo.z); z <= int(bhi.z); ++z) {
+            for (int y = int(blo.y); y <= int(bhi.y); ++y) {
+                for (int x = int(blo.x); x <= int(bhi.x); ++x) {
+                    if (part[idx3(x, y, z)] != gid) {
+                        continue;
                     }
-                    float d = dot(n, pt + lo_i);
-                    planes[base + k] = vec4(n, d);
-                    break;
-                }
-                if (part[idx3(q.x, q.y, q.z)] != gid) {
-                    /* Грань разреза: ось — та, по которой точка дальше всего
-                     * от габарита части; плоскость по габариту содержит часть. */
-                    vec3 pt = 0.5 * (prev + cur);
-                    int axis = 0;
-                    float best = -1e30;
-                    float sg = 1.0;
-                    for (int a = 0; a < 3; ++a) {
-                        float up = pt[a] - (bhi[a] + 0.5);
-                        float dn = (blo[a] - 0.5) - pt[a];
-                        float dm = max(up, dn);
-                        if (dm > best) {
-                            best = dm;
-                            axis = a;
-                            sg = up >= dn ? 1.0 : -1.0;
-                        }
+                    vec3 q = vec3(float(x), float(y), float(z)) - c;
+                    for (uint k = 0u; k < PLANE_DIRS; ++k) {
+                        sup[k] = max(sup[k], dot(dir[k], q));
                     }
-                    float bb = sg > 0.0
-                        ? (bhi[axis] + 0.5 + lo_i[axis])
-                        : -(blo[axis] - 0.5 + lo_i[axis]);
-                    vec3 n = vec3(0.0);
-                    n[axis] = sg;
-                    planes[base + k] = vec4(n, bb);
-                    break;
                 }
-                prev = cur;
-                pv = v;
             }
+        }
+        for (uint k = 0u; k < PLANE_DIRS; ++k) {
+            planes[base + k] = vec4(dir[k], dot(dir[k], c + lo_i) + sup[k] + PLANE_MARGIN);
+        }
+        /* Замыкание габаритом: ±e_a по габариту части плюс BOX_MARGIN узла. */
+        for (uint a = 0u; a < 3u; ++a) {
+            vec3 e = vec3(0.0);
+            e[a] = 1.0;
+            planes[base + PLANE_DIRS + a] = vec4(e, bhi[a] + BOX_MARGIN + lo_i[a]);
+            planes[base + PLANE_DIRS + 3u + a] = vec4(-e, -(blo[a] - BOX_MARGIN + lo_i[a]));
         }
         return;
     }
@@ -598,10 +591,11 @@ void main() {
     }
 
     if (mode == 15u) {
-        /* SHIFT: касательные плоскости части могут резать её же, если часть
-         * НЕ выпукла (дефект до 5 %). Сдвигаем ВСЕ плоскости наружу на
-         * измеренный максимум нарушения — многогранник становится содержащим
-         * часть по построению, и опора уже не занижает. */
+        /* SHIFT: страховка на невыпуклость. При опорах по направлениям
+         * нарушения `n·x > d` по занятым узлам НЕТ по построению (v ≤ 0), так
+         * что сдвиг вырождается в ноль. Не трогаем только замыкание
+         * (`PLANE_DIRS..`): это граница габарита, а не опора поверхности, и
+         * сдвиг наружу раздул бы многогранник ровно так, как раньше. */
         if (gid >= MAX_PARTS) {
             return;
         }
@@ -612,7 +606,7 @@ void main() {
             return;
         }
         uint base = (slot * MAX_PARTS + gid) * PART_SLOT_VEC4 + 1u;
-        for (uint k = 0u; k < PLANES_PER_PART; ++k) {
+        for (uint k = 0u; k < PLANE_DIRS; ++k) {
             if (planes[base + k].w < 1e20) {
                 planes[base + k].w += v + 0.05;
             }
