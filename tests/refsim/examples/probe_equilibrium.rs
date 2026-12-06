@@ -242,6 +242,7 @@ fn main() {
     let mut hist: Vec<f64> = Vec::new();
     let mut rxn_max = 0.0f64;
     let mut worst_pen = 0.0f64;
+    let mut t20: Option<usize> = None;
     for t in 0..ticks {
         w.step(0.05, sub, it);
         let g = w.gpu.read_bodies()[slot];
@@ -253,6 +254,9 @@ fn main() {
             th0 = th;
         }
         hist.push(th);
+        if th > 20.0 && t20.is_none() {
+            t20 = Some(t + 1);
+        }
         worst_pen = worst_pen.max(-lowest_y(&w.bodies[slot], pos, q));
         /* ПЛЕЧО: |r × n| по контактам со статикой. */
         let cs = w.gpu.read_contacts();
@@ -300,8 +304,9 @@ fn main() {
     let swing = (tail - th0).abs();
     println!(
         "  ИТОГ {name}: θ0 {th0:.2}° → {tail:.2}° (|Δ| {swing:.2}°) · равновесие к такту {t_equ} \
-         ({:.2} с) · |r×n| макс {:.4} м (0.1·h = {:.4}) · проникновение макс {:.4} м",
+         ({:.2} с) · наклон>20° на такте {:?} · |r×n| макс {:.4} м (0.1·h = {:.4}) · проникновение макс {:.4} м",
         t_equ as f64 * 0.05,
+        t20,
         rxn_max,
         0.1 * hsize,
         worst_pen

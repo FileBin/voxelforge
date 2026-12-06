@@ -101,6 +101,107 @@ void main() {
     bool warm_on = (int(pc.hi.w) & 16) == 0;
     uint n = lc[i];
     if (n > uint(CAP)) n = uint(CAP);
+
+    /* ================= «ЦЕНТР + МОМЕНТ»: СВЁРТКА ПЯТНА В ОДНУ СВЯЗЬ =====
+     * Делается ОДИН раз за подшаг (здесь), а не в каждой из 50 итераций
+     * солвера. Для каждой пары: c = Σw·r/Σw (w — глубина), n = normalize(Σw·n),
+     * pen — максимум глубины; в point.w кладётся ПОМЕТКА (радиус пятна + 10),
+     * чтобы солвер не искал точки повторно. Импульсы в meta обнулены: прогрев
+     * в этом режиме начинается с нуля (свёрнутая связь не имеет точки, к
+     * которой привязан старый λ). Старый путь сюда не заходит — бит 0. */
+    bool center = (int(pc.hi.w) & 1024) != 0;
+    if (center) {
+        uint m = 0u;
+        for (uint k = 0u; k < n; k++) {
+            int j = list[i * uint(CAP) + k].meta.x;
+            bool first = true;
+            for (uint q = 0u; q < k; q++) {
+                if (list[i * uint(CAP) + q].meta.x == j) { first = false; break; }
+            }
+            if (!first) continue;
+            float wsum = 0.0;
+            vec3 csum = vec3(0.0);
+            vec3 nsum = vec3(0.0);
+            float pen = -1e9;
+            float rmax2 = 0.0;
+            uint cnt = 0u;
+            for (uint l = 0u; l < n; l++) {
+                C c2 = list[i * uint(CAP) + l];
+                if (c2.meta.x != j) continue;
+                if (any(isnan(c2.point)) || any(isinf(c2.point))
+                    || any(isnan(c2.n_pen)) || any(isinf(c2.n_pen))) continue;
+                float dp = (c2.point.w < 0.5) ? c2.point.w : c2.n_pen.w;
+                float ww = max(dp, 0.0);
+                vec3 rv = c2.point.xyz - x.pos_r.xyz;
+                wsum += ww;
+                csum += ww * rv;
+                nsum += ww * c2.n_pen.xyz;
+                pen = max(pen, c2.n_pen.w);
+                rmax2 = max(rmax2, dot(rv, rv));
+                cnt++;
+            }
+            if (cnt == 0u) continue;
+            vec3 cl;
+            if (wsum > 1e-9) {
+                cl = csum / wsum;
+            } else {
+                vec3 s = vec3(0.0);
+                uint eq = 0u;
+                for (uint l = 0u; l < n; l++) {
+                    C c2 = list[i * uint(CAP) + l];
+                    if (c2.meta.x != j) continue;
+                    s += c2.point.xyz - x.pos_r.xyz;
+                    eq++;
+                }
+                cl = (eq > 0u) ? s / float(eq) : vec3(0.0);
+            }
+            vec3 nn = nsum;
+            if (dot(nn, nn) > 1e-12) nn = normalize(nn);
+            else nn = list[i * uint(CAP) + k].n_pen.xyz;
+            if (dot(nn, nn) < 1e-12) continue;
+
+            /* ПОЛУРАЗМЕР ПЯТНА В СТОРОНУ ВЫНОСА ЦМ (Reff) — опорная функция
+             * выпуклой оболочки пятна в направлении u (от ЦД к ЦМ), а не
+             * максимальный разброс точек.
+             *
+             * ПОЧЕМУ НАПРАВЛЕННЫЙ. Реакция односторонняя: центр давления может
+             * уехать внутри пятна не дальше его КРАЯ В ЭТУ СТОРОНУ. У тела на
+             * ребре пятно — ЛИНИЯ: разброс вдоль линии большой (половина
+             * ширины), а вбок — микроны. Прежний `sqrt(rmax2)` (и даже разброс
+             * вокруг ЦД) брал максимум по всем направлениям, и тело на ребре
+             * получало полный бюджет момента λ·0.16 — то есть стояло, хотя
+             * опрокидывающий момент веса опереться мог только на линию.
+             *
+             * ЦМ ровно над ЦД — направление не задано, берём максимальный
+             * разброс (симметричное пятно: любое направление равноценно). */
+            vec3 clp = cl - nn * dot(cl, nn);
+            float off = length(clp);
+            vec3 u = (off > 1e-6) ? clp / off : vec3(0.0);
+            float reff = 0.0;
+            float rf2 = 0.0;
+            for (uint l = 0u; l < n; l++) {
+                C c2 = list[i * uint(CAP) + l];
+                if (c2.meta.x != j) continue;
+                if (any(isnan(c2.point)) || any(isinf(c2.point))) continue;
+                vec3 d = (c2.point.xyz - x.pos_r.xyz) - cl;
+                d -= nn * dot(d, nn);
+                rf2 = max(rf2, dot(d, d));
+                if (off > 1e-6) reff = max(reff, dot(d, u));
+            }
+            if (off <= 1e-6) reff = sqrt(rf2);
+            C rep;
+            rep.meta = ivec4(j, 0, 0, 0);
+            rep.n_pen = vec4(nn, pen);
+            rep.point = vec4(x.pos_r.xyz + cl, reff + 10.0);
+            list[i * uint(CAP) + m] = rep;
+            m++;
+        }
+        lc[i] = m;
+        /* Прогрев в этом режиме не применяем: свёрнутая связь начинается с
+         * нуля, иначе старый импульс точки приложился бы в её ЦЕНТР. */
+        b[i] = x;
+        return;
+    }
     /* ПРОГРЕВ — ТОЛЬКО У ПОЧТИ ПОКОЯЩЕГОСЯ ТЕЛА. Приближение имеет смысл, когда
      * контакт жил и в прошлом подшаге: тот же партнёр, та же точка, та же
      * нагрузка. У движущегося тела контакт транзиентный, а в кэше лежит

@@ -99,6 +99,326 @@ void main() {
     uint cid = i * uint(CAP) + k;
     C c = list[cid];
     int j = c.meta.x;
+
+    /* ================= «ЦЕНТР + МОМЕНТ» (бит 1024, VF_MANIFOLD=center) =====
+     * Пятно пары свёрнуто в ОДНУ связь:
+     *   c = Σ wᵢrᵢ / Σ wᵢ (wᵢ — глубина точки), n = normalize(Σ wᵢnᵢ);
+     *   J = суммарный импульс, момент разброса τ сохраняется отдельной парой
+     *   через центр давления cp (линейное давление по пятну).
+     * Эффективная масса — с плечом c−COM и ТЕНЗОРОМ инерции, как у обычного
+     * контакта. Решает только ПЕРВЫЙ контакт пары в списке тела (представитель),
+     * остальные пишут нулевой импульс. Старый путь ниже не тронут: при бите 0
+     * сюда не заходим вовсе. */
+    if ((int(pc.hi.w) & 1024) != 0) {
+        /* БЫСТРЫЙ ПУТЬ: `integrate.comp` уже свернул пару в ОДНУ запись
+         * (point.w = радиус пятна + 10). В итерациях солвера нет ни одного
+         * прохода по точкам — только одна связь: J в c, трение и угловой
+         * момент τ (он же момент разброса Σ(rᵢ−c)×Jᵢ). Прогрев в этом режиме
+         * выключен (см. integrate): λ начинается с нуля. */
+        if (c.point.w > 10.0) {
+            Body om = bin[j];
+            vec3 posi = me.pos_r.xyz;
+            float dt = pc.prm0.x;
+            float mu = pc.prm0.w;
+            vec3 nn = c.n_pen.xyz;
+            float pen = c.n_pen.w;
+            vec3 cl = c.point.xyz - posi;
+            /* Reff — выступ пятна В СТОРОНУ выноса ЦМ (считает integrate):
+             * дальше него центр давления уехать не может. Это не «радиус
+             * пятна»: у контакта-линии вдоль линии он большой, а вбок — ноль. */
+            float Rpatch = c.point.w - 10.0;
+            if (any(isnan(nn)) || any(isinf(nn)) || any(isnan(cl)) || any(isinf(cl))) return;
+
+            /* Восстановление в свёрнутом режиме не поддерживается: цель пришлось
+             * бы хранить в point.w, а там пометка. По умолчанию e = 0. */
+            if ((int(pc.hi.w) & 256) != 0) return;
+
+            /* ЦЕНТР ДАВЛЕНИЯ, А НЕ ЦЕНТР ПЯТНА.
+             *
+             * Реакция пятна — односторонняя: давление не может тянуть, оно
+             * может только сместиться по пятну. Значит точка приложения
+             * нормального импульса — та, что ПОД ЦМ, в пределах пятна
+             * (cl_perp — насколько ЦМ ушёл от ЦД в плоскости). Раньше импульс
+             * всегда прикладывался в ЦД, и у тела, стоящего на ребре с ЦМ ВНЕ
+             * пятна, плечо реакции пропадало: момент веса не на что было
+             * опереться, и тело не опрокидывалось.
+             *
+             * room — сколько хода центра давления ОСТАЛОСЬ после этого сдвига:
+             * ровно столько момента может дать наклон давления (связь τ ниже).
+             * ЦМ вне пятна → room = 0: наклону момента взять неоткуда, пятно
+             * обязано отпустить, и тело опрокидывается моментом самой реакции
+             * r×N — как в поточечном режиме. */
+            vec3 cl_perp = cl - nn * dot(cl, nn);
+            float off = length(cl_perp);
+            vec3 cp_shift = (off > 1e-6) ? -cl_perp * min(1.0, Rpatch / off) : vec3(0.0);
+            float room = max(Rpatch - off, 0.0);
+            vec3 rself = cl + cp_shift;
+            vec3 rother = (posi + rself) - om.pos_r.xyz;
+            vec3 v = me.vel_m.xyz;
+            vec3 w = me.ang_i.xyz;
+            float im = me.vel_m.w;
+            float oim = om.vel_m.w;
+            vec3 vrel = (om.vel_m.xyz + cross(om.ang_i.xyz, rother))
+                      - (v + cross(w, rself));
+            float vn = dot(vrel, nn);
+            float wn = im + oim + ang_inv_mass(me, rself, nn) + ang_inv_mass(om, rother, nn);
+            if (!(wn > 0.0)) return;
+            float sgn = -1.0;
+            float push = (pen < 0.0) ? pen / dt : 0.0;
+            float inv = 1.0 / float(max(uint(lc[i]), 1u));   /* связей у тела */
+
+            float ln = fof(c.meta.y);
+            vec2 lt = vec2(fof(c.meta.z), fof(c.meta.w));
+            float dln = (push - vn) / wn * inv;
+            float ln_new = max(ln + RELAX * dln, 0.0);
+            vec3 P = nn * (ln_new - ln);
+
+            vec3 t1, t2;
+            tangents(nn, t1, t2);
+            float w1 = im + oim + ang_inv_mass(me, rself, t1) + ang_inv_mass(om, rother, t1);
+            float w2 = im + oim + ang_inv_mass(me, rself, t2) + ang_inv_mass(om, rother, t2);
+            if (mu > 0.0 && w1 > 0.0 && w2 > 0.0) {
+                float vt1 = dot(vrel, t1);
+                float vt2 = dot(vrel, t2);
+                vec2 lt_new = lt + vec2(-vt1 / w1, -vt2 / w2) * inv * RELAX;
+                float cap = mu * ln_new;
+                float mag = length(lt_new);
+                if (mag > cap && mag > 0.0) lt_new *= cap / mag;
+                P += t1 * (lt_new.x - lt.x) + t2 * (lt_new.y - lt.y);
+                lt = lt_new;
+            }
+            ln = ln_new;
+
+            /* НАКЛОН ДАВЛЕНИЯ (τ) — момент-ПАРА от линейного распределения
+             * давления по пятну, а не связь «ω_rel·t = 0».
+             *
+             * Что здесь физика: давление по пятну может быть наклонено, и
+             * наклон даёт пару сил — момент, который сопротивляется КРЕНУ
+             * пятна (ω_rel·t ≠ 0) в пределах, пока давление остаётся
+             * неотрицательным. Предел этого наклона — сколько хода центра
+             * давления ещё осталось после сдвига cp под ЦМ, то есть `room`.
+             * Момент-пара входит в бюджет |τ| ≤ λ·room.
+             *
+             * ЧЕМ ЭТО ОТЛИЧАЕТСЯ ОТ ПРЕЖНЕГО. Раньше потолок был λ·R, где R —
+             * РАССТОЯНИЕ ОТ ЦМ ДО КОНТАКТА (у высокого тела ≈ половина
+             * высоты). При таком потолке пара всегда могла погасить ω: тело
+             * на ребре стояло как вкопанное, потому что «сопротивление
+             * повороту» было сильнее опрокидывающего момента веса. Теперь
+             * потолок — остаток хода ЦД: ЦМ вне пятна (room = 0) → пары НЕТ
+             * вовсе, и работает только момент самой реакции r×N, направленный
+             * В СТОРОНУ опрокидывания. Одностороннее пятно отпускает. */
+            vec3 Tt = vec3(0.0);
+            if (room > 1e-6 && ln > 0.0) {
+                vec3 wrel = om.ang_i.xyz - w;
+                float capT = ln * room;
+                float K1 = dot(inv_i_world(me, t1), t1) + dot(inv_i_world(om, t1), t1);
+                float K2 = dot(inv_i_world(me, t2), t2) + dot(inv_i_world(om, t2), t2);
+                if (K1 > 1e-9) Tt += t1 * clamp(-dot(wrel, t1) / K1 * RELAX * inv, -capT, capT);
+                if (K2 > 1e-9) Tt += t2 * clamp(-dot(wrel, t2) / K2 * RELAX * inv, -capT, capT);
+            }
+
+            vec3 dv = P * (im * sgn);
+            vec3 dw = inv_i_world(me, cross(rself, P) + Tt) * sgn;
+            c.meta = ivec4(j, fbits(ln), fbits(lt.x), fbits(lt.y));
+            list[cid] = c;
+            imp[2u * id] = vec4(dv, 0.0);
+            imp[2u * id + 1u] = vec4(dw, 0.0);
+            return;
+        }
+        /* Не представитель — у пары уже есть первая точка в этом списке. */
+        for (uint l = 0u; l < k; l++) {
+            if (list[i * uint(CAP) + l].meta.x == j) return;
+        }
+        Body om = bin[j];
+        vec3 posi = me.pos_r.xyz;
+        vec3 v = me.vel_m.xyz;
+        vec3 w = me.ang_i.xyz;
+        float im = me.vel_m.w;
+        float oim = om.vel_m.w;
+        float mu = pc.prm0.w;
+        float dt = pc.prm0.x;
+
+        /* ---- 1. свернуть пятно: c, n, глубина, разброс глубин ---- */
+        float wsum = 0.0;
+        vec3 csum = vec3(0.0);
+        vec3 nsum = vec3(0.0);
+        float pen = -1e9;
+        float rmax2 = 0.0;      /* max|rᵢ|² — плечо пятна для потолка τ */
+        uint cnt = 0u;
+        for (uint l = 0u; l < n; l++) {
+            C cc = list[i * uint(CAP) + l];
+            if (cc.meta.x != j) continue;
+            if (any(isnan(cc.point)) || any(isinf(cc.point))
+                || any(isnan(cc.n_pen)) || any(isinf(cc.n_pen))) continue;
+            /* Глубина ЭТОЙ точки; `point.w >= 0.5` — старый путь, глубина общая. */
+            float dp = (cc.point.w < 0.5) ? cc.point.w : cc.n_pen.w;
+            float ww = max(dp, 0.0);
+            wsum += ww;
+            csum += ww * (cc.point.xyz - posi);
+            nsum += ww * cc.n_pen.xyz;
+            pen = max(pen, cc.n_pen.w);
+            vec3 rv = cc.point.xyz - posi;
+            rmax2 = max(rmax2, dot(rv, rv));
+            cnt++;
+        }
+        if (cnt == 0u) return;
+        vec3 cl;
+        if (wsum > 1e-9) {
+            cl = csum / wsum;
+        } else {
+            /* Глубины нет (спекулятивный контакт) — вес 1. */
+            vec3 s = vec3(0.0);
+            for (uint l = 0u; l < n; l++) {
+                C cc = list[i * uint(CAP) + l];
+                if (cc.meta.x != j) continue;
+                s += cc.point.xyz - posi;
+            }
+            cl = s / float(cnt);
+        }
+        vec3 nn = nsum;
+        if (dot(nn, nn) > 1e-12) nn = normalize(nn); else nn = c.n_pen.xyz;
+        if (any(isnan(nn)) || any(isinf(nn)) || dot(nn, nn) < 1e-12) return;
+        /* ВЫСТУП ПЯТНА В СТОРОНУ ВЫНОСА ЦМ (опорная функция выпуклой оболочки
+         * пятна в направлении u) — дальше него центр давления не уедет.
+         * См. быстрый путь: максимум разброса по всем направлениям для
+         * контакта-линии даёт ложный «полный бюджет» и тело не опрокидывается. */
+        vec3 cl_perp = cl - nn * dot(cl, nn);
+        float off = length(cl_perp);
+        vec3 u = (off > 1e-6) ? cl_perp / off : vec3(0.0);
+        float reff = 0.0;
+        float rf2 = 0.0;
+        for (uint l = 0u; l < n; l++) {
+            C cc = list[i * uint(CAP) + l];
+            if (cc.meta.x != j) continue;
+            vec3 d = (cc.point.xyz - posi) - cl;
+            d -= nn * dot(d, nn);
+            rf2 = max(rf2, dot(d, d));
+            if (off > 1e-6) reff = max(reff, dot(d, u));
+        }
+        if (off <= 1e-6) reff = sqrt(rf2);
+        /* Центр давления под ЦМ в пределах пятна; room — остаток хода. */
+        float Rf = reff;
+        vec3 cp_shift = (off > 1e-6) ? -cl_perp * min(1.0, Rf / off) : vec3(0.0);
+        float room = max(Rf - off, 0.0);
+
+        vec3 rself = cl + cp_shift;
+        vec3 rother = (posi + rself) - om.pos_r.xyz;
+        vec3 vrel = (om.vel_m.xyz + cross(om.ang_i.xyz, rother))
+                  - (v + cross(w, rself));
+        float vn = dot(vrel, nn);
+        /* Знаменатель — с плечом c−COM и настоящим тензором. */
+        float wn = im + oim + ang_inv_mass(me, rself, nn) + ang_inv_mass(om, rother, nn);
+        if (!(wn > 0.0)) return;
+        float sgn = -1.0;
+
+        /* ---- восстановление: та же цель по ЦМ, что и в поточечном пути ---- */
+        if ((int(pc.hi.w) & 256) != 0) {
+            if (pen < vn * dt) return;
+            float e = max(me.rest_pad.x, om.rest_pad.x);
+            if (e <= 0.0 || vn >= -BOUNCE_MIN) return;
+            float vn_c = dot(om.vel_m.xyz - v, nn);
+            float vn_ref = min(vn_c, vn);
+            float tgt = -e * (vn_ref < -1e-6 ? vn_ref : vn);
+            c.point.w = -(tgt + 1.0);
+            list[cid] = c;
+            return;
+        }
+        float rest_tgt = (c.point.w < -1.0) ? (-c.point.w - 1.0) : 0.0;
+        float push = (pen < 0.0) ? max(pen / dt, rest_tgt) : rest_tgt;
+
+        /* ---- число РАЗНЫХ партнёров (Jacobi делит на число СВЯЗЕЙ,
+         *      а не точек). Битовая маска: у тела в упаковке ≤ 32 соседей;
+         *      партнёр вне диапазона считается отдельным (переоценка —
+         *      безопасная сторона, импульс только меньше). ---- */
+        uint npi = 0u;
+        uint seeni = 0u;
+        for (uint l = 0u; l < n; l++) {
+            int pj = list[i * uint(CAP) + l].meta.x;
+            if (pj >= 0 && pj < 32) {
+                uint b = 1u << uint(pj);
+                if ((seeni & b) == 0u) { seeni |= b; npi++; }
+            } else {
+                npi++;
+            }
+        }
+        uint no = min(lc[j], uint(CAP));
+        uint npj = 0u;
+        uint seenj = 0u;
+        for (uint l = 0u; l < no; l++) {
+            int pj = list[j * uint(CAP) + l].meta.x;
+            if (pj >= 0 && pj < 32) {
+                uint b = 1u << uint(pj);
+                if ((seenj & b) == 0u) { seenj |= b; npj++; }
+            } else {
+                npj++;
+            }
+        }
+        float inv = 1.0 / float(max(max(npi, 1u), max(npj, 1u)));
+
+        /* ---- 2. ОДНА нормальная связь в c (накопленное — в представителе) ---- */
+        float ln = fof(c.meta.y);
+        vec2 lt = vec2(fof(c.meta.z), fof(c.meta.w));
+        float dln = (push - vn) / wn * inv;
+        float ln_new = max(ln + RELAX * dln, 0.0);
+        float dln_n = ln_new - ln;
+        vec3 P = nn * dln_n;
+
+        /* Трение — в той же точке c, одной связью. */
+        vec3 t1, t2;
+        tangents(nn, t1, t2);
+        float vt1 = dot(vrel, t1);
+        float vt2 = dot(vrel, t2);
+        float w1 = im + oim + ang_inv_mass(me, rself, t1) + ang_inv_mass(om, rother, t1);
+        float w2 = im + oim + ang_inv_mass(me, rself, t2) + ang_inv_mass(om, rother, t2);
+        if (mu > 0.0 && w1 > 0.0 && w2 > 0.0) {
+            vec2 lt_new = lt + vec2(-vt1 / w1, -vt2 / w2) * inv * RELAX;
+            float cap = mu * ln_new;
+            float mag = length(lt_new);
+            if (mag > cap && mag > 0.0) lt_new *= cap / mag;
+            P += t1 * (lt_new.x - lt.x) + t2 * (lt_new.y - lt.y);
+            lt = lt_new;
+        }
+        ln = ln_new;
+
+        /* ---- 3. НАКЛОН ДАВЛЕНИЯ (τ): момент-ПАРА от линейного распределения,
+         * а не связь «ω_rel·t = 0». Бюджет — остаток хода центра давления
+         * (room): ЦМ вне пятна → бюджета нет, пара не сопротивляется крену, и
+         * тело опрокидывается моментом самой реакции r×N. См. быстрый путь. */
+        vec3 Tt = vec3(0.0);
+        if (cnt > 1u && room > 1e-6 && ln > 0.0) {
+            vec3 wrel = om.ang_i.xyz - w;
+            float capT = ln * room;
+            float K1 = dot(inv_i_world(me, t1), t1) + dot(inv_i_world(om, t1), t1);
+            float K2 = dot(inv_i_world(me, t2), t2) + dot(inv_i_world(om, t2), t2);
+            if (K1 > 1e-9) {
+                float dTau1 = -dot(wrel, t1) / K1 * RELAX * inv;
+                Tt += t1 * clamp(dTau1, -capT, capT);
+            }
+            if (K2 > 1e-9) {
+                float dTau2 = -dot(wrel, t2) / K2 * RELAX * inv;
+                Tt += t2 * clamp(dTau2, -capT, capT);
+            }
+        }
+
+        vec3 dv = P * (im * sgn);
+        vec3 dw = inv_i_world(me, cross(rself, P) + Tt) * sgn;
+
+        c.meta = ivec4(j, fbits(ln), fbits(lt.x), fbits(lt.y));
+        list[cid] = c;
+        /* Чужие точки пары обнуляем: иначе следующий прогрев сложил бы их
+         * старые λ с агрегатом (двойной импульс). */
+        for (uint l = 0u; l < n; l++) {
+            if (l == k) continue;
+            C cc = list[i * uint(CAP) + l];
+            if (cc.meta.x != j) continue;
+            cc.meta = ivec4(j, fbits(0.0), fbits(0.0), fbits(0.0));
+            list[i * uint(CAP) + l] = cc;
+        }
+        imp[2u * id] = vec4(dv, 0.0);
+        imp[2u * id + 1u] = vec4(dw, 0.0);
+        return;
+    }
+
     vec3 nrm = c.n_pen.xyz;
     float pen = c.n_pen.w;
     /* КОНТАКТ С НЕЧИСЛОМ НЕ РЕШАЕТСЯ. Точка и нормаль входят в `r×P` и в
