@@ -10,13 +10,17 @@
 //! Слои — те же номера, что у `sim::dbg_layer_of` (спека
 //! `docs/plan-physics-debugger.md`): 1 боксы, 2 широкая фаза, 3 пары,
 //! 4 карта минимумов, 5 контакты, 6 импульсы, 7 депенетрация, 8 CCD,
-//! 9 интеграция, 10 сон, 11 ЦМ/отвес (выбранные тела; без выбора — все живые). Слои 2 и 4 рисуют
+//! 9 интеграция, 10 сон, 11 ЦМ/отвес (выбранные тела; без выбора — все живые),
+//! 12 многогранники частей (только выбранные тела). Слои 2 и 4 рисуют
 //! только счётчики в HUD: сетка занята внутри GPU, наружу уходят её
 //! гистограммы.
 //!
 //! Слой 11 собирается в ОТДЕЛЬНЫЙ буфер (`com_pts`/`com_cols`): кадр рисует
 //! его последним и без проверки глубины, поэтому ЦМ и отвес видны поверх тел
 //! и поверх подсветки выбора. Остальные слои идут одним буфером, как раньше.
+//! Слой 12 — такой же отдельный буфер (`plane_pts`/`plane_cols`), рисуется
+//! ПОСЛЕ слоя 11 всё так же без глубины: многогранник должен читаться внутри
+//! поверхности.
 
 use crate::dbg::{DbgPose, StageSnap, TraceTick, layer_allowed, pair_color};
 use crate::sim::CAP;
@@ -25,6 +29,27 @@ use crate::sim::CAP;
 /// `vf_view_update_lines_rgb` обрезает всё, что в неё не влезло. 4096
 /// линий — это 96 КБ вершин: больше — уже шум, который нельзя разобрать.
 pub const MAX_LINES: usize = 4096;
+
+/// Потолок формы слоя 12 (многогранники частей): у куска до ~230 рёбер и 42
+/// креста касания (по 3 линии), у худшего тела с 64 кусками это под 25 тыс.
+/// линий. 16384 — компромисс: 16384·6·4 + 16384·8·4 ≈ 900 КБ, а одно
+/// выбранное тело с разумным разложением влезает целиком. Обрезка не молчит:
+/// в `[dbg] draw` она даёт `MISMATCH`.
+pub const MAX_PLANE_LINES: usize = 16384;
+
+/// Палитра кусков: каждый кусок СВОЕГО цвета, чтобы стыки частей читались без
+/// подписей. Восемь цветов, дальше по кругу — соседние куски всё равно
+/// различаются (индексы p и p+1 никогда не совпадают).
+pub const PART_COLORS: [[f32; 3]; 8] = [
+    [1.00, 0.32, 0.28], // красный
+    [0.30, 0.95, 0.45], // зелёный
+    [0.35, 0.62, 1.00], // синий
+    [1.00, 0.86, 0.25], // жёлтый
+    [1.00, 0.45, 0.95], // розовый
+    [0.30, 0.92, 0.95], // циан
+    [1.00, 0.60, 0.20], // оранжевый
+    [0.75, 0.55, 1.00], // фиолетовый
+];
 
 /// Готовый кадр дебаггера: вершины/цвета (`MAX_LINES` не больше) и HUD.
 pub struct DbgLines {
@@ -52,6 +77,21 @@ pub struct DbgLines {
     pub com_cols: Vec<f32>,
     /// Всего линий в слое 11 (в `com_pts`).
     pub com_n: usize,
+    /// Рёбра многогранников частей (слой 12) — тоже ОТДЕЛЬНАЯ форма: рисуется
+    /// после тел и ЦМ, без теста глубины. Владелец должен видеть многогранник
+    /// и ВНУТРИ тела — иначе расхождение с поверхностью не разглядеть.
+    pub plane_pts: Vec<f32>,
+    pub plane_cols: Vec<f32>,
+    /// Сколько линий реально ушло в форму слоя 12.
+    pub plane_n: usize,
+    /// Сколько линий слой 12 должен был дать по геометрии (рёбра + 3 на
+    /// крест касания). Расхождение с `plane_n` — обрезка/нечисла: в
+    /// `[dbg] draw` это `MISMATCH`.
+    pub plane_expected: usize,
+    /// HUD-строка слоя 12 (ASCII, панель 5x7).
+    pub plane_hud: String,
+    /// Лог-строки слоя 12 (UTF-8, по строке на тело/кусок).
+    pub plane_log: String,
     /// Слой показанной стадии (0 — показан весь такт из кольца).
     pub layer: u32,
 }
@@ -61,7 +101,7 @@ impl DbgLines {
     /// По этому числу приёмка (`[dbg] draw … lines`) видит, что маркер
     /// действительно ушёл в кадр.
     pub fn total_lines(&self) -> usize {
-        self.n + self.com_n
+        self.n + self.com_n + self.plane_n
     }
 
     /// Сколько боксов стоят в РАЗНЫХ местах (допуск `tol`, м). Число боксов
@@ -104,6 +144,14 @@ impl<'a> Bld<'a> {
     fn unbounded(pts: &'a mut Vec<f32>, cols: &'a mut Vec<f32>) -> Self {
         let mut b = Self::new(pts, cols);
         b.cap = usize::MAX;
+        b
+    }
+
+    /// Сборка со СВОИМ потолком (слой 12): форма на окне выделена под него же,
+    /// поэтому обрезка на стороне сборки и на стороне формы совпадают.
+    fn capped(pts: &'a mut Vec<f32>, cols: &'a mut Vec<f32>, cap: usize) -> Self {
+        let mut b = Self::new(pts, cols);
+        b.cap = cap;
         b
     }
 
@@ -329,6 +377,183 @@ fn highlight_selected(b: &mut Bld, poses: &[DbgPose], slots: &[u32]) {
         b.wire(obb_center(p), [r; 3], [1.0, 0.95, 0.25], 1.0);
         b.wire(obb_center(p), [end_radius(p); 3], [1.0, 1.0, 0.75], 1.0);
     }
+}
+
+/// СЛОЙ 12 — МНОГОГРАННИКИ ЧАСТЕЙ ВЫБРАННОГО ТЕЛА.
+///
+/// Что рисуется: рёбра многогранника `n_i·x ≤ d_i` каждого куска (вершины и
+/// рёбра собраны хостом на запекании, см. `live::publish_parts`) СВОИМ цветом
+/// куска + маленькие кресты в точках касания плоскостей на изоповерхности.
+/// Только выбранные тела: нет выбора — нет ни одной линии (приёмка смотрит
+/// `planes 0`), это не «покажи всё», как у контактов.
+///
+/// Почему отдельная форма: кадр рисует её ПОСЛЕ тел и без теста глубины
+/// (xray) — многогранник обязан быть виден ВНУТРИ поверхности, иначе
+/// расхождение «многогранник ↔ изоповерхность» не увидеть.
+struct PlaneOut {
+    pts: Vec<f32>,
+    cols: Vec<f32>,
+    /// Фактически нарисованные линии (после потолка формы).
+    n: usize,
+    /// Ожидаемые по геометрии: рёбра + 3 линии на крест.
+    expected: usize,
+    /// Панель (ASCII): сводка по первому выбранному телу.
+    hud: String,
+    /// Консоль (UTF-8): сводка и, если кусков ≤ 8, строка на каждый кусок.
+    log: String,
+}
+
+impl PlaneOut {
+    fn none() -> Self {
+        Self { pts: Vec::new(), cols: Vec::new(), n: 0, expected: 0, hud: String::new(), log: String::new() }
+    }
+}
+
+/// Полуразмер креста касания, м. Линии тоньше пикселя пайплайн не рисует,
+/// поэтому крест — именно крестик 2.4 см, а не точка.
+const PLANE_CROSS: f32 = 0.012;
+
+/// Объём в m³: обычные тела — 4 знака после запятой (как в отчёте владельца
+/// `V 0.0487`), совсем мелкие осколки — экспонентой, чтобы не читать `0.0000`.
+fn fmt_vol(v: f32) -> String {
+    if v.abs() >= 1e-3 { format!("{v:.4}") } else { format!("{v:.2e}") }
+}
+
+/// Миллиметры: от 1 мм — целыми (`4 мм`), мельче — с десятыми (`0.4 мм`).
+fn fmt_mm(m: f32) -> String {
+    let mm = m * 1000.0;
+    if mm >= 1.0 { format!("{mm:.0}") } else { format!("{mm:.1}") }
+}
+
+/// Узел поля → мир: `rot(quat, shift + v·step) + pos` — ровно `part_world`
+/// из `sdf_pairs_parts.comp` (там же смысл `shift` и `step`).
+fn part_world(p: &DbgPose, pb: &crate::dbg::DbgPartBody, v: [f32; 3]) -> [f32; 3] {
+    let l = [
+        pb.shift[0] + v[0] * pb.step,
+        pb.shift[1] + v[1] * pb.step,
+        pb.shift[2] + v[2] * pb.step,
+    ];
+    let r = rot(p.quat, l);
+    [p.pos[0] + r[0], p.pos[1] + r[1], p.pos[2] + r[2]]
+}
+
+fn plane_layer(
+    poses: &[DbgPose],
+    slots: &[u32],
+    parts: &[crate::dbg::DbgPartBody],
+) -> PlaneOut {
+    if slots.is_empty() || parts.is_empty() {
+        return PlaneOut::none();
+    }
+    let mut out = PlaneOut::none();
+    let mut pts = Vec::new();
+    let mut cols = Vec::new();
+    let mut hud_parts: Vec<String> = Vec::new();
+    let mut logs: Vec<String> = Vec::new();
+    {
+        let mut b = Bld::capped(&mut pts, &mut cols, MAX_PLANE_LINES);
+        for &slot in slots {
+            let Some(p) = pose_by_slot(poses, slot) else { continue };
+            if !p.alive || p.nan || !p.pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let Some(pb) = parts.iter().find(|b| b.id == p.id) else { continue };
+            let k = pb.parts.len();
+            if k == 0 {
+                continue;
+            }
+            let mut vol = 0.0f32;
+            let mut sdf = 0.0f32;
+            let mut dev = 0.0f32;
+            let mut edges_tot = 0usize;
+            /* Шипы — из ТОГО ЖЕ перебора вершин, что строит опору физики:
+             * число не может разойтись с тем, что отбросила физика. */
+            let mut spikes = 0usize;
+            let mut per: Vec<String> = Vec::new();
+            for (pi, part) in pb.parts.iter().enumerate() {
+                let rgb = PART_COLORS[pi % PART_COLORS.len()];
+                /* Крест светлее куска: он лежит НА грани, и тем же тоном
+                 * слился бы с её ребром. */
+                let lit = [
+                    rgb[0] * 0.55 + 0.45,
+                    rgb[1] * 0.55 + 0.45,
+                    rgb[2] * 0.55 + 0.45,
+                ];
+                let wv: Vec<[f32; 3]> = part.verts.iter().map(|v| part_world(p, pb, *v)).collect();
+                for e in &part.edges {
+                    if let (Some(a), Some(c)) =
+                        (wv.get(e[0] as usize), wv.get(e[1] as usize))
+                    {
+                        b.line(*a, *c, rgb, 0.95);
+                    }
+                }
+                for tp in &part.touch {
+                    let w = part_world(p, pb, *tp);
+                    for ax in 0..3 {
+                        let mut a = w;
+                        let mut c = w;
+                        a[ax] -= PLANE_CROSS;
+                        c[ax] += PLANE_CROSS;
+                        b.line(a, c, lit, 0.85);
+                    }
+                }
+                out.expected += part.edges.len() + part.touch.len() * 3;
+                vol += part.vol_m3;
+                sdf += part.sdf_m3;
+                dev = dev.max(part.dev_m);
+                spikes += part.spikes;
+                edges_tot += part.edges.len();
+                if k <= 8 {
+                    per.push(part_line(pi, k, part));
+                }
+            }
+            let rel = if sdf > 0.0 { (vol / sdf - 1.0) * 100.0 } else { 0.0 };
+            let head = format!(
+                "id {} · кусков {k} · рёбер {edges_tot} · V {} (SDF {}, {rel:+.1}%) · max|Δ| {} мм · плоскостей {}/кусок · spike {}",
+                p.id,
+                fmt_vol(vol),
+                fmt_vol(sdf),
+                fmt_mm(dev),
+                crate::part_planes::PLANES_PER_PART,
+                spikes
+            );
+            logs.push(format!("planes: {head}"));
+            logs.extend(per.into_iter().map(|s| format!("planes:   {s}")));
+            hud_parts.push(format!(
+                "planes: id {} parts {k} edges {edges_tot} V {} (SDF {}, {rel:+.1}%) max|d| {} mm spike {spikes}",
+                p.id,
+                fmt_vol(vol),
+                fmt_vol(sdf),
+                fmt_mm(dev)
+            ));
+        }
+        out.n = b.n;
+    }
+    out.pts = pts;
+    out.cols = cols;
+    out.hud = hud_parts.join(" | ");
+    out.log = logs.join("\n");
+    out
+}
+
+/// Строка ОДНОГО куска: рёбра, объём против SDF, отклонение, плоскости.
+fn part_line(i: usize, k: usize, part: &crate::dbg::DbgPart) -> String {
+    let rel = if part.sdf_m3 > 0.0 {
+        (part.vol_m3 / part.sdf_m3 - 1.0) * 100.0
+    } else {
+        0.0
+    };
+    format!(
+        "кусок {}/{} · рёбер {} · V {} (SDF {}, {rel:+.1}%) · max|Δ| {} мм · плоскостей {}/{}",
+        i,
+        k.saturating_sub(1),
+        part.edges.len(),
+        fmt_vol(part.vol_m3),
+        fmt_vol(part.sdf_m3),
+        fmt_mm(part.dev_m),
+        part.planes_n,
+        crate::part_planes::PLANES_PER_PART
+    )
 }
 
 /// ЦМ И ОТВЕС (слой 11). Только выбранные тела: крест 3×10 см в центре масс,
@@ -989,6 +1214,18 @@ pub fn draw_tick(t: &TraceTick, layer_set: u32) -> DbgLines {
 /// ХОТЯ БЫ ОДНО выбранное тело; сами выбранные подсвечены. Фильтр живёт ТОЛЬКО
 /// здесь: физика и тайминг о выборе не знают.
 pub fn draw_tick_sel(t: &TraceTick, layer_set: u32, sel: &[u64]) -> DbgLines {
+    draw_tick_sel_parts(t, layer_set, sel, &[])
+}
+
+/// То же + многогранники частей (слой 12): `parts` — геометрия выбранных тел
+/// из общего дебаггера. Пустой срез = данных нет; слой тогда пуст, но это не
+/// ошибка: так выглядят тела, запечённые до включения дебаггера.
+pub fn draw_tick_sel_parts(
+    t: &TraceTick,
+    layer_set: u32,
+    sel: &[u64],
+    parts: &[crate::dbg::DbgPartBody],
+) -> DbgLines {
     let mut pts = Vec::new();
     let mut cols = Vec::new();
     let mut b = Bld::new(&mut pts, &mut cols);
@@ -1039,6 +1276,15 @@ pub fn draw_tick_sel(t: &TraceTick, layer_set: u32, sel: &[u64]) -> DbgLines {
     // В наборе «контакты» хвост HUD несёт и короткую строку ЦМ.
     let com_hud = com_hud_for(layer_set, com.hud, com.short);
     let com_log = com.log;
+    /* Слой 12 (многогранники частей) — по выбранным телам, отдельной формой.
+     * Считается ПОСЛЕ слоёв: структура линий другая (рёбра + кресты), и
+     * смешивать её с общим буфером слоёв нельзя — форма рисуется последней и
+     * без теста глубины. */
+    let plane = if on(12) {
+        plane_layer(&t.poses, &sel_slots, parts)
+    } else {
+        PlaneOut::none()
+    };
     /* Соседи выбранных — СИНИМ ТИНТОМ МЕША (кадр, `view_mesh.frag`), а не
      * линиями оверлея: здесь боксов у соседей нет вовсе, счётчик `boxes`
      * от выбора не растёт. Выбранные — янтарной рамкой поверх слоёв. */
@@ -1059,6 +1305,10 @@ pub fn draw_tick_sel(t: &TraceTick, layer_set: u32, sel: &[u64]) -> DbgLines {
     if !com_hud.is_empty() {
         hud.push_str(" | ");
         hud.push_str(&com_hud);
+    }
+    if !plane.hud.is_empty() {
+        hud.push_str(" | ");
+        hud.push_str(&plane.hud);
     }
     /* Число пар/контактов ПОСЛЕ фильтра — отдельным сегментом: по нему видно,
      * что набор расширяет выбор до объединения (`filter pairs 2/11` для двух
@@ -1090,6 +1340,12 @@ pub fn draw_tick_sel(t: &TraceTick, layer_set: u32, sel: &[u64]) -> DbgLines {
         com_pts,
         com_cols,
         com_n,
+        plane_pts: plane.pts,
+        plane_cols: plane.cols,
+        plane_n: plane.n,
+        plane_expected: plane.expected,
+        plane_hud: plane.hud,
+        plane_log: plane.log,
         layer: 0,
     }
 }
@@ -1171,6 +1427,138 @@ pub fn pick_body(poses: &[DbgPose], origin: [f32; 3], dir: [f32; 3]) -> Option<u
     best.map(|(_, id)| id)
 }
 
+/// Попадание мышью по МНОГОГРАННИКУ части (а не по OBB).
+///
+/// Луч камеры переводится в систему УЗЛОВ тела (та же поза и `shift`/`step`, что
+/// у слоя 12: `world = rot(q, shift + v·step) + pos`), затем для каждой части
+/// решается пересечение с многогранником `n_i·x ≤ d_i`:
+///   `t_enter = max((d_i − n_i·o)/(n_i·dir))`, `t_exit = min(...)`;
+/// попадание — `t_enter ≤ t_exit` и `t_exit ≥ 0`, точка входа `max(t_enter, 0)`.
+///
+/// ПОЧЕМУ НЕ OBB: у куска разложения габарит бывает в разы больше самого куска
+/// (клин, тонкая дуга, полка рамки), и клик по пустоте внутри габарита выбирал
+/// тело. Многогранник — то, что владелец видит на слое 12, поэтому выбор обязан
+/// совпадать с картинкой.
+///
+/// Порядок отсева: OBB (дёшево) → сфера части не нужна, `t_enter` уже точный
+/// ответ. У тела БЕЗ геометрии частей (не запечено/снаряд без поля) — откат на
+/// OBB, как раньше: без данных лучшего ответа нет.
+pub fn pick_body_parts(
+    poses: &[DbgPose],
+    origin: [f32; 3],
+    dir: [f32; 3],
+    parts: &[crate::dbg::DbgPartBody],
+) -> Option<u64> {
+    let mut best: Option<(f32, u64)> = None;
+    for p in poses {
+        if !p.alive || p.nan || !p.pos.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let q = [p.quat[0], -p.quat[1], -p.quat[2], -p.quat[3]];
+        let o = rot(q, [origin[0] - p.pos[0], origin[1] - p.pos[1], origin[2] - p.pos[2]]);
+        let d = rot(q, dir);
+        /* 1) ГАБАРИТ: дешёвый отсев, луч в него не попал — тела нет. */
+        let mut tmin = f32::NEG_INFINITY;
+        let mut tmax = f32::INFINITY;
+        let mut orb = true;
+        for k in 0..3 {
+            let lo = p.box_c[k] - p.box_h[k].abs() - 0.01;
+            let hi = p.box_c[k] + p.box_h[k].abs() + 0.01;
+            if d[k].abs() < 1e-8 {
+                if o[k] < lo || o[k] > hi {
+                    orb = false;
+                    break;
+                }
+            } else {
+                let inv = 1.0 / d[k];
+                let mut t1 = (lo - o[k]) * inv;
+                let mut t2 = (hi - o[k]) * inv;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                tmin = tmin.max(t1);
+                tmax = tmax.min(t2);
+                if tmin > tmax {
+                    orb = false;
+                    break;
+                }
+            }
+        }
+        if !orb {
+            continue;
+        }
+        let obb_t = if tmin > 0.0 { tmin } else { tmax };
+        /* 2) МНОГОГРАННИКИ частей (если они есть). */
+        let mut t_hit: Option<f32> = None;
+        if let Some(pb) = parts.iter().find(|b| b.id == p.id) {
+            if pb.parts.is_empty() || pb.step <= 0.0 {
+                t_hit = None;
+            } else {
+                /* Луч в узлах: точка мира → узел = (rot(q⁻¹, w − pos) − shift)/step.
+                 * `d` уже повёрнут, остаётся снять shift и масштаб. */
+                let on = [
+                    (o[0] - pb.shift[0]) / pb.step,
+                    (o[1] - pb.shift[1]) / pb.step,
+                    (o[2] - pb.shift[2]) / pb.step,
+                ];
+                let dn = [d[0] / pb.step, d[1] / pb.step, d[2] / pb.step];
+                for part in &pb.parts {
+                    let mut te = f32::NEG_INFINITY;
+                    let mut tx = f32::INFINITY;
+                    let mut inside = true;
+                    for pl in &part.planes {
+                        if pl[3] >= 1e20 {
+                            continue;
+                        }
+                        let num = pl[3] - (pl[0] * on[0] + pl[1] * on[1] + pl[2] * on[2]);
+                        let den = pl[0] * dn[0] + pl[1] * dn[1] + pl[2] * dn[2];
+                        if den.abs() < 1e-12 {
+                            /* Луч параллелен плоскости: вне её — мимо. */
+                            if num < 0.0 {
+                                inside = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        let t = num / den;
+                        /* `n·dir > 0` — луч идёт ВДОЛЬ нормали, то есть
+                         * выходит из полупространства: это `t_exit`. Вход —
+                         * у плоскостей, в которые луч входит снаружи. */
+                        if den > 0.0 {
+                            tx = tx.min(t);
+                        } else {
+                            te = te.max(t);
+                        }
+                        if te > tx {
+                            inside = false;
+                            break;
+                        }
+                    }
+                    if !inside || tx < 0.0 {
+                        continue;
+                    }
+                    let t = te.max(0.0);
+                    t_hit = Some(match t_hit {
+                        Some(old) => old.min(t),
+                        None => t,
+                    });
+                }
+            }
+        } else {
+            /* Геометрии нет — честный откат на габарит. */
+            t_hit = Some(obb_t);
+        }
+        let Some(t) = t_hit else { continue };
+        if t <= 0.0 || !t.is_finite() {
+            continue;
+        }
+        if best.map_or(true, |(bt, _)| t < bt) {
+            best = Some((t, p.id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
 /// Приглушение «подставного» кадра: стадия без своих данных показывает
 /// последний записанный такт, и его нельзя путать с данными этой стадии.
 pub const FALLBACK_DIM: f32 = 0.35;
@@ -1202,6 +1590,10 @@ fn dimmed(mut d: DbgLines, k: f32) -> DbgLines {
     for c in d.com_cols.chunks_exact_mut(4) {
         c[3] *= k;
     }
+    // Слой 12 — тоже отдельная форма.
+    for c in d.plane_cols.chunks_exact_mut(4) {
+        c[3] *= k;
+    }
     d
 }
 
@@ -1225,6 +1617,15 @@ fn merge(into: &mut DbgLines, other: DbgLines) {
     into.com_pts.extend_from_slice(&other.com_pts);
     into.com_cols.extend_from_slice(&other.com_cols);
     into.com_n += other.com_n;
+    /* Слой 12: форма и счётчик подставного кадра не должны теряться —
+     * иначе подстановка «съедала» бы многогранники. */
+    into.plane_pts.extend_from_slice(&other.plane_pts);
+    into.plane_cols.extend_from_slice(&other.plane_cols);
+    into.plane_n += other.plane_n;
+    into.plane_expected += other.plane_expected;
+    if into.plane_log.is_empty() {
+        into.plane_log = other.plane_log.clone();
+    }
 }
 
 /// Показать одну стадию ЗАПИСАННОГО такта: слой снимка + опорные позы
@@ -1247,13 +1648,25 @@ pub fn draw_stage_with(
     draw_stage_with_sel(s, anchors, layer_set, fallback, &[])
 }
 
-/// То же с набором выбора: `sel` — id выбранных тел (пусто — показывать всё).
+/// То же, но с набором выбора: `sel` — id выбранных тел (пусто — показывать всё).
 pub fn draw_stage_with_sel(
     s: &StageSnap,
     anchors: &[DbgPose],
     layer_set: u32,
     fallback: Option<&TraceTick>,
     sel: &[u64],
+) -> DbgLines {
+    draw_stage_with_sel_parts(s, anchors, layer_set, fallback, sel, &[])
+}
+
+/// Снимок стадии + многогранники частей (слой 12).
+pub fn draw_stage_with_sel_parts(
+    s: &StageSnap,
+    anchors: &[DbgPose],
+    layer_set: u32,
+    fallback: Option<&TraceTick>,
+    sel: &[u64],
+    parts: &[crate::dbg::DbgPartBody],
 ) -> DbgLines {
     let mut pts = Vec::new();
     let mut cols = Vec::new();
@@ -1344,6 +1757,12 @@ pub fn draw_stage_with_sel(
     };
     let com_hud = com_hud_for(layer_set, com.hud, com.short);
     let com_log = com.log;
+    /* Многогранники частей (слой 12) — по позам ЭТОЙ стадии. */
+    let plane = if on(12) {
+        plane_layer(poses, &sel_slots, parts)
+    } else {
+        PlaneOut::none()
+    };
     let (n, boxes, arrows, points, centers) = (b.n, b.boxes, b.arrows, b.points, b.centers.clone());
     drop(b);
     /* Обрезки нет: см. `draw_tick_sel` — список тел не режется, форму растит
@@ -1362,6 +1781,12 @@ pub fn draw_stage_with_sel(
         com_pts,
         com_cols,
         com_n,
+        plane_pts: plane.pts,
+        plane_cols: plane.cols,
+        plane_n: plane.n,
+        plane_expected: plane.expected,
+        plane_hud: plane.hud.clone(),
+        plane_log: plane.log.clone(),
         layer: s.layer,
     };
 
@@ -1378,16 +1803,20 @@ pub fn draw_stage_with_sel(
      * и проверка `com_n == 0` навсегда выключила бы подстановку последнего
      * такта для пустой стадии в наборах «всё»/«пары»/«контакты». */
     let com_only = layer_set == 4 || (layer_set >= 100 && layer_set - 100 == 11);
-    if out.n == 0 && !com_only {
+    /* Набор «только многогранники» (5 / `VF_DBG_LAYER=12`): подставной такт
+     * залил бы поверх пустого слоя все прочие линии — та же болезнь, что у
+     * «только ЦМ». Картинка в этом наборе — ровно слой 12. */
+    let plane_only = layer_set == 5 || (layer_set >= 100 && layer_set - 100 == 12);
+    if out.n == 0 && !com_only && !plane_only {
         let what = stage_layer_empty(s, poses).unwrap_or("no data");
         let substitute = match fallback {
             // Свой слой стадии разрешён набором Tab — берём ИМЕННО его.
             Some(t) if (1..=10).contains(&s.layer) && layer_allowed(layer_set, s.layer) => {
-                Some(draw_tick_sel(t, 100 + s.layer, sel))
+                Some(draw_tick_sel_parts(t, 100 + s.layer, sel, parts))
             }
             // Иначе (служебная стадия, счётчики, слой скрыт набором) — такт
             // целиком в рамках набора: картинка та же, что была до шага.
-            Some(t) => Some(draw_tick_sel(t, layer_set, sel)),
+            Some(t) => Some(draw_tick_sel_parts(t, layer_set, sel, parts)),
             None => None,
         };
         if let Some(mut d) = substitute {
@@ -1399,11 +1828,21 @@ pub fn draw_stage_with_sel(
                 d.com_n = 0;
                 d.com.clear();
             }
+            /* То же для многогранников: своя форма уже собрана по позам
+             * стадии, вторая удвоила бы `plane_n`. */
+            if out.plane_n > 0 {
+                d.plane_pts.clear();
+                d.plane_cols.clear();
+                d.plane_n = 0;
+                d.plane_expected = 0;
+                d.plane_hud.clear();
+                d.plane_log.clear();
+            }
             if d.total_lines() > 0 {
                 merge(&mut out, dimmed(d, FALLBACK_DIM));
             }
         }
-        if out.n == 0 && (out.com_n == 0 || !com_only) && !anchors.is_empty() {
+        if out.n == 0 && (out.com_n == 0 || !com_only) && !plane_only && !anchors.is_empty() {
             let (mut p2, mut c2) = (Vec::new(), Vec::new());
             {
                 let mut bb = Bld::new(&mut p2, &mut c2);
@@ -1422,6 +1861,12 @@ pub fn draw_stage_with_sel(
                 com_pts: Vec::new(),
                 com_cols: Vec::new(),
                 com_n: 0,
+                plane_pts: Vec::new(),
+                plane_cols: Vec::new(),
+                plane_n: 0,
+                plane_expected: 0,
+                plane_hud: String::new(),
+                plane_log: String::new(),
                 layer: s.layer,
             };
             merge(&mut out, dimmed(d, FALLBACK_DIM));
@@ -1451,6 +1896,11 @@ pub fn draw_stage_with_sel(
     if !com_hud.is_empty() {
         out.hud.push_str(" | ");
         out.hud.push_str(&com_hud);
+    }
+    if !out.plane_hud.is_empty() {
+        out.hud.push_str(" | ");
+        let ph = out.plane_hud.clone();
+        out.hud.push_str(&ph);
     }
     out
 }
@@ -1496,9 +1946,22 @@ pub fn draw_tick_interp_sel(
     layer_set: u32,
     sel: &[u64],
 ) -> DbgLines {
+    draw_tick_interp_sel_parts(cur, prev, alpha, layer_set, sel, &[])
+}
+
+/// То же + многогранники частей (слой 12): позы те же, поэтому многогранник
+/// стоит на теле так же, как меш.
+pub fn draw_tick_interp_sel_parts(
+    cur: &TraceTick,
+    prev: Option<&TraceTick>,
+    alpha: f32,
+    layer_set: u32,
+    sel: &[u64],
+    parts: &[crate::dbg::DbgPartBody],
+) -> DbgLines {
     let mut t = cur.clone();
     t.poses = interp_poses(prev, cur, alpha);
-    let mut d = draw_tick_sel(&t, layer_set, sel);
+    let mut d = draw_tick_sel_parts(&t, layer_set, sel, parts);
     if alpha < 0.999 && prev.is_some() {
         d.hud.push_str(&format!(" alpha {alpha:.2}"));
     }
@@ -1529,15 +1992,29 @@ pub fn draw_record_sel(
     stage: i64,
     sel: &[u64],
 ) -> DbgLines {
+    draw_record_sel_parts(cur, prev, alpha, layer_set, stage, sel, &[])
+}
+
+/// То же + многогранники частей (слой 12). Точка входа кадра: `parts` взяты
+/// из общего дебаггера по выбранным id, поэтому отрисовка остаётся чистой.
+pub fn draw_record_sel_parts(
+    cur: &TraceTick,
+    prev: Option<&TraceTick>,
+    alpha: f32,
+    layer_set: u32,
+    stage: i64,
+    sel: &[u64],
+    parts: &[crate::dbg::DbgPartBody],
+) -> DbgLines {
     if stage >= 0 && (stage as usize) < cur.stages.len() {
         let s = &cur.stages[stage as usize];
-        let mut d = draw_stage_with_sel(s, &cur.poses, layer_set, Some(cur), sel);
+        let mut d = draw_stage_with_sel_parts(s, &cur.poses, layer_set, Some(cur), sel, parts);
         if alpha < 0.999 {
             d.hud.push_str(&format!(" alpha {alpha:.2}"));
         }
         return d;
     }
-    let mut d = draw_tick_interp_sel(cur, prev, alpha, layer_set, sel);
+    let mut d = draw_tick_interp_sel_parts(cur, prev, alpha, layer_set, sel, parts);
     if stage >= 0 && cur.stages.is_empty() {
         d.hud.push_str(" | no stage data recorded");
     }
@@ -2432,5 +2909,225 @@ mod tests {
         assert!(!in_hull(&[[0.1, 0.1]], [0.102, 0.1], 0.001));
         assert!(in_hull(&[[0.0, 0.0], [1.0, 0.0]], [0.5, 0.0005], 0.001));
         assert!(!in_hull(&[[0.0, 0.0], [1.0, 0.0]], [0.5, 0.002], 0.001));
+    }
+
+
+    /* ── Клик по МНОГОГРАННИКУ (а не по OBB) ─────────────────────────────── */
+
+    /// Тело: поза identity, габарит 1.0 × 1.0 × 0.2 м (сплющенный бокс), а
+    /// многогранник — маленький куб 0.2³ В ЦЕНТРЕ габарита (в узлах).
+    /// Луч, попадающий в габарит, но мимо многогранника, обязан промахнуться.
+    fn flat_body(id: u64) -> DbgPose {
+        DbgPose {
+            slot: 0,
+            id,
+            pos: [0.0, 0.0, 0.0],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            vel: [0.0; 3],
+            ang: [0.0; 3],
+            sleep: false,
+            nan: false,
+            alive: true,
+            box_c: [0.0; 3],
+            box_h: [0.5, 0.5, 0.1],
+        }
+    }
+
+    /// Кубик 10×10×10 узлов (d=5) с центром в (0,0,0), шаг 0.01 м → 0.1 м.
+    fn cube_polytope_body(id: u64, step: f32) -> crate::dbg::DbgPartBody {
+        let mut planes = Vec::new();
+        for a in 0..3 {
+            let mut e = [0.0f32; 3];
+            e[a] = 1.0;
+            planes.push([e[0], e[1], e[2], 5.0]);
+            planes.push([-e[0], -e[1], -e[2], 5.0]);
+        }
+        crate::dbg::DbgPartBody {
+            id,
+            step,
+            shift: [0.0; 3],
+            parts: vec![crate::dbg::DbgPart {
+                verts: vec![[5.0, 5.0, 5.0]; 8],
+                edges: Vec::new(),
+                planes: planes.clone(),
+                touch: Vec::new(),
+                vol_m3: 0.0,
+                sdf_m3: 0.0,
+                dev_m: 0.0,
+                planes_n: 6,
+                spikes: 0,
+            }],
+        }
+    }
+
+    #[test]
+    fn pick_by_polytope_misses_where_obb_hits() {
+        let p = flat_body(534);
+        let parts = vec![cube_polytope_body(534, 0.01)];
+        /* Луч по X на высоте y=0.4: внутри габарита 0.5, но мимо кубика 0.05. */
+        let o = [-2.0, 0.4, 0.0];
+        let d = [1.0, 0.0, 0.0];
+        assert_eq!(pick_body(&[p.clone()], o, d), Some(534), "OBB ловит и пустоту");
+        assert_eq!(pick_body_parts(&[p.clone()], o, d, &parts), None, "многогранник мимо");
+        /* Луч в центр — попадание по обоим. */
+        let o2 = [-2.0, 0.0, 0.0];
+        assert_eq!(pick_body_parts(&[p.clone()], o2, d, &parts), Some(534));
+    }
+
+    #[test]
+    fn pick_falls_back_to_obb_without_part_geometry() {
+        let p = flat_body(7);
+        let o = [-2.0, 0.4, 0.0];
+        let d = [1.0, 0.0, 0.0];
+        /* Геометрии частей нет (не запечено/снаряд) — как раньше, по габариту. */
+        assert_eq!(pick_body_parts(&[p.clone()], o, d, &[]), Some(7));
+    }
+
+    #[test]
+    fn pick_by_polytope_takes_the_nearest_body() {
+        let near = flat_body(1);
+        let mut far = flat_body(2);
+        far.pos = [0.0, 0.0, -1.0];
+        /* Оба многогранника стоят там же, где тела (shift 0, шаг 0.01). */
+        let parts = vec![cube_polytope_body(1, 0.01), cube_polytope_body(2, 0.01)];
+        /* Луч вдоль Z из -5: сначала тело 2 (оно ближе по -Z), затем 1. */
+        let o = [0.0, 0.0, -5.0];
+        assert_eq!(pick_body_parts(&[near, far], o, [0.0, 0.0, 1.0], &parts), Some(2));
+    }
+
+    /* ── Слой 12: многогранники частей ──────────────────────────────────── */
+
+    /// Куб [-5, 15]³ в узлах (центр 10): 6 плоскостей, 8 вершин, 12 рёбер,
+    /// 6 точек касания. Ровно то, что должен нарисовать слой 12.
+    fn cube_part(vol: f32, sdf: f32, dev: f32) -> crate::dbg::DbgPart {
+        let planes = vec![
+            [1.0, 0.0, 0.0, 15.0],
+            [-1.0, 0.0, 0.0, -5.0],
+            [0.0, 1.0, 0.0, 15.0],
+            [0.0, -1.0, 0.0, -5.0],
+            [0.0, 0.0, 1.0, 15.0],
+            [0.0, 0.0, -1.0, -5.0],
+        ];
+        let verts: Vec<[f32; 3]> = (0..8)
+            .map(|i| {
+                [
+                    if i & 1 != 0 { 15.0 } else { 5.0 },
+                    if i & 2 != 0 { 15.0 } else { 5.0 },
+                    if i & 4 != 0 { 15.0 } else { 5.0 },
+                ]
+            })
+            .collect();
+        let edges = crate::part_planes::polytope_edges(&planes, &verts);
+        assert_eq!(edges.len(), 12, "у куба 12 рёбер");
+        let touch = vec![
+            [15.0, 10.0, 10.0],
+            [5.0, 10.0, 10.0],
+            [10.0, 15.0, 10.0],
+            [10.0, 5.0, 10.0],
+            [10.0, 10.0, 15.0],
+            [10.0, 10.0, 5.0],
+        ];
+        crate::dbg::DbgPart {
+            verts,
+            edges,
+            planes: planes.clone(),
+            touch,
+            vol_m3: vol,
+            sdf_m3: sdf,
+            dev_m: dev,
+            planes_n: 6,
+            spikes: 0,
+        }
+    }
+
+    fn cube_body(id: u64, dx: f32, vol: f32, sdf: f32, dev: f32) -> crate::dbg::DbgPartBody {
+        let mut p = cube_part(vol, sdf, dev);
+        for v in p.verts.iter_mut() {
+            v[0] += dx;
+        }
+        for v in p.touch.iter_mut() {
+            v[0] += dx;
+        }
+        crate::dbg::DbgPartBody { id, step: 0.1, shift: [0.0; 3], parts: vec![p] }
+    }
+
+    #[test]
+    fn plane_layer_needs_a_selection_and_draws_edges_plus_crosses() {
+        let t = sample_tick();
+        let body = cube_body(500, 0.0, 0.0487, 0.0492, 0.004);
+        // Без выбора слой пуст: это не «покажи всё», как у контактов.
+        let none = draw_tick_sel_parts(&t, 100 + 12, &[], &[body.clone()]);
+        assert_eq!(none.plane_n, 0, "без выбора ни одной линии слоя 12");
+        assert!(none.plane_log.is_empty());
+        // С выбором: 12 рёбер + 6 крестов по 3 линии = 30.
+        let d = draw_tick_sel_parts(&t, 100 + 12, &[500], &[body]);
+        assert_eq!(d.plane_n, 12 + 6 * 3, "рёбра + кресты касания");
+        assert_eq!(d.plane_expected, d.plane_n, "расчётное совпало с нарисованным");
+        assert_eq!(d.plane_pts.len(), d.plane_n * 6);
+        assert_eq!(d.plane_cols.len(), d.plane_n * 8);
+        // Ни одних линий слоя 12 в общем буфере: форма отдельная (xray).
+        assert!(d.pts.len() / 6 == d.n);
+        assert_eq!(d.total_lines(), d.n + d.com_n + d.plane_n);
+    }
+
+    #[test]
+    fn plane_layer_gives_each_part_its_own_colour_and_numbers() {
+        let t = sample_tick();
+        let body = crate::dbg::DbgPartBody {
+            id: 500,
+            step: 0.1,
+            shift: [0.0; 3],
+            parts: vec![
+                cube_part(0.0487, 0.0492, 0.004),
+                cube_part(0.0200, 0.0204, 0.002),
+            ],
+        };
+        let d = draw_tick_sel_parts(&t, 100 + 12, &[500], &[body]);
+        assert_eq!(d.plane_n, 2 * (12 + 18));
+        // Первая линия куска 0 и первая линия куска 1 — разного цвета.
+        let c0 = &d.plane_cols[0..3];
+        let c1 = &d.plane_cols[(12 + 18) * 8..(12 + 18) * 8 + 3];
+        assert_ne!(c0, c1, "куски обязаны различаться цветом");
+        // Сводка и строка на КАЖДЫЙ кусок (их 2 ≤ 8).
+        assert!(d.plane_log.contains("planes: id 500 · кусков 2 · рёбер 24"), "{}", d.plane_log);
+        assert!(d.plane_log.contains("кусок 0/1"), "{}", d.plane_log);
+        assert!(d.plane_log.contains("кусок 1/1"), "{}", d.plane_log);
+        assert!(d.plane_log.contains("V 0.0687"), "объём суммы: {}", d.plane_log);
+        assert!(d.plane_log.contains("max|Δ| 4 мм"), "{}", d.plane_log);
+        assert!(d.plane_hud.contains("parts 2") && d.plane_hud.contains("edges 24"), "{}", d.plane_hud);
+    }
+
+    #[test]
+    fn plane_layer_reports_mismatch_when_a_line_cannot_be_drawn() {
+        let t = sample_tick();
+        let mut body = cube_body(500, 0.0, 0.0487, 0.0492, 0.004);
+        // Битая пара индексов: ребро посчитано, но нарисовать его нельзя.
+        body.parts[0].edges.push([0, 99]);
+        let d = draw_tick_sel_parts(&t, 100 + 12, &[500], &[body]);
+        assert_eq!(d.plane_n, 12 + 18, "битое ребро не рисуется");
+        assert_eq!(d.plane_expected, d.plane_n + 1, "но посчитано — отсюда MISMATCH");
+    }
+
+    #[test]
+    fn plane_only_set_does_not_leak_other_layers() {
+        // Набор «только planes» (5) и `VF_DBG_LAYER=12`: ни боксов тел, ни пар,
+        // ни контактов. Остаётся только янтарная рамка выбора — она рисуется
+        // независимо от Tab (выбор не слой данных) и здесь служит контекстом.
+        let t = sample_tick();
+        let body = cube_body(500, 0.0, 0.0487, 0.0492, 0.004);
+        let d = draw_tick_sel_parts(&t, 5, &[500], &[body.clone()]);
+        assert_eq!(d.n, 24, "только рамка выбора: 24 линии, разметки слоёв нет");
+        assert!(d.plane_n > 0);
+        let only = draw_tick_sel_parts(&t, 100 + 12, &[500], &[body]);
+        assert_eq!(only.n, 24);
+        assert!(only.plane_n > 0);
+        // Без выбора в этом наборе кадр ПУСТ: рамке нечего обводить.
+        let empty = draw_tick_sel_parts(&t, 5, &[], &[cube_body(500, 0.0, 0.04, 0.04, 0.001)]);
+        assert_eq!(empty.n, 0);
+        assert_eq!(empty.plane_n, 0);
+        // Слой 12 входит в «всё» и не входит в «контакты».
+        assert!(crate::dbg::layer_allowed(0, 12));
+        assert!(crate::dbg::layer_allowed(5, 12));
+        assert!(!crate::dbg::layer_allowed(2, 12));
     }
 }

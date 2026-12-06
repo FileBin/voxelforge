@@ -958,6 +958,40 @@ fn mask_field(
     out
 }
 
+/// ТОЧКИ КАСАНИЯ 42 ПЛОСКОСТЕЙ — где луч части встретил изоповерхность.
+///
+/// Плоскость k построена из луча `c + t·u_k` (`u_k` — то же 42-е направление
+/// икосферы, `c` — центроид части), а `d = n·p` в точке выхода `p`. Значит `p`
+/// — это пересечение ЭТОГО ЖЕ луча с ЭТОЙ ЖЕ плоскостью: `t = (d − n·c)/(n·u)`.
+/// Ничего не трассируем заново — восстанавливаем точку из плоскости.
+///
+/// `dev_steps` — сдвиг плоскостей наружу на запекании (`max|Δ| + 0.05`), его
+/// надо снять, иначе крест встанет на сдвинутую грань, а не на поверхность.
+/// Разница «крест ↔ грань» и есть тот зазор, который ищет владелец.
+fn tangent_points(planes: &[[f32; 4]], c: [f32; 3], dev_steps: f32) -> Vec<[f32; 3]> {
+    let dirs = crate::part_planes::dirs();
+    let back = if dev_steps > 0.0 { dev_steps + 0.05 } else { 0.0 };
+    let mut out = Vec::with_capacity(planes.len());
+    for (k, pl) in planes.iter().enumerate().take(dirs.len()) {
+        if pl[3] >= 1e20 {
+            continue;
+        }
+        let n = [pl[0], pl[1], pl[2]];
+        let u = dirs[k];
+        let nu = n[0] * u[0] + n[1] * u[1] + n[2] * u[2];
+        if nu.abs() < 1e-6 {
+            continue;
+        }
+        let d = pl[3] - back;
+        let t = (d - (n[0] * c[0] + n[1] * c[1] + n[2] * c[2])) / nu;
+        if !t.is_finite() || t <= 0.0 {
+            continue;
+        }
+        out.push([c[0] + u[0] * t, c[1] + u[1] * t, c[2] + u[2] * t]);
+    }
+    out
+}
+
 pub struct Live {
     /// ЛОГ ПОЗ (`VF_POSE_LOG=/путь`): блок на такт — номер слота, вид, `id`,
     /// поза, кватернион, скорость, ω, ФИЗИЧЕСКИЕ обратные масса/момент (не
@@ -2259,7 +2293,10 @@ impl Live {
         /* Части — из тех же полей и НА УСТРОЙСТВЕ (convex.comp): габариты
          * ПО ЗАНЯТЫМ узлам нужны широкому проходу пар и контакту. Слоты,
          * чьё поле не изменилось, пропускаются по отпечатку. */
-        self.gpu.bake_parts(&items);
+        let baked = self.gpu.bake_parts(&items);
+        /* Многогранники частей — в дебаггер (слой 12), только если он включён:
+         * выключенный F7 не читает с устройства ни байта. */
+        self.publish_parts(&baked, false);
         /* Меши НЕ собираем здесь: марчинг переехал в КАДРОВУЮ очередь
          * (docs/plan-mesh-on-frame-queue.md). Такт только объявляет новое
          * поколение и раскладывает проходы — их запишет кадр в свой command
@@ -2371,11 +2408,19 @@ impl Live {
             self.dbg.ctl.set_paused(false);
             self.dbg.ctl.view_back.store(0, std::sync::atomic::Ordering::Relaxed);
             self.dbg.ctl.view_stage.store(-1, std::sync::atomic::Ordering::Relaxed);
+            /* Слой 12 — только при включённом дебаггере: хранилище
+             * многогранников не живёт само по себе. */
+            self.dbg.clear_parts();
             /* F7 при выключении снимает паузу — и говорит об этом строкой,
              * по которой приёмка видит возврат без скриншотов. */
             if was_paused {
                 println!("[dbg] resume");
             }
+        } else {
+            /* Включили F7 — тела могли быть запечены ДО этого (снимок
+             * грузится раньше мира), и повторного запекания не будет.
+             * Публикуем то, что уже лежит на устройстве. */
+            self.publish_parts(&[], true);
         }
         s
     }
@@ -2397,6 +2442,68 @@ impl Live {
     /// Общая ссылка на состояние дебаггера (кадр забирает её себе).
     pub fn dbg_handle(&self) -> std::sync::Arc<crate::dbg::DbgShared> {
         self.dbg.clone()
+    }
+
+    /// ОПУБЛИКОВАТЬ МНОГОГРАННИКИ ЧАСТЕЙ для слоя 12.
+    ///
+    /// Геометрия уже посчитана хостом на запекании (`fill_part_vertices`:
+    /// вершины = пересечение троек плоскостей). Здесь она читается с
+    /// устройства, один раз собираются рёбра и точки касания, и кладётся в
+    /// общий дебаггер — кадр только переводит узлы в мир позой тела.
+    ///
+    /// Стоимость — при запекании (спавн/раскол/восстановление снимка) и при
+    /// включении F7, не в такте и не в кадре. Выключенный дебаггер сюда не
+    /// заходит вовсе.
+    fn publish_parts(&mut self, slots: &[usize], all_alive: bool) {
+        if !self.dbg.ctl.on() {
+            return;
+        }
+        let slots: Vec<usize> = if all_alive {
+            self.bodies.iter().enumerate().filter(|(_, b)| b.alive).map(|(i, _)| i).collect()
+        } else {
+            slots.to_vec()
+        };
+        for slot in slots {
+            let Some(b) = self.bodies.get(slot) else { continue };
+            if !b.alive {
+                continue;
+            }
+            let Some(f) = b.sdf.as_ref() else {
+                if std::env::var("VF_PLANES_TRACE").is_ok() {
+                    eprintln!(
+                        "[planes] trace: слот {slot} id {} — нет SDF-поля (снаряд/примитив), многогранника нет",
+                        b.id
+                    );
+                }
+                continue;
+            };
+            let (id, step, shift) = (b.id, f.step, b.sdf_shift);
+            let Some(raw) = self.gpu.read_part_debug(slot) else {
+                if std::env::var("VF_PLANES_TRACE").is_ok() {
+                    eprintln!("[planes] trace: слот {slot} id {id} — read_part_debug вернул None");
+                }
+                continue;
+            };
+            let mut parts = Vec::with_capacity(raw.parts.len());
+            for p in raw.parts {
+                let verts = p.verts;
+                let edges = crate::part_planes::polytope_edges(&p.planes, &verts);
+                let touch = tangent_points(&p.planes, p.centroid, p.dev);
+                let node_vol = step * step * step;
+                parts.push(crate::dbg::DbgPart {
+                    verts,
+                    edges,
+                    planes: p.planes.clone(),
+                    touch,
+                    vol_m3: (crate::part_planes::polytope_volume(&p.planes) as f32) * node_vol,
+                    sdf_m3: p.n_nodes * node_vol,
+                    dev_m: p.dev * step,
+                    planes_n: p.planes_n,
+                    spikes: p.spikes,
+                });
+            }
+            self.dbg.set_parts(crate::dbg::DbgPartBody { id, step, shift, parts });
+        }
     }
 
     /// Дебаггер кадров: записать такт в кольцо трейса. Зовётся ТОЛЬКО при

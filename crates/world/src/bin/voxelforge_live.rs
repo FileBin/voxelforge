@@ -882,7 +882,7 @@ fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
             sim.dbg_pause(now);
         }
         't' => {
-            let names = ["all", "pairs only", "contacts only", "statics only", "com only"];
+            let names = ["all", "pairs only", "contacts only", "statics only", "com only", "planes only"];
             let s = (ctl.layer_set() + 1) % names.len() as u32;
             ctl.layer_set.store(s, Ordering::Relaxed);
             println!("[dbg] Tab: set {s}/{} - {}", names.len(), names[s as usize]);
@@ -2223,6 +2223,10 @@ fn main() {
      * пересоздавать форму в кадре нельзя — это Vulkan-вызовы на главном
      * потоке под работающим тактом (валидатор: Threading-MultipleThreads). */
     let mut dbg_com_cap: usize = 0;
+    /* Третья форма — рёбра/точки многогранников (слой 12). Своя ёмкость и свой
+     * draw ПОСЛЕДНИМ, с xray: многогранник обязан читаться и внутри тела. */
+    let mut dbg_plane_id: i32 = -1;
+    let mut dbg_plane_cap: usize = 0;
     /* Сказали ли УЖЕ про обрезку слоя 11 (сообщение — одно на прогон). */
     let mut dbg_com_clip_said = false;
     /* Отрисована ли HUD-строка: при выключении её надо снять одним NULL. */
@@ -2233,8 +2237,13 @@ fn main() {
      * кадра — без X-сервера (headless) проверить, что кнопки реально двигают
      * такт/стадию/слой: в выводе появятся строки `[dbg]`. */
     let dbg_keys = std::env::var("VF_DBG_KEYS").is_ok();
-    /* VF_DBG_LAYER=N (1..10): рисовать ровно один слой — чтобы снять
-     * `[dbg] draw N lines` по слоям без раскладки Tab (0/не задана — как usual). */
+    /* VF_DBG_LAYER=N: без раскладки Tab снять `[dbg] draw N lines` по одному
+     * слою. Числа НАБОРОВ (Tab) и СЛОЁВ пересекаются в 1..5, и владелец зовёт
+     * набор («набор слоёв 5» = многогранники), поэтому:
+     *   1..=5 — НАБОР слоёв (1 пары · 2 контакты · 3 статика · 4 ЦМ ·
+     *           5 многогранники — ровно то, что даёт Tab);
+     *   6..=12 — РОВНО ОДИН слой N (100+N; 11 ЦМ, 12 многогранники).
+     * 0/не задана — как обычно (набор из `DbgCtl`). */
     let dbg_layer_only: u32 = std::env::var("VF_DBG_LAYER")
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
@@ -3061,6 +3070,10 @@ fn main() {
                     boxes.join(" | ")
                 );
                 let (x0, y0, x1, y1) = scan;
+                /* Клик и скан идут по МНОГОГРАННИКАМ частей (откат на OBB —
+                 * у тел без геометрии). Одна копия хранилища на скан. */
+                let pick_parts =
+                    sim.dbg_handle().map(|d| d.all_parts()).unwrap_or_default();
                 let mut hits: Vec<(i32, i32, u64)> = Vec::new();
                 let mut per_id: std::collections::BTreeMap<u64, (usize, i32, i32, i32, i32)> =
                     Default::default();
@@ -3068,7 +3081,12 @@ fn main() {
                 while my <= y1 {
                     let mut mx = x0;
                     while mx <= x1 {
-                        if let Some(id) = voxelforge_world::dbg_view::pick_body(&poses, eye, ray(mx, my)) {
+                        if let Some(id) = voxelforge_world::dbg_view::pick_body_parts(
+                            &poses,
+                            eye,
+                            ray(mx, my),
+                            &pick_parts,
+                        ) {
                             let e = per_id
                                 .entry(id)
                                 .or_insert((0, mx as i32, my as i32, mx as i32, my as i32));
@@ -3109,7 +3127,16 @@ fn main() {
                 /* Поза НАЖАТИЯ, а не отпускания (см. объявление press_poses).
                  * Нет снимка (нажатия не было в кадре) — текущие позы. */
                 let pick_poses = press_poses.take().unwrap_or_else(|| poses.clone());
-                let hit = voxelforge_world::dbg_view::pick_body(&pick_poses, eye, ray(mx, my));
+                /* Луч против МНОГОГРАННИКА части (не OBB): выбор обязан
+                 * совпадать с тем, что нарисовал слой 12. */
+                let pick_parts =
+                    sim.dbg_handle().map(|d| d.all_parts()).unwrap_or_default();
+                let hit = voxelforge_world::dbg_view::pick_body_parts(
+                    &pick_poses,
+                    eye,
+                    ray(mx, my),
+                    &pick_parts,
+                );
                 match hit {
                     Some(id) => {
                         /* КЛИК = TOGGLE: по невыбранному — добавить, по уже
@@ -3398,9 +3425,14 @@ fn main() {
             if dbg_on {
                 if let Some(d) = sim.dbg_handle() {
                     if d.ctl.on() {
-                        use voxelforge_world::dbg_view::draw_record_sel;
+                        use voxelforge_world::dbg_view::draw_record_sel_parts;
                         let back = (-d.ctl.view_back()).max(0) as usize;
-                        let lset = if dbg_layer_only > 0 { 100 + dbg_layer_only } else { d.ctl.layer_set() };
+                        /* 1..=5 — набор (как Tab), 6..=12 — ровно один слой. */
+                        let lset = match dbg_layer_only {
+                            0 => d.ctl.layer_set(),
+                            1..=5 => dbg_layer_only,
+                            n => 100 + n,
+                        };
                         let paused = d.ctl.paused();
                         /* Пара тактов, которую кадр ВИДИТ: (prev, cur) одного
                          * банка. Оверлей интерполирует ровно её и тем же
@@ -3423,7 +3455,15 @@ fn main() {
                             /* Стадию показываем ТОЛЬКО на паузе: вне её кадр
                              * обязан идти за мешем, а не замерзать на записи. */
                             let stage = if paused { d.ctl.view_stage() } else { -1 };
-                            let dl = draw_record_sel(&t, prev.as_ref(), alpha_view, lset, stage, &sel_ids);
+                            /* Многогранники частей (слой 12) — только по
+                             * выбранным; берём из общего дебаггера один раз на
+                             * кадр и только если слой разрешён набором. */
+                            let parts = if voxelforge_world::dbg::layer_allowed(lset, 12) {
+                                d.parts_for(&sel_ids)
+                            } else {
+                                Vec::new()
+                            };
+                            let dl = draw_record_sel_parts(&t, prev.as_ref(), alpha_view, lset, stage, &sel_ids, &parts);
                             let st = if stage >= 0 && (stage as usize) < t.stages.len() {
                                 Some(stage as usize)
                             } else {
@@ -3450,7 +3490,7 @@ fn main() {
                              * бокса — разные вещи; по сумме не видно, ПОЧЕМУ
                              * боксов на экране меньше, чем пар. */
                             println!(
-                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {}) alpha {:.3} | badge {} {} | sel {} | filter {} | com {} (ЦМ/отвес, xray)",
+                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {}) alpha {:.3} | badge {} {} | sel {} | filter {} | com {} (ЦМ/отвес, xray) | planes {}{}",
                                 dl.total_lines(),
                                 dl.boxes,
                                 dl.distinct_centers(0.01),
@@ -3475,8 +3515,29 @@ fn main() {
                                     Some((kp, tp, kc, tc)) => format!("pairs {kp}/{tp} contacts {kc}/{tc}"),
                                     None => "none".to_string(),
                                 },
-                                dl.com_n
+                                dl.com_n,
+                                dl.plane_n,
+                                /* Расхождение с расчётным числом линий слоя 12:
+                                 * обрезка потолка формы или NaN-вершины. Слово
+                                 * `MISMATCH` — то, по чему приёмка видит, что
+                                 * слой потерял линии, а не «не строился». */
+                                if dl.plane_n == dl.plane_expected {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        " MISMATCH planes {} != {}",
+                                        dl.plane_n, dl.plane_expected
+                                    )
+                                }
                             );
+                            /* Числа слоя 12 (многогранники частей) — в консоль,
+                             * по строке на тело и на кусок: приёмка сверяет
+                             * объём/отклонение по логу, не по скриншоту. */
+                            if !dl.plane_log.is_empty() {
+                                for ln in dl.plane_log.lines() {
+                                    println!("[dbg] {ln}");
+                                }
+                            }
                             /* Числа слоя 11 (ЦМ/отвес) — в консоль: приёмка
                              * сверяет ЦМ и расстояние до контакта по логу, а
                              * не по скриншоту. Строка та же, что в HUD. */
@@ -3509,6 +3570,17 @@ fn main() {
                                     vf_view_add_lines_rgb(view, cz.as_ptr(), czc.as_ptr(), ccap as u32);
                                 if dbg_com_id >= 0 {
                                     dbg_com_cap = ccap;
+                                }
+                                /* Третья форма — слой 12 (многогранники). Та же
+                                 * причина ёмкости «сразу»: пересоздание формы в
+                                 * кадре — Vulkan под работающим тактом. */
+                                let pcap = voxelforge_world::dbg_view::MAX_PLANE_LINES;
+                                let pz = vec![0f32; pcap * 6];
+                                let pzc = vec![0f32; pcap * 8];
+                                dbg_plane_id =
+                                    vf_view_add_lines_rgb(view, pz.as_ptr(), pzc.as_ptr(), pcap as u32);
+                                if dbg_plane_id >= 0 {
+                                    dbg_plane_cap = pcap;
                                 }
                             }
                             /* Запаса формы ЦМ хватает на потолок тел (512 × 14
@@ -3569,10 +3641,30 @@ fn main() {
                                     1,
                                 );
                             }
-                            let set = d.ctl.layer_set() as usize % 5;
+                            /* Многогранники частей — ПОСЛЕДНИМ draw'ом и БЕЗ
+                             * теста глубины (xray 1): иначе рёбра видны только
+                             * снаружи габарита, то есть почти никогда. */
+                            if dbg_plane_id >= 0 && dl.plane_n > 0 {
+                                let fit = dl.plane_n.min(dbg_plane_cap) as u32;
+                                vf_view_update_lines_rgb(
+                                    view,
+                                    dbg_plane_id,
+                                    dl.plane_pts.as_ptr(),
+                                    dl.plane_cols.as_ptr(),
+                                    fit,
+                                );
+                                vf_view_draw_lines_rgb(
+                                    view,
+                                    dbg_plane_id,
+                                    IDENT.as_ptr(),
+                                    [1.0f32, 1.0, 1.0, 1.0].as_ptr(),
+                                    1,
+                                );
+                            }
+                            let set = d.ctl.layer_set() as usize % 6;
                             let hud = format!(
-                                "set {set}/5 ({}) | ring -{back} | {}",
-                                ["all", "pairs", "contacts", "statics", "com"][set],
+                                "set {set}/6 ({}) | ring -{back} | {}",
+                                ["all", "pairs", "contacts", "statics", "com", "planes"][set],
                                 dl.hud
                             );
                             if let Ok(cs) = std::ffi::CString::new(hud) {

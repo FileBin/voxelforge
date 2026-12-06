@@ -159,6 +159,55 @@ impl DbgCtl {
     }
 }
 
+/// A part of a convex decomposition, as the POLYHEDRON debug layer (12) needs
+/// it: the polytope vertices/edges and the tangency points the 42 support
+/// planes were built from.
+///
+/// Everything is in the body's FIELD NODE units, absolute node indices — the
+/// same units as `part_planes` on the device. The frame converts to metres
+/// with the body pose (`pos`, `quat`) and the constant `shift`/`step` below:
+/// `world = rot(quat, shift + v·step) + pos` (the shader's `part_world`).
+#[derive(Clone, Default)]
+pub struct DbgPart {
+    /// Vertices of `n_i·x ≤ d_i` (the host already computes them when baking
+    /// `part_planes`; here they are just carried over for drawing).
+    pub verts: Vec<[f32; 3]>,
+    /// Unique edges, indices into `verts` (built once per bake).
+    pub edges: Vec<[u32; 2]>,
+    /// Support planes `n·x ≤ d` in absolute field nodes (48 = 42 directions +
+    /// 6 box planes). The PICK uses them (`pick_body_parts`): a click must hit
+    /// the polytope the layer draws, not the OBB. Copying them costs 768 B per
+    /// part; the store is capped at 4096 parts, so this stays a few MB.
+    pub planes: Vec<[f32; 4]>,
+    /// Points where the 42 rays left the isosurface — where the unshifted
+    /// support planes touch the surface. The gap between these crosses and
+    /// the drawn (shifted) polytope face is the polyhedron-vs-surface error.
+    pub touch: Vec<[f32; 3]>,
+    /// Polytope volume, m³ (computed at bake from the shifted planes).
+    pub vol_m3: f32,
+    /// Volume by SDF nodes (occupied node count × step³), m³.
+    pub sdf_m3: f32,
+    /// `max|Δ|` of the surface outside the unshifted polytope, metres.
+    pub dev_m: f32,
+    /// Number of FINITE support planes (48 = 42 directions + 6 box planes,
+    /// minus the degenerate `d = 1e30`).
+    pub planes_n: u16,
+    /// Vertices the vertex pass threw away as SPIKES (outside the part's bbox by
+    /// more than a node). Counted by the SAME `polytope_verts` that builds the
+    /// physics support vertices, so the number cannot disagree with physics.
+    pub spikes: usize,
+}
+
+/// One body's parts (layer 12). Keyed by the stable body `id`: the frame finds
+/// it from the selected pose, the pose itself supplies the up-to-date transform.
+#[derive(Clone, Default)]
+pub struct DbgPartBody {
+    pub id: u64,
+    pub step: f32,
+    pub shift: [f32; 3],
+    pub parts: Vec<DbgPart>,
+}
+
 /// Shared debugger state: the tick ring + control. The tick thread is the
 /// single writer, the frame is the reader.
 pub struct DbgShared {
@@ -170,6 +219,11 @@ pub struct DbgShared {
     pub trace_ticks: usize,
     pub trace_max_pairs: usize,
     pub trace_max_contacts: usize,
+    /// Part polytopes per body (layer 12). Written by the tick thread when the
+    /// debugger is on (at bake and on F7); the frame reads it under the lock.
+    /// Bodies exist without this (bake happened before the debugger) — the
+    /// layer then simply has nothing to draw for them.
+    pub parts: Mutex<Vec<DbgPartBody>>,
 }
 
 impl DbgShared {
@@ -181,7 +235,46 @@ impl DbgShared {
             trace_ticks: depth,
             trace_max_pairs: max_pairs,
             trace_max_contacts: max_contacts,
+            parts: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Publish (or replace) one body's parts. The tick thread is the writer.
+    pub fn set_parts(&self, body: DbgPartBody) {
+        let mut p = self.parts.lock().unwrap();
+        if let Some(slot) = p.iter_mut().find(|b| b.id == body.id) {
+            *slot = body;
+            return;
+        }
+        /* Потолок — не про радиус сцены, а про вес: ~1.2 КБ на кусок × 4096
+         * кусков ≈ 5 МБ. Дальше не копим (слой рисует то, что успело лечь),
+         * иначе долгая сессия превратила бы отладку в утечку памяти. */
+        if p.iter().map(|b| b.parts.len()).sum::<usize>() + body.parts.len() > 4096 {
+            return;
+        }
+        p.push(body);
+    }
+
+    /// Drop everything (debugger off) — the store has no life of its own.
+    pub fn clear_parts(&self) {
+        self.parts.lock().unwrap().clear();
+    }
+
+    /// ВСЕ опубликованные части: нужны клику (луч против многогранника идёт
+    /// по любым телам под курсором, не только по выбранным). Копия — только
+    /// на клик, не в кадре.
+    pub fn all_parts(&self) -> Vec<DbgPartBody> {
+        self.parts.lock().unwrap().clone()
+    }
+
+    /// Parts of just the SELECTED bodies: the layer never draws unselected
+    /// ones, so the frame does not pay for copying the whole store.
+    pub fn parts_for(&self, sel: &[u64]) -> Vec<DbgPartBody> {
+        if sel.is_empty() {
+            return Vec::new();
+        }
+        let p = self.parts.lock().unwrap();
+        p.iter().filter(|b| sel.contains(&b.id)).cloned().collect()
     }
 
     /// Record a tick: the oldest one is evicted by the `trace_ticks` ring.
@@ -369,6 +462,10 @@ pub fn layer_allowed(layer_set: u32, layer: u32) -> bool {
         2 => layer == 5 || layer == 6 || layer == 7 || layer == 8 || layer == 11,
         3 => layer == 1 || layer == 2 || layer == 10, // "statics"/geometry
         4 => layer == 11, // центр масс и отвес
+        // Многогранники частей (12): только они. Слой рисует лишь ВЫБРАННЫЕ
+        // тела, поэтому пустой набор = пустой кадр — это и есть «только
+        // planes», а не «покажи всё».
+        5 => layer == 12,
         _ => true,
     }
 }
