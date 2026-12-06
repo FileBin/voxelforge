@@ -13,15 +13,34 @@ typedef struct vf_input {
     int alive;      // 0 — окно закрыли
     int resized;
     uint32_t width, height;
-    float mx, my;   // позиция мыши в пикселях
+    float mx, my;   // позиция мыши в ПИКСЕЛЯХ ОБРАЗА (HiDPI пересчитан из точек окна)
     float dx, dy;   // смещение с прошлого кадра
     float wheel;    // прокрутка за кадр
     int lmb, rmb;   // кнопки сейчас
-    int lmb_pressed;    // нажатие в этом кадре
+    int lmb_pressed;    // нажатие ЛКМ в этом кадре
+    int rmb_pressed;    // нажатие ПКМ в этом кадре (клик без движения = снять выбор)
     int key_space, key_r, key_t, key_f, key_f3, key_b, key_f5;
     int key_w, key_a, key_s, key_d, key_q, key_e;
+    /* Дебаггер физических кадров (docs/plan-physics-debugger.md):
+     * key_f3d — D при зажжённом F3 (вкл/выкл); стрелки и Tab — шаг и слои.
+     * Фронт нажатия, автоповтор не считается (как F3). */
+    int key_f3d, key_f7, key_tab, key_up, key_down, key_left, key_right;
+    /* key_p — пауза/продолжить дебаггера (пробел остаётся выстрелом). */
+    int key_p;
     int shift, ctrl;
+    /* Отпускание кнопки в этом кадре. Нужно ВЫБОРУ ТЕЛА: быстрый клик может
+     * уместиться в ОДИН кадр (нажатие и отпускание приходят вместе), и
+     * сравнение `lmb` с прошлым кадром такой клик теряет — у владельца
+     * «тела не выбираются». */
+    int lmb_released, rmb_released;
 } vf_input;
+
+/* Размер `vf_input` в байтах. Хост держит ЗЕРКАЛО этой структуры в Rust
+ * (`voxelforge_world::view_input::VfInput`): поля обязаны совпадать и по
+ * порядку, и по размеру — иначе хост прочитает чужие байты (и «мышь не
+ * работает» будет выглядеть как загадка). Число пинят с двух сторон:
+ * `_Static_assert` ниже (C) и тест `view_input::tests` (Rust). */
+#define VF_INPUT_SIZE 152
 
 /* Счётчики сцены для строки под таблицей стадий: сколько тел реально
  * просчитывается в такте и сколько в нём точек контакта. Без них просадку
@@ -151,6 +170,31 @@ void vf_view_camera(vf_view *v, const float *vp, const float *eye, float near_m,
 int32_t vf_view_add_mesh(vf_view *v, const float *pos, const float *nrm, uint32_t nv,
                          const uint32_t *idx, uint32_t ni);
 int32_t vf_view_add_lines(vf_view *v, const float *pts, uint32_t n_lines);
+
+/* Линии с цветом на вершину (RGBA): дебаггер кадров — «свой цвет у пары».
+ * pts — 6 float на линию (конец, начало), cols — 8 float (RGBA ×2).
+ * Рисуется vf_view_draw_lines_rgb с альфа-смешиванием. */
+int32_t vf_view_add_lines_rgb(vf_view *v, const float *pts, const float *cols,
+                              uint32_t n_lines);
+/* Перезалить вершины ЛинейНОЙ формы (её id от add_lines/add_lines_rgb):
+ * геометрия дебаггера перестраивается каждый кадр, а новый add_shape
+ * значил бы новый VkBuffer на кадр. ёмкость формы — та, что была при
+ * создании; больше ёмкости — вершины обрезаются, возвращается 0. */
+int vf_view_update_lines(vf_view *v, int32_t lines, const float *pts, uint32_t n_verts);
+int vf_view_update_lines_rgb(vf_view *v, int32_t lines, const float *pts,
+                             const float *cols, uint32_t n_lines);
+/* Линии RGB: tint перемножается с цветом вершины; xray — без проверки глубины
+ * (полупрозрачные концы пар видны сквозь меш, как боксы F3+B). */
+void vf_view_draw_lines_rgb(vf_view *v, int32_t lines, const float *model,
+                            const float *tint, int xray);
+
+/* Строка HUD дебаггера в панели F3 (такт/стадия/слои/трейс). NULL — убрать. */
+void vf_view_dbg_line(vf_view *v, const char *line);
+
+/* Бейдж PLAY/PAUSE в ПРАВОМ ВЕРХНЕМ углу (номер такта — в тексте).
+ * `paused` != 0 — красный фон, иначе зелёный. NULL — бейджа нет вовсе
+ * (дебаггер выключен). Рисуется тем же UI-проходом, что панель дебаггера. */
+void vf_view_dbg_badge(vf_view *v, const char *text, int paused);
 
 /* Меш целиком лежит в буферах ядра (вершины и индексы пишет compute на том же
  * девайсе): рисуется vkCmdDrawIndexedIndirect, счётчик индексов приходит из

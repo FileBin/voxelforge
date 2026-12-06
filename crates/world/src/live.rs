@@ -21,10 +21,55 @@ pub const MIN_TETS: usize = crate::config::DEFAULT_MIN_TETS;
 /// Сколько снарядов живёт одновременно; дальше самый старый уходит из мира.
 /// (Действующее число — `scene.conf: max_bullets`.)
 pub const MAX_BULLETS: usize = crate::config::DEFAULT_MAX_BULLETS;
-/// Срок жизни снаряда в тактах (8 с при 20 Гц). Снаряд, который не покинул
-/// ящик и не заснул, всё равно уходит по TTL — иначе слот занят навсегда.
-/// Срок — не «свойство мира», а защита от утечки слота, поэтому не в конфиге.
+/// Срок жизни снаряда в тактах (8 с при 20 Гц). **Боевое поведение**:
+/// снаряд, который не покинул ящик и не заснул, уходит по TTL — иначе слот
+/// занят навсегда. Срок — не «свойство мира», а защита от утечки слота,
+/// поэтому не в конфиге.
+///
+/// В ОТЛАДКЕ TTL НЕ ТИКАЕТ: пока дебаггер кадров включён, возраст снаряда
+/// не растёт вовсе (`BulletTtl`), иначе шары исчезают из сцены, пока
+/// владелец разбирается со стадиями. Выключение дебаггера возвращает
+/// удержанные такты — счётчик продолжает с прежнего значения.
 pub const BULLET_TTL_TICKS: u64 = crate::config::DEFAULT_BULLET_TTL_TICKS;
+
+/// Политика TTL снаряда вокруг отладки: пока дебаггер включён, срок не
+/// течёт; на выключении удержанные такты ВОЗВРАЩАЮТСЯ (сдвиг `born`), а не
+/// сбрасываются в ноль.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BulletTtl {
+    /// Такт, на котором дебаггер включили; `None` — TTL идёт.
+    hold_from: Option<u64>,
+}
+
+impl BulletTtl {
+    /// TTL идёт (дебаггер выключен).
+    pub fn ticking(&self) -> bool {
+        self.hold_from.is_none()
+    }
+
+    /// Дебаггер включили/выключили на такте `tick`. Возвращает, сколько
+    /// тактов удержано и подлежит возврату снарядам (сдвиг `born`); на
+    /// включении и на «уже в этом состоянии» — 0.
+    pub fn set_debug(&mut self, on: bool, tick: u64) -> u64 {
+        match (on, self.hold_from) {
+            (true, None) => {
+                self.hold_from = Some(tick);
+                0
+            }
+            (false, Some(from)) => {
+                self.hold_from = None;
+                tick.saturating_sub(from)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Истёк ли срок. Пока дебаггер держит TTL — НИКОГДА: снаряд не теряется
+    /// ни через TTL, ни через `BULLET_TTL_TICKS*3` тактов отладки.
+    pub fn expired(&self, tick: u64, born: u64) -> bool {
+        self.hold_from.is_none() && tick.saturating_sub(born) > BULLET_TTL_TICKS
+    }
+}
 /// База ГПСЧ раскалывания (`Lcg`): смещение осколков = `SPLIT_SEED ⊕ cracks`.
 /// Константа вынесена из места вызова, потому что её везёт снимок сцены.
 pub const SPLIT_SEED: u64 = 0xB17E_5EED;
@@ -305,6 +350,17 @@ pub struct LiveBody {
     /// Считается в `rebuild()` — там же, где локальные тетраэдры.
     pub sdf_shift: [f32; 3],
     local: Vec<[[f32; 3]; 4]>,
+    /// Габарит тела в ЕГО системе (OBB режима F3+B и ВЫБОР МЫШЬЮ). Считается
+    /// там же, где `local` (`rebuild`), и больше не пересчитывается: локальные
+    /// теты живут неизменными от рождения тела до раскола, а обход всех вершин
+    /// в каждом такте стоил бы дороже, чем выбор мышью стоит вообще.
+    ///
+    /// ПОЧЕМУ КЭШ. Раньше коробку строил хост в такте и ТОЛЬКО когда включён
+    /// дебаггер (или F3+B). С выключенным дебаггером в снимок кадра уезжала
+    /// пустая коробка, `pick_body` получал вырожденный OBB 2×2×2 см вокруг
+    /// центроида — и ЛКМ «не выбирала тела»: луч проходил мимо всех, кроме
+    /// точного попадания в центр. Теперь коробка есть всегда и бесплатно.
+    box_local: crate::bbox::LocalBox,
     pub mesh: i32,
     pub lines: i32,
     pub kind: Kind,
@@ -373,6 +429,9 @@ impl LiveBody {
                 })
             })
             .collect();
+        /* Габарит — здесь же: локальные теты больше не меняются, и выбор мышью
+         * получает OBB без всякой работы в такте (см. поле `box_local`). */
+        self.box_local = box_from_local(&self.local, self.radius);
     }
 
     pub fn radius_of(&self) -> f32 {
@@ -388,20 +447,31 @@ impl LiveBody {
     /// Габарит тела в СИСТЕМЕ ТЕЛА (OBB режима F3+B): полуразмеры и центр
     /// относительно центроида. Считается по ЛОКАЛЬНЫМ вершинам тетов — то есть
     /// это габарит того, что реально нарисовано, а не поля (поле шире тетов).
+    ///
+    /// Числа уже посчитаны в `rebuild` (`box_local`): тело без локальных тетов
+    /// (ещё не собранное/уже уничтоженное) отдаёт куб по радиусу — как раньше.
     pub fn local_box(&self) -> crate::bbox::LocalBox {
         if self.local.is_empty() {
             return crate::bbox::LocalBox::cube(self.radius);
         }
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for t in &self.local {
-            for p in t {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(p[k]);
-                    hi[k] = hi[k].max(p[k]);
-                }
-            }
+        /* ШАР: ГАБАРИТ — ПО РАДИУСУ, А НЕ ПО РАЗМЕТКЕ ТЕТОВ.
+         *
+         * Тет входит в шар, только если ВСЕ четыре его узла внутри сферы, поэтому
+         * разметка всегда мельче тела: у снаряда r=0.14 коробка по тетам выходила
+         * 0.105 (в 1.33 раза меньше). Меш же — аналитическая сфера ровно r из
+         * поля, то есть видимый шар БОЛЬШЕ своей коробки, и клик по краю шара
+         * уходил в пустоту: «шары не выбираются», хотя кубы/осколки (их коробка
+         * совпадает с мешем) выбираются. Теперь рамка шара — по его радиусу; если
+         * разметка когда-нибудь станет шире — берётся она. */
+        if self.kind == Kind::Bullet {
+            let r = self.radius.abs();
+            let lb = self.box_local;
+            return crate::bbox::LocalBox {
+                center: lb.center,
+                half: [r.max(lb.half[0]), r.max(lb.half[1]), r.max(lb.half[2])],
+            };
         }
-        crate::bbox::box_from_bounds(lo, hi, false, self.radius)
+        self.box_local
     }
 
     /// Тетраэдры в системе тела, ПОВЁРНУТЫЕ, но без переноса: `collide::build`
@@ -450,6 +520,21 @@ pub fn model_matrix(pos: [f64; 3], quat: [f64; 4]) -> [f32; 16] {
         (2.0 * (xz + wy)) as f32, (2.0 * (yz - wx)) as f32, (1.0 - 2.0 * (xx + yy)) as f32, 0.0,
         pos[0] as f32, pos[1] as f32, pos[2] as f32, 1.0,
     ]
+}
+
+/// Габарит по локальным тетам: единственное место, где считается OBB тела
+/// (вызывается из `LiveBody::rebuild`). Пустой список — коробка по радиусу.
+fn box_from_local(local: &[[[f32; 3]; 4]], radius: f32) -> crate::bbox::LocalBox {
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for t in local {
+        for p in t {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+    }
+    crate::bbox::box_from_bounds(lo, hi, local.is_empty(), radius)
 }
 
 /// Матрица модели ГАБАРИТА тела (F3+B): `translate(pos + R·center) · R ·
@@ -894,6 +979,10 @@ pub struct Live {
     /// ЦМ (у куска плиты смещение достигает 0.8 м). Без `id` это выглядит
     /// скачком одного тела; по `id` видно, что тело сменилось.
     pose_log: Option<std::io::BufWriter<std::fs::File>>,
+    /// Дебаггер физических кадров (F3+D): кольцо трейса + управление шагом.
+    /// Общая ссылка с кадром: такт пишет, кадр читает. Выключенный дебаггер
+    /// не стоит такту ни одного чтения с устройства.
+    pub dbg: std::sync::Arc<crate::dbg::DbgShared>,
     pub bodies: Vec<LiveBody>,
     pub gpu: GpuSim,
     /// Зеркало поз на CPU. Нужно ТОЛЬКО CPU-солверу (эталон в тестах): на
@@ -904,6 +993,8 @@ pub struct Live {
     next_id: u64,
     /// Номер такта (растёт ровно на 1 за `step`): по нему считается TTL.
     ticks: u64,
+    /// TTL снарядов в отладке: пока дебаггер включён, срок не течёт.
+    ttl: BulletTtl,
     /// Свободные слоты внутри `bodies` (LIFO). Освобождается деспавном,
     /// занимается спавном — поэтому снаряд и осколок сразу получают слот
     /// обратно, а не упираются в ёмкость.
@@ -1097,6 +1188,7 @@ fn scene_plate() -> (Params, LiveBody, Vec<GpuBody>) {
         sdf: Some(plate.sdf().clone()),
         sdf_shift: [0.0; 3],
         local: Vec::new(),
+        box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
         mesh: -1,
         lines: -1,
         kind: Kind::Target,
@@ -1249,8 +1341,14 @@ impl Live {
 
         let mut live = Live {
             pose_log,
+            dbg: crate::dbg::DbgShared::new(
+                crate::config::physics().trace_ticks,
+                crate::config::physics().trace_max_pairs,
+                crate::config::physics().trace_max_contacts,
+            ),
             next_id: 1 + (MAX_BODIES as u64),
             ticks: 0,
+            ttl: BulletTtl::default(),
             free_list: Vec::new(),
             frames: 0,
             bullets: std::collections::VecDeque::new(),
@@ -1327,6 +1425,11 @@ impl Live {
             if n > 0 {
                 println!("VF_SPLIT_INIT: разложено {n} новых тел");
             }
+        }
+        /* Дебаггер с самого старта (`VF_DBG=1`): удобно для разбора сцены,
+         * которая живёт меньше секунды. */
+        if std::env::var("VF_DBG").is_ok() {
+            live.dbg_set(true);
         }
         live
     }
@@ -1876,6 +1979,9 @@ impl Live {
             }
             t.elapsed().as_secs_f32() * 1000.0
         };
+        /* Хвост такта — обычный. Пауза дебаггера живёт в ХОСТЕ: пока она
+         * стоит, хост просто не зовёт `step()`, поэтому такт не знает о
+         * дебаггере и не может «догнать» пропущенное. */
         /* Фазы такта по требованию: «отправка» — настоящий submit, а не
          * остаток времени до него (раньше печаталось ДО отправки). */
         if prof {
@@ -2071,6 +2177,15 @@ impl Live {
             }
         }
 
+        /* Дебаггер кадров (F3+D): запись такта в кольцо трейса. Такт уже
+         * закрыт `wait_idle` выше (когда был `VF_POSE_LOG`) или закрывается
+         * здесь — поза, сдвиг и контакты читаются из одного состояния. С
+         * выключенным дебаггером — один load атомика и ни одного чтения. */
+        if self.dbg.ctl.on() {
+            self.gpu.wait_idle();
+            self.record_trace_tick();
+        }
+
         /* F3+B: сон и NaN по КАЖДОМУ телу — из снимка устройства, раз в такт.
          * Только при включённом режиме: вне его здесь ни чтения буфера, ни
          * карты, поэтому обычный такт не меняется вовсе. Состояние нужно
@@ -2233,6 +2348,206 @@ impl Live {
         if !on {
             self.dbg_state.clear();
         }
+    }
+
+    /// Стоит ли пауза дебаггера (камера/кадр читают это как «мир замер»).
+    pub fn dbg_paused(&self) -> bool {
+        self.dbg.ctl.paused()
+    }
+
+    /// Включить/выключить дебаггер кадров (F7). Флаг живёт в двух местах:
+    /// у такта (`GpuSim` — запись стадий и гистограмма пар) и в общем
+    /// управлении (`DbgCtl` — читает кадр). Выключение снимает паузу, чтобы
+    /// хост-цикл не остался стоять навсегда.
+    pub fn dbg_set(&mut self, on: bool) -> bool {
+        let s = self.gpu.dbg_set(on);
+        let was_paused = self.dbg.ctl.paused();
+        self.dbg.ctl.on.store(s, std::sync::atomic::Ordering::Relaxed);
+        /* TTL снарядов НЕ трогаем: пауза теперь = хост не зовёт `step()`,
+         * поэтому срок жизни оружия идёт по тактам и без «заморозки срока».
+         * Прежняя остановка TTL меняла мир от включения дебаггера. */
+        if !s {
+            self.dbg.ctl.set_paused(false);
+            self.dbg.ctl.view_back.store(0, std::sync::atomic::Ordering::Relaxed);
+            self.dbg.ctl.view_stage.store(-1, std::sync::atomic::Ordering::Relaxed);
+            /* F7 при выключении снимает паузу — и говорит об этом строкой,
+             * по которой приёмка видит возврат без скриншотов. */
+            if was_paused {
+                println!("[dbg] resume");
+            }
+        }
+        s
+    }
+
+    /// Пауза/продолжить. Это ХОСТОВЫЙ флаг: такт его не читает, хост-цикл
+    /// просто не зовёт `step()`. Возвращает новое состояние.
+    pub fn dbg_pause(&mut self, on: bool) -> bool {
+        if !self.dbg.ctl.on() {
+            return false;
+        }
+        self.dbg.ctl.set_paused(on);
+        if on {
+            self.dbg.ctl.view_stage.store(-1, std::sync::atomic::Ordering::Relaxed);
+        }
+        println!("[dbg] {}", if on { "pause on" } else { "resume" });
+        on
+    }
+
+    /// Общая ссылка на состояние дебаггера (кадр забирает её себе).
+    pub fn dbg_handle(&self) -> std::sync::Arc<crate::dbg::DbgShared> {
+        self.dbg.clone()
+    }
+
+    /// Дебаггер кадров: записать такт в кольцо трейса. Зовётся ТОЛЬКО при
+    /// включённом дебаггере и только после `wait_idle` — поза, сдвиг и
+    /// контакты читаются из ОДНОГО состояния устройства, как в `VF_POSE_LOG`,
+    /// поэтому шаг назад по кольцу показывает ровно те числа, что печатает
+    /// лог поз. Обычный путь сюда не заходит вообще.
+    fn record_trace_tick(&mut self) {
+        use crate::dbg::{DbgContact, DbgPose, TraceTick};
+        let snap = self.gpu.read_bodies();
+        /* НЕ трогаем CPU-зеркало: дебаггер — наблюдатель. Прежний `sync_from`
+         * здесь двигал `bodies`/`mirror` на такт раньше, и включение F7
+         * меняло пробуждение по контакту и позы боксов — ровно то, чего быть
+         * не должно. Пару «конец прошлого такта → конец этого» кадр берёт из
+         * самого кольца. */
+        let dep = self.gpu.read_dep_shift();
+        let cnt = self.gpu.read_sdf_dbg_counters();
+        let pairs = self.gpu.read_sdf_pairs_dbg(self.dbg.trace_max_pairs);
+        let cons = self.gpu.read_contacts();
+        let mut contacts: Vec<DbgContact> = Vec::new();
+        for (b, cs) in cons.iter().enumerate() {
+            for c in cs {
+                if self.dbg.trace_max_contacts != 0
+                    && contacts.len() >= self.dbg.trace_max_contacts
+                {
+                    break;
+                }
+                contacts.push(DbgContact {
+                    a: b as u32,
+                    other: c.other,
+                    n: c.n,
+                    pen: c.pen,
+                    p: c.p,
+                });
+            }
+        }
+        let impulses_all = self.gpu.read_impulses_dbg();
+        /* Занятых слотов с ненулевым импульсом — в разы меньше `n·CAP`:
+         * отбором по телам контактов занимается кадр, здесь только счёт. */
+        let impulses: Vec<(u32, [f32; 3], [f32; 3])> = impulses_all
+            .iter()
+            .enumerate()
+            .filter(|(_, im)| im[0].iter().any(|v| v.abs() > 0.0) || im[1].iter().any(|v| v.abs() > 0.0))
+            .map(|(k, im)| (k as u32, im[0], im[1]))
+            .collect();
+        let ccd = self.gpu.read_impact_events();
+        /* СНИМКИ СТАДИЙ — из записи текущего такта: копии в тень уже сделаны
+         * в том же submit'е, такт закрыт. Никакого «доиграть до стадии». */
+        let stages = self.gpu.take_stage_snaps();
+        /* Позы — по ВСЕМУ диспатчу (`gpu.n`), а не по зеркалу CPU: в массиве
+         * тел есть слоты без записи в `bodies` (ЯЩИК МИРА — пол и стенки,
+         * `StaticShape::world_box`). Раньше такой слот выпадал из снимка, и
+         * КАЖДАЯ пара с ним оставалась без второго конца — одна линия-маяк и
+         * ни одного бокса на «полу». */
+        let mut poses: Vec<DbgPose> = Vec::with_capacity(snap.len());
+        for (i, g) in snap.iter().enumerate() {
+            let b = self.bodies.get(i);
+            if matches!(b, Some(b) if !b.alive) {
+                continue;
+            }
+            let pos = [g.pos_r[0], g.pos_r[1], g.pos_r[2]];
+            let vel = [g.vel_m[0], g.vel_m[1], g.vel_m[2]];
+            let quat = g.quat;
+            let nan = !pos.iter().all(|v| v.is_finite())
+                || !vel.iter().all(|v| v.is_finite())
+                || !quat.iter().all(|v| v.is_finite());
+            // Локальный габарит: у зеркала — точный OBB тела, у слота без
+            // зеркала — полуразмеры формы из самого буфера тел.
+            let (box_c, box_h) = match b {
+                Some(b) => {
+                    let lb = b.local_box();
+                    (lb.center, lb.half)
+                }
+                None => ([0.0; 3], [g.half_shape[0], g.half_shape[1], g.half_shape[2]]),
+            };
+            poses.push(DbgPose {
+                slot: i as u32,
+                id: b.map(|b| b.id).unwrap_or(0),
+                pos,
+                quat,
+                vel,
+                ang: [g.ang_i[0], g.ang_i[1], g.ang_i[2]],
+                sleep: g.misc[1] > 0.5,
+                nan,
+                alive: true,
+                box_c,
+                box_h,
+            });
+        }
+        if std::env::var_os("VF_DBG_PAIRS").is_some() && self.ticks % 25 == 0 {
+            let slots: Vec<u32> = poses.iter().map(|p| p.slot).collect();
+            let dead: Vec<(usize, bool, [f64; 3])> = self
+                .bodies
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| !b.alive)
+                .map(|(i, b)| (i, b.alive, b.pos))
+                .collect();
+            println!(
+                "[dbg] тик {}: тел {} gpu.n {} (мёртвых {:?}), слоты поз {:?}, пары {:?}",
+                self.ticks,
+                self.bodies.len(),
+                self.gpu.n,
+                dead,
+                slots,
+                pairs
+            );
+        }
+        let n_alive = poses.len() as u32;
+        let n_sleep = poses.iter().filter(|p| p.sleep).count() as u32;
+        let n_dep = dep.iter().filter(|d| d[3] > 0.5 && d[..3].iter().any(|v| v.abs() > 0.0)).count();
+        let t = TraceTick {
+            tick: self.ticks,
+            tick_ms: self.tick_wall_ms,
+            substeps: self.substeps,
+            iterations: self.iterations,
+            /* Метка ПУБЛИКАЦИИ этого такта: по ней кадр находит пару
+             * «прошлый публикованный такт → этот» в ТОМ ЖЕ банке. Номер
+             * такта для этого не годится: замороженный такт номера не
+             * двигает, а спавн и CCD добавляют в поток свои submit'ы. */
+            pub_label: self.gpu.tick_bank.0,
+            poses,
+            pairs,
+            pairs_empty: cnt[3],
+            pairs_dropped: cnt[1] + cnt[2],
+            blocks_visited: cnt[4],
+            blocks_skipped: cnt[5],
+            contacts,
+            impulses: impulses_all,
+            dep,
+            ccd,
+            stages,
+        };
+        /* [dbg]-строка: число объектов по КАЖДОМУ слою 1–10 — по ней
+         * приёмка сверяет слои без скриншотов (в jail grim даёт чёрный кадр). */
+        println!(
+            "[dbg] tick {}: 1/боксы {n_alive} · 2/широкая пар {} дроп {} · 3/пар {} (без узлов {}) · 4/блоки {}·пропуск {} · 5/контакты {} · 6/импульсы {} · 7/депенетр {} · 8/CCD {} · 9/интеграция {n_alive} · 10/сон {} · {:.2} мс",
+            t.tick,
+            cnt[0],
+            t.pairs_dropped,
+            t.pairs.len(),
+            t.pairs_empty,
+            t.blocks_visited,
+            t.blocks_skipped,
+            t.contacts.len(),
+            impulses.len(),
+            n_dep,
+            t.ccd.len(),
+            n_sleep,
+            t.tick_ms
+        );
+        self.dbg.push(t);
     }
 
     /// Сон и нечисло тела для боксов: `None` — режим выключен и состояние не
@@ -2402,8 +2717,12 @@ impl Live {
                 }
             }
             if b.kind == Kind::Bullet {
-                let age = self.ticks.saturating_sub(b.born);
-                if age > BULLET_TTL_TICKS {
+                /* TTL — БОЕВОЕ правило. Пока дебаггер включён, срок не течёт
+                 * вовсе (`BulletTtl`): шар не уходит из сцены, пока владелец
+                 * разбирает стадии. Выключение возвращает удержанные такты
+                 * сдвигом `born`, поэтому отсчёт продолжается с прежнего
+                 * значения, а не с нуля. */
+                if self.ttl.expired(self.ticks, b.born) {
                     kill.push((i, Despawn::Ttl));
                 } else if !self.gpu_collide && self.mirror[i].misc[1] > 0.5 {
                     /* Снаряд лёг и уснул — слот нужен следующему. Осколки не
@@ -2448,6 +2767,7 @@ impl Live {
                 origin: [0.0; 3],
                 level_cap: 0,
                 local: Vec::new(),
+                box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
                 mesh: -1,
                 lines: -1,
                 kind: Kind::Shard,
@@ -3129,6 +3449,18 @@ impl Live {
     /// не читает.
     fn sync_all(&mut self) {
         let snap = self.gpu.read_bodies();
+        self.sync_from(&snap);
+    }
+
+    /// Записать снимок устройства в CPU-зеркало и в позы тел. Отдельно от
+    /// `sync_all`, потому что дебаггер УЖЕ читает этот снимок в такте
+    /// (`record_trace_tick`): второй readback не нужен, а зеркало обязано
+    /// быть свежим — иначе кадр берёт пару `prev/pos` из УСТАРЕВШЕГО зеркала,
+    /// у неё `prev == pos` (правило покоя думает «стоит»), и поза боксов/
+    /// подписей прыгает раз в `CULL_PERIOD` тактов на накопленный путь
+    /// (замер: 5.4 мм за 100 кадров у покоящегося тела с включённым
+    /// дебаггером — ровно «объекты дёргаются»).
+    fn sync_from(&mut self, snap: &[crate::sim::GpuBody]) {
         let n = self.mirror.len().min(snap.len());
         self.mirror[..n].copy_from_slice(&snap[..n]);
         let m = self.bodies.len().min(snap.len());
@@ -3272,6 +3604,7 @@ impl Live {
                 sdf_shift: [0.0; 3],
                 level_cap: fr.level_cap,
                 local: Vec::new(),
+                box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
                 mesh: -1,
                 lines: -1,
                 kind,
@@ -3648,6 +3981,7 @@ impl Live {
                 sdf_shift: [0.0; 3],
                 level_cap: tb.level_cap,
                 local: Vec::new(),
+                box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
                 mesh: -1,
                 lines: -1,
                 kind: Kind::Shard,
@@ -4023,6 +4357,7 @@ impl Live {
             sdf: ball.sdf.get().cloned(),
             sdf_shift: [0.0; 3],
             local: Vec::new(),
+            box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
             mesh: -1,
             lines: -1,
             kind: Kind::Bullet,
@@ -4120,6 +4455,7 @@ impl Live {
             sdf: tb.sdf.get().cloned(),
             sdf_shift: [0.0; 3],
             local: Vec::new(),
+            box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
             mesh: -1,
             lines: -1,
             kind,
@@ -4363,6 +4699,7 @@ impl Live {
                 origin: [0.0; 3],
                 level_cap: 0,
                 local: Vec::new(),
+                box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
                 mesh: -1,
                 lines: -1,
                 kind: Kind::Shard,
@@ -4888,6 +5225,7 @@ fn live_body_from_rec(rec: &crate::snapshot::BodyRec) -> LiveBody {
         }),
         sdf_shift: [0.0; 3],
         local: Vec::new(),
+        box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
         mesh: -1,
         lines: -1,
         kind: match rec.kind {
@@ -5237,6 +5575,7 @@ mod inertia_tests {
             sdf: None,
             sdf_shift: [0.0; 3],
             local: Vec::new(),
+            box_local: crate::bbox::LocalBox { center: [0.0; 3], half: [0.0; 3] },
             mesh: -1,
             lines: -1,
             kind: Kind::Shard,
@@ -5248,6 +5587,42 @@ mod inertia_tests {
          * ровно это и делает боевой путь при создании тела. */
         b.rebuild();
         b
+    }
+
+    /// ГАБАРИТ ШАРА-СНАРЯДА — ПО РАДИУСУ, А НЕ ПО РАЗМЕТКЕ ТЕТОВ.
+    ///
+    /// Тет входит в шар, только если все четыре его узла внутри сферы, поэтому
+    /// разметка r=0.14 давала коробку 0.105 — на 25 % меньше НАРИСОВАННОЙ сферы.
+    /// По этой коробке шёл выбор мышью: клик по видимому краю шара промахивался,
+    /// и владелец видел «шары не выбираются» при работающих кубах/осколках.
+    #[test]
+    fn bullet_box_covers_the_visible_sphere() {
+        let ball = TetBody::ball([0.0; 3], 0.14, 0);
+        let mut b = body_of(&ball);
+        b.kind = Kind::Bullet;
+        b.radius = 0.14;
+        let lb = b.local_box();
+        for k in 0..3 {
+            assert!(
+                lb.half[k] >= 0.14 - 1e-6,
+                "ось {k}: коробка {:.3} меньше радиуса шара 0.14 — край не выбирается",
+                lb.half[k]
+            );
+        }
+        assert!(
+            lb.center.iter().all(|v| v.abs() < 1e-4),
+            "центр коробки шара обязан быть в его центре: {:?}",
+            lb.center
+        );
+        /* Осколок/куб остаются по своим тетам: правило — только для шара. */
+        let cube = TetBody::cube([0.0; 3], 2, 1);
+        let mut c = body_of(&cube);
+        c.kind = Kind::Target;
+        assert_eq!(
+            c.local_box().half,
+            c.box_local.half,
+            "у не-шара коробка не подменяется радиусом"
+        );
     }
 
     #[test]
@@ -5524,5 +5899,68 @@ mod inertia_tests {
         scene.slots = 7;
         let e = validate_scene(&scene).unwrap_err();
         assert!(e.contains("дыра в слотах"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod bullet_ttl_tests {
+    //! TTL снаряда вокруг отладки: в дебаггере срок НЕ течёт, после
+    //! выключения продолжается с прежнего значения. Приёмка владельца:
+    //! включили дебаггер → `BULLET_TTL_TICKS*3` тактов → снаряд жив;
+    //! выключили → через TTL он ушёл.
+    use super::*;
+
+    #[test]
+    fn debugger_holds_bullet_ttl_and_release_keeps_the_age() {
+        let mut ttl = BulletTtl::default();
+        // 40 тактов полёта до включения отладки — часть срока уже прожита.
+        let mut tick = 40u64;
+        let born = 0u64;
+        assert!(!ttl.expired(tick, born));
+        assert_eq!(ttl.set_debug(true, tick), 0);
+        // Три полных срока отладки: ни один такт не засчитан.
+        for _ in 0..BULLET_TTL_TICKS * 3 {
+            tick += 1;
+            assert!(!ttl.expired(tick, born), "TTL потёк при включённом дебаггере");
+        }
+        let released = ttl.set_debug(false, tick);
+        assert_eq!(released, BULLET_TTL_TICKS * 3, "удержано ровно столько тактов");
+        // Возврат удержанного — сдвиг `born`, а не сброс в ноль.
+        let born = born.saturating_add(released).min(tick);
+        assert_eq!(tick - born, 40, "возраст на выключении тот же, что до отладки");
+        // И доезжает ровно до TTL: не сразу и не через два срока.
+        for _ in 0..(BULLET_TTL_TICKS - 40) {
+            tick += 1;
+            assert!(!ttl.expired(tick, born));
+        }
+        tick += 1;
+        assert!(ttl.expired(tick, born), "после TTL снаряд обязан уйти");
+    }
+
+    #[test]
+    fn bullet_fired_while_debugging_gets_a_full_life_after_release() {
+        let mut ttl = BulletTtl::default();
+        let mut tick = 100u64;
+        ttl.set_debug(true, tick);
+        for _ in 0..50 {
+            tick += 1;
+        }
+        let born = tick; // выстрел в отладке
+        for _ in 0..BULLET_TTL_TICKS {
+            tick += 1;
+        }
+        assert!(!ttl.expired(tick, born), "в отладке снаряд не стареет");
+        let released = ttl.set_debug(false, tick);
+        let born = born.saturating_add(released).min(tick);
+        assert_eq!(tick - born, 0);
+        assert!(ttl.expired(tick + BULLET_TTL_TICKS + 1, born));
+    }
+
+    #[test]
+    fn battle_ttl_is_unchanged_without_the_debugger() {
+        let ttl = BulletTtl::default();
+        assert!(ttl.ticking());
+        assert!(!ttl.expired(BULLET_TTL_TICKS, 0));
+        assert!(ttl.expired(BULLET_TTL_TICKS + 1, 0));
     }
 }

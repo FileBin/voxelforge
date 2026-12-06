@@ -73,6 +73,12 @@ pub struct Physics {
     pub sleep_speed: f32,
     /// с: окно покоя, после которого тело засыпает.
     pub sleep_time: f32,
+    /// Дебаггер кадров: тактов истории в кольце трейса (`trace_ticks`).
+    pub trace_ticks: usize,
+    /// Пар на такт в записи трейса; 0 — без лимита.
+    pub trace_max_pairs: usize,
+    /// Контактов на такт в записи трейса; 0 — без лимита.
+    pub trace_max_contacts: usize,
 }
 
 impl Default for Physics {
@@ -97,6 +103,9 @@ impl Default for Physics {
             iterations: DEFAULT_ITERATIONS,
             sleep_speed: 0.05,
             sleep_time: 0.5,
+            trace_ticks: 8,
+            trace_max_pairs: 0,
+            trace_max_contacts: 0,
         }
     }
 }
@@ -455,6 +464,15 @@ fn apply_physics(path: &PathBuf, p: &mut Physics) -> (Option<PathBuf>, usize) {
                 .is_some(),
             "sleep_time" => num::<f32>(path, ln, &key, &v)
                 .map(|x| p.sleep_time = x.max(0.0))
+                .is_some(),
+            "trace_ticks" => num::<usize>(path, ln, &key, &v)
+                .map(|x| p.trace_ticks = x.max(1))
+                .is_some(),
+            "trace_max_pairs" => num::<usize>(path, ln, &key, &v)
+                .map(|x| p.trace_max_pairs = x)
+                .is_some(),
+            "trace_max_contacts" => num::<usize>(path, ln, &key, &v)
+                .map(|x| p.trace_max_contacts = x)
                 .is_some(),
             _ => {
                 eprintln!(

@@ -22,6 +22,9 @@ pub mod slots;
 pub mod snapshot;
 pub mod collide;
 pub mod config;
+pub mod dbg;
+pub mod dbg_view;
+pub mod interp;
 pub mod live;
 pub mod loadlog;
 pub mod memlog;
@@ -33,6 +36,7 @@ pub mod tet;
 pub mod tet_pack;
 pub mod types;
 pub mod vfw;
+pub mod view_input;
 
 #[cfg(test)]
 mod mesh_rebuild_tests;

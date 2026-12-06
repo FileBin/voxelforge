@@ -1,14 +1,17 @@
-// Живая демка: окно Vulkan, орбита мышью, стрельба, повторный раскол.
+// Живая демка: окно Vulkan, обзор мышью, выбор тела кликом, стрельба, раскол.
 //
 //   nix run .#live
 //
-// ЛКМ — орбита (клик без движения = выстрел), ПКМ/Shift — пан, колесо — зум,
-// ПРОБЕЛ/F — выстрел в центр, T — каркас тетраэдров, R — сброс.
+// ЛКМ — обзор (клик без движения = ВЫБОР ТЕЛА), ПКМ — снять выбор, ПРОБЕЛ/F —
+// выстрел в центр, T — каркас тетраэдров, F7 — дебаггер, R — сброс.
 use std::ffi::{c_char, c_void, CString};
 
 use voxelforge_world::live::{model_matrix, Live};
 use voxelforge_world::perf::{Rates, RatesOut, VfPerfRow, VfRatesView, VfSceneCounts};
 use voxelforge_world::sim::find_shaders;
+/// Вход окна (зеркало `vf_input` из C) живёт в БИБЛИОТЕКЕ: там его размер и
+/// смещения полей пинит тест `cargo test --lib` — см. `view_input`.
+use voxelforge_world::view_input::VfInput;
 
 /// VF_SPLIT_LOG: Ctrl+C обязан довести прогон до СВОДКИ журнала раскола, а не
 /// убить процесс без неё. Обработчик ставится ТОЛЬКО под флагом; без него
@@ -29,39 +32,6 @@ unsafe extern "C" {
 struct VfStatus {
     code: i32,
     msg: *const c_char,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct VfInput {
-    alive: i32,
-    resized: i32,
-    width: u32,
-    height: u32,
-    mx: f32,
-    my: f32,
-    dx: f32,
-    dy: f32,
-    wheel: f32,
-    lmb: i32,
-    rmb: i32,
-    lmb_pressed: i32,
-    key_space: i32,
-    key_r: i32,
-    key_t: i32,
-    key_f: i32,
-    key_f3: i32,
-    key_b: i32,
-    /// F5 — снимок сцены в файл (порядок полей обязан совпадать с `vf_input` в C).
-    key_f5: i32,
-    key_w: i32,
-    key_a: i32,
-    key_s: i32,
-    key_d: i32,
-    key_q: i32,
-    key_e: i32,
-    shift: i32,
-    ctrl: i32,
 }
 
 /// Одна запись лога кадра (VF_FRAME_LOG=1): см. vf_frame_log в
@@ -138,6 +108,32 @@ unsafe extern "C" {
     /// есть. Печатает хост: у него alpha и хэш поз, которых окно не знает.
     fn vf_view_frame_log(v: *const c_void, out: *mut VfFrameLog) -> i32;
     fn vf_view_draw_lines(v: *mut c_void, lines: i32, model: *const f32, tint: *const f32);
+    /// Линии с цветом на вершину (RGBA): дебаггер кадров. Форма создаётся
+    /// один раз с ёмкостью `n_lines`; перестройка геометрии — update.
+    fn vf_view_add_lines_rgb(
+        v: *mut c_void,
+        pts: *const f32,
+        cols: *const f32,
+        n_lines: u32,
+    ) -> i32;
+    fn vf_view_update_lines_rgb(
+        v: *mut c_void,
+        lines: i32,
+        pts: *const f32,
+        cols: *const f32,
+        n_lines: u32,
+    ) -> i32;
+    fn vf_view_draw_lines_rgb(
+        v: *mut c_void,
+        lines: i32,
+        model: *const f32,
+        tint: *const f32,
+        xray: i32,
+    );
+    /// Строка HUD дебаггера в панели F3 (NULL — убрать).
+    fn vf_view_dbg_line(v: *mut c_void, line: *const c_char);
+    /// Бейдж PLAY/PAUSE в правом верхнем углу (NULL — бейджа нет).
+    fn vf_view_dbg_badge(v: *mut c_void, text: *const c_char, paused: i32);
     fn vf_view_end(v: *mut c_void);
     /// Реальная работа последнего кадра, мс: запись команд + submit, без
     /// ожидания fence/acquire и без паузы развёртки в present.
@@ -305,29 +301,6 @@ impl Fly {
         }
     }
 }
-
-/// Интерполяция кватернионов (по короткой дуге) для сглаживания кадров.
-fn slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
-    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-    let b = if dot < 0.0 { [-b[0], -b[1], -b[2], -b[3]] } else { b };
-    let d = dot.abs().min(1.0);
-    let (sa, sb) = if d > 0.9995 {
-        (1.0 - t, t)
-    } else {
-        let th = d.acos();
-        let s = th.sin();
-        (((1.0 - t) * th).sin() / s, (t * th).sin() / s)
-    };
-    let q = [
-        a[0] * sa + b[0] * sb,
-        a[1] * sa + b[1] * sb,
-        a[2] * sa + b[2] * sb,
-        a[3] * sa + b[3] * sb,
-    ];
-    let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
-}
-
 
 // ───────────────────────── фоновая физика ─────────────────────────
 //
@@ -566,6 +539,10 @@ struct Shared {
     tick: f32,
     t_pub: f64,
     t_pub_at: std::time::Instant,
+    /// Мир стоит на паузе дебаггера (хостовый флаг; такт его не читает).
+    /// Кадр по нему держит alpha = 1: и меш, и оверлей показывают ОДИН
+    /// зафиксированный такт, пока мир не двинется.
+    paused: bool,
     /// Такт считается прямо сейчас. Кадр ждёт его окончания: пока такт в
     /// полёте, позы в буфере меняются, и alpha от опубликованного снимка
     /// уже не соответствует паре prev→cur на устройстве.
@@ -609,6 +586,10 @@ struct Shared {
     pairs_line: String,
     /// СТОРОЖ: `!! INVALID n` (пустая строка — не рисовать).
     invalid_line: String,
+    /// Дебаггер кадров: общее состояние (кольцо + управление). Кладёт поток
+    /// такта сразу после переезда `Live`: кадр читает кольцо и флаги отсюда,
+    /// сам `Live` в главном потоке недоступен.
+    dbg: Option<std::sync::Arc<voxelforge_world::dbg::DbgShared>>,
     log: String,
     /// Нагрузка GPU нашими двумя потоками и ограничитель такта
     /// (`VF_LOAD`, `VF_TICK_BUDGET_MS`, `VF_TICK_MIN_GAP_MS`). Один на оба
@@ -626,6 +607,17 @@ enum Cmd {
     SetBoxes(bool),
     /// F3: включить/выключить диагностику стадий (таблица + оверлей).
     TogglePerf,
+    /// F3+D: включить/выключить дебаггер физических кадров. Флаг живёт в
+    /// такте (`GpuSim::dbg_set` включает гистограмму пар и таблицу стадий),
+    /// поэтому команда уходит в поток, а не крутится атомиком в кадре.
+    DbgSet(bool),
+    /// Пауза дебаггера: ХОСТОВЫЙ флаг (такт его не читает). Пока он стоит,
+    /// поток такта просто не зовёт `step()`, а `acc` обнуляется — догона
+    /// после снятия паузы нет.
+    DbgPause(bool),
+    /// ↑: «один такт вперёд и встать». Поток такта выполняет РОВНО ОДИН
+    /// `step()` и остаётся на паузе.
+    DbgStep,
     /// Остановить такт и подтвердить остановку. Пока такт стоит, он не трогает
     /// Vulkan: окно можно освобождать, не гоняя `vkDeviceWaitIdle` против его
     /// submit'а (валидатор: UNASSIGNED-Threading-MultipleThreads-Write).
@@ -662,6 +654,9 @@ struct SnapOut {
     pending: Vec<(u64, MeshData)>,
     tick: f32,
     alpha: f32,
+    /// Мир на паузе дебаггера: кадр держит alpha = 1, меш и оверлей
+    /// показывают один зафиксированный такт.
+    paused: bool,
     shots: usize,
     cracks: usize,
     shards: usize,
@@ -740,24 +735,22 @@ fn pose_hash(bodies: &[BSnap], value: u64, alpha: f32) -> u64 {
     h
 }
 
-/// Поза тела на кадр ровно так, как её считает шейдер меша: линейная
-/// интерполяция позиции и slerp кватерниона между прошлым и текущим тактом.
-/// Бокс и подпись берут ТУ ЖЕ позу, иначе на быстром теле они отставали бы
-/// от меша на такт и «плавали».
+/// `514,519` — id набора через запятую (для HUD и лога тинта).
+fn ids_join(ids: &[u64]) -> String {
+    ids.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")
+}
+
+/// Поза тела на кадр ровно так, как её считает шейдер меша. ЗАКОН ОДИН и
+/// живёт в `voxelforge_world::interp` (его же читают `view_mesh.vert`,
+/// `frame_read.comp` и оверлей дебаггера): линейная интерполяция позиции и
+/// nlerp кватерниона с правилом покоя. Своей копии здесь быть не должно —
+/// копия уже расходилась (slerp без порога покоя) и один такт рисовался
+/// по-разному: меш гладко, бокс с подписью — своей формулой.
 fn frame_pose(b: &BSnap, alpha: f32) -> ([f64; 3], [f64; 4]) {
-    if alpha < 0.999 {
-        let a = alpha as f64;
-        (
-            [
-                b.prev[0] + (b.pos[0] - b.prev[0]) * a,
-                b.prev[1] + (b.pos[1] - b.prev[1]) * a,
-                b.prev[2] + (b.pos[2] - b.prev[2]) * a,
-            ],
-            slerp(b.prevq, b.quat, a),
-        )
-    } else {
-        (b.pos, b.quat)
-    }
+    (
+        voxelforge_world::interp::pose_between(b.prev, b.pos, alpha),
+        voxelforge_world::interp::quat_between(b.prevq, b.quat, alpha),
+    )
 }
 
 /// Печать и строка F3 для снимка сцены: путь, тела, теты. Ошибка — тоже в
@@ -836,14 +829,20 @@ fn snap_of(live: &Live, prev: &[([f64; 3], [f64; 4])]) -> Vec<BSnap> {
         .enumerate()
         .map(|(i, b)| {
             let (pp, pq) = prev.get(i).copied().unwrap_or((b.pos, b.quat));
-            /* Коробка и состояние нужны ТОЛЬКО режиму F3+B: вне его ни
-             * обхода тетов, ни карты — обычный снимок не дорожает. */
-            let (box_half, box_center, asleep, nan) = if live.boxes_on {
-                let lb = b.local_box();
-                let (s, n) = live.debug_state(b.id).unwrap_or((false, false));
-                (lb.half, lb.center, s, n)
+            /* Коробка — ВСЕГДА. По ней выбор тела мышью (ЛКМ), и он не имеет
+             * права зависеть от того, включён ли дебаггер: раньше условие было
+             * `boxes_on || dbg.ctl.on()`, и с выключенным дебаггером в кадр
+             * уезжал ВЫРОЖДЕННЫЙ OBB (пустая тройка), `pick_body` строил
+             * коробку 2×2×2 см вокруг центроида — и «ЛКМ не выбирает тела».
+             * Здесь это три числа: габарит уже посчитан в `rebuild()`
+             * (`LiveBody::box_local`). Состояние (сон/NaN) — по-прежнему только
+             * режиму боксов: это чтение снимка устройства. */
+            let lb = b.local_box();
+            let (box_half, box_center) = (lb.half, lb.center);
+            let (asleep, nan) = if live.boxes_on {
+                live.debug_state(b.id).unwrap_or((false, false))
             } else {
-                ([0.0; 3], [0.0; 3], false, false)
+                (false, false)
             };
             BSnap {
                 id: b.id,
@@ -861,6 +860,87 @@ fn snap_of(live: &Live, prev: &[([f64; 3], [f64; 4])]) -> Vec<BSnap> {
             }
         })
         .collect()
+}
+
+/// Клавиши дебаггера кадров (общий путь реальных клавиш и `VF_DBG_KEYS`):
+/// всё, кроме F3+D и паузы, — атомики `DbgCtl`; пауза конвейера доходит до
+/// `Live`. Каждое действие печатает `[dbg]`-строку — по ней приёмка сверяет
+/// такт/стадию/слой без скриншотов.
+/// Коды: `p` пауза/продолжить, `t` Tab, `>`/`<` стадии, `^`/`v` такт.
+fn dbg_key(sim: &mut Sim, d: &voxelforge_world::dbg::DbgShared, key: char) {
+    use std::sync::atomic::Ordering;
+    let ctl = &d.ctl;
+    if !ctl.on() {
+        return;
+    }
+    match key {
+        /* ЯВНАЯ пауза: P переключает. Пробел остаётся выстрелом, а шаг
+         * стадией паузу больше не включает побочно. Строку `[dbg] pause
+         * on/resume` печатает сам такт (`GpuSim::dbg_pause`). */
+        'p' => {
+            let now = !ctl.paused();
+            sim.dbg_pause(now);
+        }
+        't' => {
+            let s = (ctl.layer_set() + 1) % 4;
+            ctl.layer_set.store(s, Ordering::Relaxed);
+            println!(
+                "[dbg] Tab: set {s}/4 - {}",
+                ["all", "pairs only", "contacts only", "statics only"][s as usize]
+            );
+        }
+        '>' | '<' => {
+            /* ←/→ — ПРОСМОТР ЗАПИСАННЫХ стадий такта, который кадр видит
+             * сейчас. Никакого «доиграть до стадии»: снимки уже лежат в
+             * записи кольца (они сняты на границах стадий обычного такта). */
+            if !ctl.paused() {
+                println!("[dbg] stage view needs the pause: press P first");
+                return;
+            }
+            let back = (-ctl.view_back()).max(0) as usize;
+            let ns = d.get_back(back).map(|t| t.stages.len()).unwrap_or(0);
+            if ns == 0 {
+                println!("[dbg] no stages recorded yet");
+                return;
+            }
+            let last = ns as i64 - 1;
+            let cur = ctl.view_stage();
+            let cur = if cur < 0 {
+                if key == '>' {
+                    -1
+                } else {
+                    last
+                }
+            } else {
+                cur.min(last)
+            };
+            let nxt = if key == '>' {
+                (cur + 1).min(last)
+            } else {
+                (cur - 1).max(0)
+            };
+            ctl.view_stage.store(nxt, Ordering::Relaxed);
+            println!("[dbg] {key} stage {nxt} of {last} (recorded, pure read)");
+        }
+        '^' => {
+            ctl.view_back.store(0, Ordering::Relaxed);
+            ctl.view_stage.store(-1, Ordering::Relaxed);
+            /* Пауза (если ещё не стояли) + РОВНО ОДИН шаг такта в хосте. */
+            sim.dbg_pause_step();
+            println!("[dbg] ^ tick forward: one tick, then pause");
+        }
+        'v' => {
+            let b = (-ctl.view_back()).max(0) as usize;
+            if b + 1 < d.len() {
+                ctl.view_back.store(-(b as i32 + 1), Ordering::Relaxed);
+                let tk = d.get_back(b + 1).map(|t| t.tick).unwrap_or(0);
+                println!("[dbg] v ring -{}: showing recorded tick {tk}", b + 1);
+            } else {
+                println!("[dbg] v ring: nothing deeper (depth {})", d.len());
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Sim {
@@ -901,6 +981,7 @@ impl Sim {
             tick,
             t_pub: 0.0,
             t_pub_at: std::time::Instant::now(),
+            paused: false,
             in_tick: false,
             split: live.gpu.queues().4,
             interval: 0.0,
@@ -921,6 +1002,7 @@ impl Sim {
             ccd_line: String::new(),
             pairs_line: String::new(),
             invalid_line: String::new(),
+            dbg: None,
             log: String::new(),
             load: voxelforge_world::loadlog::LoadMeter::from_env(),
         }));
@@ -934,14 +1016,18 @@ impl Sim {
             live.lines_on = lines_on;
             live.set_sleep(sleep_on);
             live.set_fracture(fracture_on);
+            /* Дебаггер кадров: кадр не видит `Live` (он переехал сюда), но
+             * кольцо и управление — `Arc`, их клон уходит в `Shared`. */
+            sh.lock().unwrap().dbg = Some(live.dbg_handle());
             let start = std::time::Instant::now();
             let mut last = std::time::Instant::now();
             /* Первый такт — СРАЗУ, а не через целый период: на нулевом `acc`
              * поток ждал `tick` (50 мс на 20 Гц) до первого шага, и первые
              * кадры показывали мир ДО физики — «старт пустой, пока не
              * выстрелишь». Задолженность ровно в один такт, не больше. */
-            let mut acc = tick;
-            let mut paused = false;
+            let mut pacer = voxelforge_world::dbg::TickPacer::new(tick);
+            /* Остановка потока перед выходом (`Cmd::Pause`) — не пауза мира. */
+            let mut halted = false;
             /* Снимок ПРОШЛОГО такта для двух очередей: кадр читает банк
              * прошлой публикации, и тела в нём — оттуда же. */
             let mut held_bodies: Option<Vec<BSnap>> = None;
@@ -963,11 +1049,39 @@ impl Sim {
                             let on = live.gpu.perf_toggle();
                             sh.lock().unwrap().perf_on = on;
                         }
+                        /* F3+D / пауза дебаггера: оба трогают GpuSim, значит
+                         * живут в потоке такта; печать — в самих методах. */
+                        Cmd::DbgSet(on) => {
+                            live.dbg_set(on);
+                            /* Выключение F7 снимает паузу внутри `Live` —
+                             * ритм хоста обязан это увидеть. */
+                            pacer.set_paused(live.dbg_paused());
+                        }
+                        Cmd::DbgPause(on) => {
+                            /* Пауза — ХОСТОВАЯ: такт её не читает. Накопитель
+                             * обнуляется на входе и на выходе, поэтому после
+                             * снятия нет ни одного догоняющего такта. */
+                            live.dbg_pause(on);
+                            sh.lock().unwrap().paused = on;
+                            pacer.set_paused(on);
+                            last = std::time::Instant::now();
+                        }
+                        Cmd::DbgStep => {
+                            /* Ровно один такт и снова стоять. Это делает
+                             * ХОСТ: один вызов `step()` ниже, никакой
+                             * «доигровки стадий». */
+                            if !live.dbg_paused() {
+                                live.dbg_pause(true);
+                                sh.lock().unwrap().paused = true;
+                            }
+                            pacer.set_paused(true);
+                            pacer.request_step();
+                        }
                         /* Остановка: подтверждаем и больше не трогаем Vulkan.
                          * Возвращение из замыкания уничтожает `Live` — уже
                          * после того, как главный поток отпустил окно. */
                         Cmd::Pause => {
-                            paused = true;
+                            halted = true;
                             let _ = ack_tx.send(());
                         }
                         Cmd::Quit => return,
@@ -979,13 +1093,26 @@ impl Sim {
                         }
                     }
                 }
-                if paused {
+                if halted {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                }
+                /* ПАУЗА ДЕБАГГЕРА — ЗДЕСЬ. Мир стоит, кадр продолжает
+                 * рисовать последний опубликованный банк. Накопитель не
+                 * копится: `TickPacer` обнуляет его на входе и на выходе,
+                 * поэтому после снятия нет ни одного догоняющего такта.
+                 * Шаг `^` — ровно один `step()` и снова стоять. */
+                if pacer.paused && !pacer.due() {
+                    last = std::time::Instant::now();
                     std::thread::sleep(std::time::Duration::from_millis(1));
                     continue;
                 }
                 let now = std::time::Instant::now();
-                let dt = now.duration_since(last).as_secs_f32().clamp(0.0005, 0.25);
-                last = now;
+                if !pacer.paused {
+                    let dt = now.duration_since(last).as_secs_f32().clamp(0.0005, 0.25);
+                    last = now;
+                    pacer.advance(dt);
+                }
                 let mut fresh: Vec<(u64, MeshData)> = Vec::new();
                 /* Геометрию отдаём окну СРАЗУ и безусловно. Раньше этот
                  * обход стоял ТОЛЬКО внутри «мир проснулся»: спящий мир не
@@ -1013,20 +1140,22 @@ impl Sim {
                  * событие копится до следующего выстрела и применяется
                  * пачкой. `awake()` остался там, где ему место, — в оверлее и
                  * статистике. */
-                acc += dt;
                 let mut steps = 0;
-                while acc >= tick && steps < 2 {
+                while steps < 2 && pacer.due() {
                     /* Бюджет такта: пауза ДО submit'а. Такт и так ждёт
                      * закрытия предыдущего, поэтому простой GPU между
                      * тактами равен ровно этой паузе — окно композитору
-                     * получается гарантированное. Флаги не заданы — ноль. */
-                    let pause = sh
-                        .lock()
-                        .unwrap()
-                        .load
-                        .pause_before_tick(live.tick_busy_ms(), tick * 1000.0);
-                    if !pause.is_zero() {
-                        std::thread::sleep(pause);
+                     * получается гарантированное. Флаги не заданы — ноль.
+                     * Шаг из паузы бюджет не трогает. */
+                    if !pacer.paused {
+                        let pause = sh
+                            .lock()
+                            .unwrap()
+                            .load
+                            .pause_before_tick(live.tick_busy_ms(), tick * 1000.0);
+                        if !pause.is_zero() {
+                            std::thread::sleep(pause);
+                        }
                     }
                     sh.lock().unwrap().in_tick = true;
                     let prev: Vec<([f64; 3], [f64; 4])> =
@@ -1171,15 +1300,15 @@ impl Sim {
                     if !live.last_log.is_empty() {
                         g.log = std::mem::take(&mut live.last_log);
                     }
-                    acc -= tick;
+                    pacer.consumed();
                     steps += 1;
                 }
                 /* Долг по такту ограничен одним периодом. Прежний гейт при
-                 * сне сбрасывал `acc` в ноль вместе с самим миром; теперь
+                 * сне сбрасывал накопитель в ноль вместе с самим миром; теперь
                  * сбрасывается только долг сверх периода, иначе тяжёлый такт
                  * (раскол, просадка драйвера) навечно переводит поток в
-                 * режим «два догоняющих такта на проход». */
-                acc = acc.min(tick);
+                 * режим «два догоняющих такта на проход». В паузе долг — ноль. */
+                pacer.settle();
                 if let Some(line) = load_line {
                     println!("{line}");
                 }
@@ -1246,6 +1375,57 @@ impl Sim {
             Sim::Thread { tx, .. } => {
                 let _ = tx.send(Cmd::SetBoxes(on));
             }
+        }
+    }
+
+    /// F3+D: дебаггер физических кадров. Флаг живёт в такте, кадр получает
+    /// его зеркало через `DbgCtl` (`dbg_handle`).
+    fn dbg_set(&mut self, on: bool) {
+        match self {
+            Sim::Direct(l, _) => {
+                l.dbg_set(on);
+            }
+            Sim::Thread { tx, .. } => {
+                let _ = tx.send(Cmd::DbgSet(on));
+            }
+        }
+    }
+
+    /// Пауза конвейера между стадиями (шаг ←/→ начинается с неё).
+    fn dbg_pause(&mut self, on: bool) {
+        match self {
+            Sim::Direct(l, _) => {
+                l.dbg_pause(on);
+            }
+            Sim::Thread { tx, .. } => {
+                let _ = tx.send(Cmd::DbgPause(on));
+            }
+        }
+    }
+
+    /// «Один такт вперёд и встать». Всё делает ХОСТ: ставит паузу и просит
+    /// ровно один шаг. Поток такта исполняет его одним `step()`.
+    fn dbg_pause_step(&mut self) {
+        match self {
+            Sim::Direct(l, _) => {
+                if !l.dbg_paused() {
+                    l.dbg_pause(true);
+                }
+                l.dbg.ctl.request_step();
+            }
+            Sim::Thread { tx, .. } => {
+                let _ = tx.send(Cmd::DbgStep);
+            }
+        }
+    }
+
+    /// Общее состояние дебаггера: кольцо тактов + атомики управления. В
+    /// потоковом режиме поток такта кладёт `Arc` в `Shared` на старте; до
+    /// этого кадр получает `None` и дебаггерный кадр просто не рисуется.
+    fn dbg_handle(&self) -> Option<std::sync::Arc<voxelforge_world::dbg::DbgShared>> {
+        match self {
+            Sim::Direct(l, _) => Some(l.dbg_handle()),
+            Sim::Thread { shared, .. } => shared.lock().unwrap().dbg.clone(),
         }
     }
 
@@ -1355,11 +1535,20 @@ impl Sim {
         match self {
             Sim::Direct(l, held) => {
                 if scripted {
-                    l.step(tick, substeps, iterations);
-                    /* То же в скриптовом режиме: боксы берут позы с устройства
-                     * каждый такт, иначе они отстают от тел. */
-                    if l.boxes_on {
-                        l.refresh_poses();
+                    /* Пауза — хостовый флаг: пока стоит, шага нет. `^` даёт
+                     * ровно один шаг и снова стоит. */
+                    let step_now = if l.dbg_paused() {
+                        l.dbg.ctl.take_step()
+                    } else {
+                        true
+                    };
+                    if step_now {
+                        l.step(tick, substeps, iterations);
+                        /* То же в скриптовом режиме: боксы берут позы с
+                         * устройства каждый такт, иначе они отстают. */
+                        if l.boxes_on {
+                            l.refresh_poses();
+                        }
                     }
                 }
                 let prev: Vec<([f64; 3], [f64; 4])> = l.bodies.iter().map(|b| (b.pos, b.quat)).collect();
@@ -1408,6 +1597,7 @@ impl Sim {
                     pending,
                     tick,
                     alpha: 1.0,
+                    paused: l.dbg_paused(),
                     shots: l.shots,
                     cracks: l.cracks,
                     shards: l.shards_made,
@@ -1500,7 +1690,7 @@ impl Sim {
                  * номиналом), когда интерполяция заведомо врёт. */
                 let overdue = std::env::var("VF_NO_INTERP").is_ok()
                     || step > g.tick * 1.25;
-                let alpha = if overdue || step <= 0.0 {
+                let alpha = if overdue || step <= 0.0 || g.paused {
                     1.0
                 } else {
                     (g.t_pub_at.elapsed().as_secs_f32() / step).clamp(0.0, 1.0)
@@ -1518,6 +1708,7 @@ impl Sim {
                     pending: std::mem::take(&mut g.pending),
                     tick: g.tick,
                     alpha,
+                    paused: g.paused,
                     shots: g.shots,
                     cracks: g.cracks,
                     shards: g.shards,
@@ -1993,17 +2184,151 @@ fn main() {
      * `[boxes]` показывается и в выключенном состоянии, с ценой 0.00 мс.
      * Не задана вовсе — кадр и панель остаются прежними, бит в бит. */
     let mut boxes_seen = std::env::var("VF_DEBUG_BOXES").is_ok();
+    /* F3+D (или VF_DBG=1): дебаггер физических кадров. Состояние живёт в
+     * такте; кадр только читает кольцо/снимки и красит линии. Пока флаг
+     * выключен, отрисовочный блок — один `if` без единого вызова вью. */
+    let mut dbg_on = matches!(std::env::var("VF_DBG").as_deref(), Ok("1"));
+    /* Идентификатор RGB-формы линий; -1 — форма ещё не создана (создаётся
+     * на первом кадре с включённым дебаггером, ёмкость — потолок слоёв). */
+    let mut dbg_rgb_id: i32 = -1;
+    /* Отрисована ли HUD-строка: при выключении её надо снять одним NULL. */
+    let mut dbg_hud_shown = false;
+    /* Нарисован ли бейдж PLAY/PAUSE: при выключении снимается одним NULL. */
+    let mut dbg_badge_shown = false;
+    /* VF_DBG_KEYS=1: проиграть последовательность клавиш дебаггера по номеру
+     * кадра — без X-сервера (headless) проверить, что кнопки реально двигают
+     * такт/стадию/слой: в выводе появятся строки `[dbg]`. */
+    let dbg_keys = std::env::var("VF_DBG_KEYS").is_ok();
+    /* VF_DBG_LAYER=N (1..10): рисовать ровно один слой — чтобы снять
+     * `[dbg] draw N lines` по слоям без раскладки Tab (0/не задана — как usual). */
+    let dbg_layer_only: u32 = std::env::var("VF_DBG_LAYER")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    /* VF_DBG_REF=1: эталонная линия 1 м по X из начала координат в составе
+     * той же RGB-формы. Видна — живы пайплайн/матрица/глубина, ищутся
+     * данные слоёв; не видна — дефект в отрисовке. */
+    let dbg_ref = std::env::var("VF_DBG_REF").is_ok();
+    /* VF_DBG=1 включил дебаггер до первого кадра: флаг уходит в такт
+     * командой (в потоковом режиме она сыграется до любой отрисовки). */
+    if dbg_on {
+        sim.dbg_set(true);
+        println!("[dbg] VF_DBG=1: debugger on (P pause, Tab layers, </> stage, ^/v tick)");
+    }
     if boxes_on {
         println!("[boxes] включены из VF_DEBUG_BOXES=1: габариты тел и подписи id/вид");
     }
 
-    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, B боксы тел (F3+B), R сброс");
-    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, F5 снимок сцены, R сброс");
+    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), мышь обзор, клик/пробел выстрел, T каркас, F3 стадии, B боксы тел (F3+B), F7 дебаггер (P пауза), R сброс");
+    println!("voxelforge live · WASD полёт (Shift быстрее, Ctrl медленнее, Q/E вниз/вверх), ЛКМ выбрать тело (ПКМ/мимо — снять), пробел/F выстрел, T каркас, F3 стадии, F5 снимок сцены, F7 дебаггер (P пауза), R сброс");
 
-    let mut prev_lmb = 0;
+    /* Защёлки клика: нажатие живёт ДО отпускания (см. комментарий ниже, где
+     * раньше стоял безусловный сброс каждый кадр). */
     let mut pressed = false;
     let mut press_x = 0.0f32;
     let mut press_y = 0.0f32;
+    /* ПОЗЫ НА МОМЕНТ НАЖАТИЯ. Клик человека — 100–250 мс; шар летит 26 м/с,
+     * то есть зажатие успевает увести его на метры. Выбор обязан решаться по
+     * тому, что было ПОД КУРСОРОМ В НАЖАТИЕ, а не в отпускание: иначе шар
+     * «не выбирается» вовсе (к отпусканию под курсором уже пол/плита), а
+     * неподвижные осколки и кубы — выбираются. Снимок берётся один раз, в
+     * кадре нажатия, и живёт до отпускания. */
+    let mut want_press_poses = false;
+    let mut press_poses: Option<Vec<voxelforge_world::dbg::DbgPose>> = None;
+    let mut rmb_pressed = false;
+    let mut rmb_x = 0.0f32;
+    let mut rmb_y = 0.0f32;
+    /* НАБОР ВЫБРАННЫХ ТЕЛ — ЧИСТЫЙ фильтр отрисовки: id не уходят ни в такт,
+     * ни в физику. Пустой набор — показывать всё (поведение по умолчанию).
+     * Клик ЛКМ по телу ПЕРЕКЛЮЧАЕТ его в наборе (клик = toggle, набор
+     * накапливается), клик по пустому месту набор НЕ трогает, ПКМ — очищает.
+     * VF_DBG_SEL=<id[,id…]> — тот же набор без мыши: headless-проверка
+     * фильтра (мышь в headless не кликает), физику не трогает. */
+    let mut sel_ids: Vec<u64> = std::env::var("VF_DBG_SEL")
+        .ok()
+        .map(|v| {
+            v.split(|c: char| c == ',' || c.is_whitespace())
+                .filter_map(|x| x.trim().parse::<u64>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    sel_ids.sort_unstable();
+    sel_ids.dedup();
+    if !sel_ids.is_empty() {
+        println!("[pick] sel {} (VF_DBG_SEL)", ids_join(&sel_ids));
+    }
+    /* Тинт набора: сколько КАДРОВ меши красились (янтарный выбранный, синий
+     * сосед) и какой набор печатался последним. Строка `[dbg] tint …` — то,
+     * по чему приёмка видит числа, а не «на глаз». */
+    let mut tint_frames: u64 = 0;
+    let mut tint_logged: Vec<u64> = Vec::new();
+    /* Последний НЕПУСТОЙ набор соседей: к концу прогона тела засыпают, пар
+     * нет, и итоговая строка иначе сказала бы «neigh none» про набор, который
+     * только что красил соседей. */
+    let mut tint_neigh_seen: Vec<u64> = Vec::new();
+    let mut pick_at: Option<(f32, f32)> = None;
+    /* СИНТЕТИЧЕСКИЙ КЛИК ЧЕРЕЗ ВВОД (headless, где мыши нет). Подменяются те же
+     * поля `VfInput`, которые заполнил бы `vf_view_poll`, — иначе проверялся бы
+     * не путь события, а обход него (этим и маскировалась поломка: `pick_at`
+     * ставился напрямую, а настоящий клик до выбора не доходил).
+     *   VF_PICK_AT="x,y[;x,y…]" — медленный клик: нажатие на 3-м кадре,
+     *                        отпускание на 6-м (защёлка обязана пережить кадры);
+     *                        несколько точек через `;` — несколько кликов
+     *                        подряд (мультиселект: каждый переключает тело);
+     *   VF_PICK_SEQ="x,y;x,y" — то же явным именем;
+     *   VF_CLICK_AT="x,y" — быстрый щелчок: нажатие и отпускание в ОДНОМ кадре
+     *                       (случай, который теряло сравнение `prev_lmb`). */
+    let parse_xy = |key: &str| -> Option<(f32, f32)> {
+        let s = std::env::var(key).ok()?;
+        let (a, b) = s.split_once(',')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    };
+    /* Список кликов: `VF_PICK_SEQ` (явный) или `VF_PICK_AT` с `;`. */
+    let mut pick_clicks: Vec<(f32, f32)> = Vec::new();
+    for key in ["VF_PICK_SEQ", "VF_PICK_AT"] {
+        let Ok(s) = std::env::var(key) else { continue };
+        pick_clicks = s
+            .split(';')
+            .filter_map(|p| {
+                let (a, b) = p.split_once(',')?;
+                Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+            })
+            .collect();
+        if !pick_clicks.is_empty() {
+            break;
+        }
+    }
+    let click_env: Option<(f32, f32)> = parse_xy("VF_CLICK_AT");
+    /* VF_PICK_HOLD=N — сколько КАДРОВ держится синтетический клик (нажатие на
+     * 3-м, отпускание на 3+N). Человеческий клик — это 100–250 мс, то есть
+     * много кадров; на быстром теле (шар 26 м/с) за них успевает уехать всё,
+     * и выбор обязан решаться по позе НАЖАТИЯ, а не отпускания. */
+    let pick_hold: u64 = std::env::var("VF_PICK_HOLD")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(3)
+        .clamp(1, 240);
+    /* Шаг между кликами списка: зажать-отпустить плюс пауза, чтобы события
+     * двух кликов не наложились в одном кадре. */
+    let pick_step: u64 = pick_hold + 4;
+    /* VF_PICK_SCAN="x0,y0,x1,y1,step[,кадр]" — перебор лучей по сетке
+     * пикселей ОДИН раз (по умолчанию — в кадре клика, 6-м): мыши в headless
+     * нет, а ответить на «попадает ли тело хоть где-то в своей проекции»
+     * можно только им. Кадр задаётся, когда тело надо поймать позже (шар
+     * после полёта). */
+    let pick_scan: Option<((f32, f32, f32, f32), f32)> = std::env::var("VF_PICK_SCAN")
+        .ok()
+        .and_then(|s| {
+            let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() >= 5 && v[4] > 0.0).then(|| ((v[0], v[1], v[2], v[3]), v[4]))
+        });
+    let pick_scan_frame: u64 = std::env::var("VF_PICK_SCAN")
+        .ok()
+        .and_then(|s| s.split(',').nth(5).and_then(|x| x.trim().parse().ok()))
+        .unwrap_or(6);
+    /* Перебор — ОДИН раз, в том же кадре, где клик (VF_PICK_AT жмёт на 3-м,
+     * отпускает на 6-м). Иначе сетка считалась бы каждый кадр. */
+    let mut pick_scan_pending = pick_scan.is_some();
     let mut frames = 0u64;
     let mut frame_no = 0u64;
     let mut t0 = std::time::Instant::now();
@@ -2016,6 +2341,16 @@ fn main() {
      * шейдер (mix(prev, cur, alpha)), и шаг между кадрами. Скачки назад после
      * шага вперёд = «перепутанные кадры»; их доля и есть число, которое ищем. */
     let dbg_steps = std::env::var("VF_STEPS").is_ok();
+    /* Какое тело мерить в VF_STEPS (индекс в снимке) и куда писать его
+     * экранную позу по кадрам: «дрожание в покое» проверяется числом —
+     * максимальным экранным сдвигом покоящегося тела за прогон. */
+    let step_body: usize = std::env::var("VF_STEP_BODY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let mut step_log: Option<std::fs::File> = std::env::var("VF_STEP_LOG")
+        .ok()
+        .and_then(|p| std::fs::File::create(p).ok());
     /* VF_JITTER=1 — трасса КАДРА, по которой видно «скачок туда-обратно»:
      * номер кадра, монотонное время, прочитанный банк, номер опубликованного
      * такта, alpha, измеренный интервал публикаций и длина кадра. Пропуск
@@ -2154,23 +2489,94 @@ fn main() {
             cam.move_by(dirs, frame_dt);
             cam.speed = save;
         }
+        /* Синтетический клик: подмена полей ввода, ровно как их заполнил бы
+         * `vf_view_poll` (см. разбор полей у объявления `pick_clicks`).
+         * Клики списка идут по кадрам: нажатие 3 + k·шаг, отпускание через
+         * `pick_hold`. Каждый клик проходит ПОЛНЫЙ путь события и сам решает,
+         * добавить или убрать тело (toggle). */
+        for (k, (x, y)) in pick_clicks.iter().enumerate() {
+            let down_at = 3 + k as u64 * pick_step;
+            let up_at = down_at + pick_hold;
+            if frames == down_at {
+                println!(
+                    "[pick] синтетический клик {}: нажатие ({x},{y}) кадр {frames}, отпускание кадр {up_at}",
+                    k + 1
+                );
+                input.mx = *x;
+                input.my = *y;
+                input.lmb_pressed = 1;
+                input.lmb = 1;
+            }
+            if frames == up_at {
+                input.mx = *x;
+                input.my = *y;
+                input.lmb_released = 1;
+                input.lmb = 0;
+            }
+            /* Между кадрами кнопка зажата — так её видит опрос состояния. */
+            if frames > down_at && frames < up_at {
+                input.lmb = 1;
+            }
+        }
+        if let Some((x, y)) = click_env {
+            if frames == 4 {
+                input.mx = x;
+                input.my = y;
+                input.lmb_pressed = 1;
+                input.lmb_released = 1;
+                input.lmb = 0;
+            }
+        }
         if input.lmb_pressed != 0 {
             press_x = input.mx;
             press_y = input.my;
             pressed = true;
+            /* Снимок поз — в ЭТОМ кадре, ниже (`out` уже посчитан). Старый
+             * снимок не переживает новое нажатие. */
+            want_press_poses = true;
+            press_poses = None;
+        }
+        if input.rmb_pressed != 0 {
+            rmb_x = input.mx;
+            rmb_y = input.my;
+            rmb_pressed = true;
         }
 
         let mut shoot = false;
-        // Выстрел кликом — только после НАСТОЯЩЕГО нажатия: без этого флага
-        // отпускениe кнопки, которую никто не нажимал, тоже давало выстрел.
-        if prev_lmb != 0 && input.lmb == 0 {
+        /* Клик ЛКМ (нажал и отпустил почти на месте) — ВЫБОР ТЕЛА, а не
+         * выстрел: попадание по OBB под курсором. Порог движения тот же, что
+         * был у выстрела: зажал и повёл — это обзор камеры, а не клик.
+         * Клик по пустому месту снимает выбор (как и ПКМ). */
+        if input.lmb_released != 0 {
             let moved = (input.mx - press_x).abs() + (input.my - press_y).abs();
             if pressed && moved < 6.0 {
-                shoot = true;
+                pick_at = Some((input.mx, input.my));
+            }
+            /* Движение больше порога — это обзор камеры (зажал и повёл), а не
+             * клик: выбор не меняется, и в лог ничего не пишется, чтобы каждый
+             * поворот мышью не выглядел событием. */
+        }
+        if input.rmb_released != 0 {
+            let moved = (input.mx - rmb_x).abs() + (input.my - rmb_y).abs();
+            if rmb_pressed && moved < 6.0 && !sel_ids.is_empty() {
+                sel_ids.clear();
+                println!("[pick] набор очищен (ПКМ): показываем всё");
             }
         }
-        pressed = false;
-        prev_lmb = input.lmb;
+        /* ЗАЩЁЛКА НАЖАТИЯ ЖИВЁТ ДО ОТПУСКАНИЯ. Здесь стоял безусловный
+         * `pressed = false` каждый кадр — из-за него флаг переживал ровно один
+         * кадр, и любой клик дольше кадра (то есть все человеческие: ~100 мс =
+         * несколько кадров) доходил до проверки отпускания уже с `false`.
+         * Выбор тела не срабатывал НИКОГДА (синтетический `VF_PICK_AT` шёл
+         * мимо ввода и маскировал это). Снимаем защёлку на отпускании, а если
+         * кнопка уже не нажата вообще (событие отпускания потерялось вместе с
+         * фокусом окна) — тоже, чтобы след не тянулся до следующего клика. */
+        if input.lmb_released != 0 || input.lmb == 0 {
+            pressed = false;
+        }
+        if input.rmb_released != 0 || input.rmb == 0 {
+            rmb_pressed = false;
+        }
         if input.key_space != 0 || input.key_f != 0 {
             shoot = true;
         }
@@ -2193,6 +2599,90 @@ fn main() {
                 if boxes_on { "включены" } else { "выключены" },
                 if boxes_on { ", спящие тусклые" } else { "" }
             );
+        }
+        /* VF_DBG_KEYS: те же клавиши, «нажатые рукой» по номеру кадра — чтобы
+         * headless (`--frames`, без X) проверил, что кнопки реально двигают
+         * такт/стадию/слой: в выводе появятся строки `[dbg] ...`. */
+        if dbg_keys {
+            const SEQ: [(u64, char); 9] = [
+                (10, 'p'),
+                (12, 't'),
+                (16, '>'),
+                (20, '>'),
+                (24, '<'),
+                (28, '^'),
+                (32, 'v'),
+                (36, '>'),
+                (44, 'p'),
+            ];
+            /* VF_DBG_SEQ="10:p,20:^,60:p" — свой сценарий клавиш по кадрам.
+             * Нужен проверкам: пауза надолго, затем N нажатий `^` — по логу
+             * поз видно, что тактов ровно N и мир между ними стоит. */
+            let seq: Vec<(u64, char)> = match std::env::var("VF_DBG_SEQ") {
+                Ok(s) => s
+                    .split(',')
+                    .filter_map(|kv| {
+                        let (f, k) = kv.split_once(':')?;
+                        Some((f.trim().parse().ok()?, k.trim().chars().next()?))
+                    })
+                    .collect(),
+                Err(_) => SEQ.to_vec(),
+            };
+            for (f, k) in seq {
+                if frame_no == f {
+                    if let Some(d) = sim.dbg_handle() {
+                        dbg_key(&mut sim, &d, k);
+                    }
+                }
+            }
+        }
+        /* F3+D / Tab / стрелки — дебаггер физических кадров. F3+D уходит в
+         * такт командой (флаг живёт там же, где гистограмма пар); остальное
+         * — атомики `DbgCtl`, которые кадр читает при отрисовке. Пока
+         * команда F3+D не сыграна, `ctl.on()` ещё false — клавиши молчат. */
+        if input.key_f3d != 0 || input.key_f7 != 0 {
+            dbg_on = !dbg_on;
+            sim.dbg_set(dbg_on);
+            if !dbg_on {
+                if let Some(d) = sim.dbg_handle() {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    d.ctl.layer_set.store(0, Relaxed);
+                    d.ctl.view_back.store(0, Relaxed);
+                    d.ctl.view_stage.store(-1, Relaxed);
+                }
+            }
+            println!(
+                "[dbg] F7: debugger {} (P pause, Tab layers, </> stage, ^/v tick)",
+                if dbg_on { "on" } else { "off" }
+            );
+        }
+        if !dbg_on && input.key_tab != 0 {
+            /* Частая жалоба «Tab не переключает слои»: слои живут в дебаггере,
+             * а он выключен. Скажем это вслух, а не молчим. */
+            println!("[dbg] Tab: debugger is off - turn it on with F7 (or F3+D)");
+        }
+        if dbg_on {
+            if let Some(d) = sim.dbg_handle() {
+                /* P — явная пауза/продолжить. Пробел не трогаем: он выстрел. */
+                if input.key_p != 0 {
+                    dbg_key(&mut sim, &d, 'p');
+                }
+                if input.key_tab != 0 {
+                    dbg_key(&mut sim, &d, 't');
+                }
+                if input.key_right != 0 {
+                    dbg_key(&mut sim, &d, '>');
+                }
+                if input.key_left != 0 {
+                    dbg_key(&mut sim, &d, '<');
+                }
+                if input.key_up != 0 {
+                    dbg_key(&mut sim, &d, '^');
+                }
+                if input.key_down != 0 {
+                    dbg_key(&mut sim, &d, 'v');
+                }
+            }
         }
         if input.key_r != 0 {
             sim.reset();
@@ -2299,13 +2789,26 @@ fn main() {
                 jitter_bank_switches += 1;
             }
             jitter_prev = (pt, pv, pb);
+            /* |Δp| по телам опубликованной пары: в покое он ≈ 0, а alpha
+             * продолжает гулять от 0 до 1 — ровно та пара чисел, по которой
+             * видно, что «бег вперёд» даёт смешивание, а не физика. */
+            let mut dp_max = 0.0f64;
+            for b in &out.bodies {
+                let d = (b.pos[0] - b.prev[0]).powi(2)
+                    + (b.pos[1] - b.prev[1]).powi(2)
+                    + (b.pos[2] - b.prev[2]).powi(2);
+                if d > dp_max {
+                    dp_max = d;
+                }
+            }
             println!(
-                "[jitter] кадр {} t={:.1}мс банк {} такт {} alpha {:.3} интервал {:.1}мс кадр {:.1}мс",
+                "[jitter] кадр {} t={:.1}мс банк {} такт {} alpha {:.3} |dp| {:.3}мм интервал {:.1}мс кадр {:.1}мс",
                 frame_no,
                 t_start.elapsed().as_secs_f64() * 1e3,
                 pb as i64,
                 pt,
                 out.alpha,
+                dp_max.sqrt() * 1e3,
                 out.interval * 1000.0,
                 frame_ms
             );
@@ -2322,14 +2825,31 @@ fn main() {
             /* Позиция, которую видит шейдер = mix(prev, cur, alpha) по
              * опубликованной паре. Считаем её на CPU из снимка — так видно
              * именно то, что попадает в кадр, без чтения буферов с устройства. */
-            if let Some(b) = out.bodies.get(1) {
-                let (cur, prev) = (b.pos, b.prev);
-                let a = out.alpha as f64;
-                let p = [
-                    (prev[0] + (cur[0] - prev[0]) * a) as f32,
-                    (prev[1] + (cur[1] - prev[1]) * a) as f32,
-                    (prev[2] + (cur[2] - prev[2]) * a) as f32,
-                ];
+            if let Some(b) = out.bodies.get(step_body) {
+                /* ТА ЖЕ позу, что рисует окно: frame_pose повторяет правило
+                 * покоя из view_mesh.vert — мерим экран, а не умешанную пару. */
+                let (pd, _) = frame_pose(b, out.alpha);
+                let p = [pd[0] as f32, pd[1] as f32, pd[2] as f32];
+                if let Some(f) = &mut step_log {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        f,
+                        "f{} t{} a{:.4} p({:.6},{:.6},{:.6}) \
+                         prev({:.6},{:.6},{:.6}) cur({:.6},{:.6},{:.6})",
+                        frame_no,
+                        out.pub_tick,
+                        out.alpha,
+                        p[0],
+                        p[1],
+                        p[2],
+                        b.prev[0],
+                        b.prev[1],
+                        b.prev[2],
+                        b.pos[0],
+                        b.pos[1],
+                        b.pos[2]
+                    );
+                }
                 if let Some(l) = last_drawn {
                     let d = [p[0] - l[0], p[1] - l[1], p[2] - l[2]];
                     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
@@ -2439,6 +2959,157 @@ fn main() {
         let vp = mul(proj, viewm);
         near = out.near.max(0.02);
         far = out.far.max(2.0);
+
+        /* ── ВЫБОР ТЕЛА МЫШЬЮ ──────────────────────────────────────────────
+         * Луч из глаза через пиксель курсора; попадание — ближайший OBB.
+         * Позы тел — те же интерполированные, что видит кадр (`frame_pose` +
+         * `out.alpha`), иначе выбор «мимо» на быстрых телах. Результат —
+         * только id для фильтра отрисовки: в такт он не уходит.
+         *
+         * `VF_PICK_SCAN="x0,y0,x1,y1,step[,кадр]"` — тот же луч, но по СЕТКЕ
+         * пикселей, без выбора: печатает, на каких пикселях и какое тело
+         * ловится. Нужен приёмке: мышью в headless не кликнуть, а вопрос
+         * «попадает ли тело ХОТЬ ГДЕ-ТО в своей проекции» решается только
+         * перебором (выбор при этом не меняется — наблюдатель). */
+        if pick_at.is_some() || pick_scan_pending || want_press_poses {
+            use voxelforge_world::dbg::DbgPose;
+            let tan = (1.05f32 * 0.5).tan();
+            let f = cam.forward();
+            let r = cam.right();
+            let u = cross(r, f);
+            let ray = |mx: f32, my: f32| -> [f32; 3] {
+                let ndcx = 2.0 * mx / aw.max(1) as f32 - 1.0;
+                let ndcy = 2.0 * my / ah.max(1) as f32 - 1.0;
+                norm([
+                    f[0] + r[0] * ndcx * tan * aspect - u[0] * ndcy * tan,
+                    f[1] + r[1] * ndcx * tan * aspect - u[1] * ndcy * tan,
+                    f[2] + r[2] * ndcx * tan * aspect - u[2] * ndcy * tan,
+                ])
+            };
+            let mut poses: Vec<DbgPose> = Vec::with_capacity(out.bodies.len());
+            for (i, b) in out.bodies.iter().enumerate() {
+                if !b.alive {
+                    continue;
+                }
+                let (p, q) = frame_pose(b, out.alpha);
+                poses.push(DbgPose {
+                    slot: i as u32,
+                    id: b.id,
+                    pos: [p[0] as f32, p[1] as f32, p[2] as f32],
+                    quat: [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32],
+                    vel: [0.0; 3],
+                    ang: [0.0; 3],
+                    sleep: b.asleep,
+                    nan: b.nan,
+                    alive: true,
+                    box_c: b.box_center,
+                    box_h: b.box_half,
+                });
+            }
+            if let Some((scan, step)) =
+                pick_scan.filter(|_| pick_scan_pending && frame_no >= pick_scan_frame)
+            {
+                pick_scan_pending = false;
+                /* Габариты — в строку: «мимо везде» и «габарит 2 см» — разные
+                 * болезни, и по одному счётчику их не различить. */
+                let boxes: Vec<String> = poses
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "id{} c({:.3},{:.3},{:.3}) h({:.3},{:.3},{:.3})",
+                            p.id, p.box_c[0], p.box_c[1], p.box_c[2], p.box_h[0], p.box_h[1], p.box_h[2]
+                        )
+                    })
+                    .collect();
+                println!(
+                    "[pick] scan frame {frame_no}: bodies {}: {}",
+                    poses.len(),
+                    boxes.join(" | ")
+                );
+                let (x0, y0, x1, y1) = scan;
+                let mut hits: Vec<(i32, i32, u64)> = Vec::new();
+                let mut per_id: std::collections::BTreeMap<u64, (usize, i32, i32, i32, i32)> =
+                    Default::default();
+                let mut my = y0;
+                while my <= y1 {
+                    let mut mx = x0;
+                    while mx <= x1 {
+                        if let Some(id) = voxelforge_world::dbg_view::pick_body(&poses, eye, ray(mx, my)) {
+                            let e = per_id
+                                .entry(id)
+                                .or_insert((0, mx as i32, my as i32, mx as i32, my as i32));
+                            e.0 += 1;
+                            e.1 = e.1.min(mx as i32);
+                            e.2 = e.2.min(my as i32);
+                            e.3 = e.3.max(mx as i32);
+                            e.4 = e.4.max(my as i32);
+                            if hits.len() < 40 {
+                                hits.push((mx as i32, my as i32, id));
+                            }
+                        }
+                        mx += step;
+                    }
+                    my += step;
+                }
+                let ids: Vec<String> = per_id
+                    .iter()
+                    .map(|(id, (n, x0, y0, x1, y1))| format!("{id}:{n} x{x0}..{x1} y{y0}..{y1}"))
+                    .collect();
+                println!(
+                    "[pick] scan {}x{} px step {} → hits {}: {}",
+                    (x1 - x0) as i32,
+                    (y1 - y0) as i32,
+                    step,
+                    hits.len(),
+                    if ids.is_empty() { "none".into() } else { ids.join(" ") }
+                );
+                for (mx, my, id) in hits.iter().take(8) {
+                    println!("[pick] scan hit ({mx},{my}) → {id}");
+                }
+            }
+            if want_press_poses {
+                want_press_poses = false;
+                press_poses = Some(poses.clone());
+            }
+            if let Some((mx, my)) = pick_at.take() {
+                /* Поза НАЖАТИЯ, а не отпускания (см. объявление press_poses).
+                 * Нет снимка (нажатия не было в кадре) — текущие позы. */
+                let pick_poses = press_poses.take().unwrap_or_else(|| poses.clone());
+                let hit = voxelforge_world::dbg_view::pick_body(&pick_poses, eye, ray(mx, my));
+                match hit {
+                    Some(id) => {
+                        /* КЛИК = TOGGLE: по невыбранному — добавить, по уже
+                         * выбранному — убрать. Набор накапливается. */
+                        let added = match sel_ids.iter().position(|&x| x == id) {
+                            Some(pos) => {
+                                sel_ids.remove(pos);
+                                false
+                            }
+                            None => {
+                                sel_ids.push(id);
+                                sel_ids.sort_unstable();
+                                true
+                            }
+                        };
+                        println!(
+                            "[pick] sel {id} · {} ({},{} px, тел в кадре {}) · набор {} ({} тел)",
+                            if added { "добавлено ЛКМ" } else { "убрано ЛКМ" },
+                            mx as i32,
+                            my as i32,
+                            poses.len(),
+                            ids_join(&sel_ids),
+                            sel_ids.len()
+                        );
+                    }
+                    None => println!(
+                        "[pick] мимо ({},{} px): набор не меняется ({} тел)",
+                        mx as i32,
+                        my as i32,
+                        sel_ids.len()
+                    ),
+                }
+            }
+        }
         /* Кто в этом кадре есть и кого реально нарисовали: тело живое, а формы
          * в окне может не быть (её ещё не залили или её не отдали). Каркас (T)
          * мешей не рисует, поэтому в этом режиме кадр в счёт не идёт. */
@@ -2470,6 +3141,20 @@ fn main() {
             }
             march = Some((gate, out.mesh_gen));
         }
+        /* СОСЕДИ НАБОРА — СИНИМ ТИНТОМ МЕША (тот же путь, что янтарный тинт
+         * выбранного: `view_mesh.frag` берёт `base = tint.rgb`). Источник —
+         * последняя запись такта (пары ∪ контакты), сами выбранные исключены.
+         * Рамок у соседей НЕТ: счётчик `boxes` оверлея от выбора не растёт. */
+        let mut tint_neigh: Vec<u64> = Vec::new();
+        if !sel_ids.is_empty() {
+            if let Some(dsh) = sim.dbg_handle() {
+                tint_neigh = dsh.neighbors(&sel_ids);
+            }
+        }
+        if !tint_neigh.is_empty() {
+            tint_neigh_seen = tint_neigh.clone();
+        }
+        let mut tinted_any = false;
         unsafe {
             vf_view_camera(view, vp.as_ptr(), [eye[0], eye[1], eye[2], near].as_ptr(), near, far);
             vf_view_begin(view, 0.055, 0.07, 0.10);
@@ -2485,7 +3170,7 @@ fn main() {
                     continue;
                 }
                 let line_id = meshes.get(&b.id).copied().unwrap_or(-1);
-                let tint = match b.kind {
+                let mut tint = match b.kind {
                     2 => [0.95, 0.62, 0.28, 1.0],
                     0 => [0.74, 0.70, 0.62, 1.0],
                     _ => {
@@ -2494,6 +3179,21 @@ fn main() {
                         [k + 0.06, k + 0.035, k, 1.0]
                     }
                 };
+                /* ВЫБОР ВИДЕН ВСЕГДА. Подсветка не имеет права жить только в
+                 * дебаггере: иначе ЛКМ менял внутреннее состояние, на экране не
+                 * менялось ничего, и это читалось как «тела не выбираются».
+                 * САМО ТЕЛО красится тинтом (а не рамкой): выбранное — янтарным,
+                 * его соседи по парам/контактам — синим. Фильтр пар/контактов и
+                 * OBB-рамка выбранного остаются за F7 (см. ниже). */
+                if sel_ids.contains(&b.id) {
+                    let c = voxelforge_world::dbg_view::SELECTED_TINT;
+                    tint = [c[0], c[1], c[2], 1.0];
+                    tinted_any = true;
+                } else if tint_neigh.contains(&b.id) {
+                    let c = voxelforge_world::dbg_view::NEIGHBOR_TINT;
+                    tint = [c[0], c[1], c[2], 1.0];
+                    tinted_any = true;
+                }
                 /* Меш: позу и сглаживание считает шейдер из буфера тел, а
                  * буферы берём из СНИМКА ЭТОГО КАДРА для опубликованного банка
                  * (`pub_bank = published.1`): кадр и такт ходят по разным
@@ -2525,22 +3225,33 @@ fn main() {
                 }
                 if lines_on && line_id >= 0 {
                     /* Каркас тетраэдров — отладка: ему по-прежнему нужна
-                     * матрица, её считаем на CPU из того же снимка. */
-                    let (rpos, rquat) = if out.alpha < 0.999 {
-                        (
-                            [
-                                b.prev[0] + (b.pos[0] - b.prev[0]) * out.alpha as f64,
-                                b.prev[1] + (b.pos[1] - b.prev[1]) * out.alpha as f64,
-                                b.prev[2] + (b.pos[2] - b.prev[2]) * out.alpha as f64,
-                            ],
-                            slerp(b.prevq, b.quat, out.alpha as f64),
-                        )
-                    } else {
-                        (b.pos, b.quat)
-                    };
+                     * матрица, её считаем на CPU из того же снимка — ТЕМ ЖЕ
+                     * законом, что меш (`interp`), иначе каркас «плавает». */
+                    let (rpos, rquat) = frame_pose(b, out.alpha);
                     let m = model_matrix(rpos, rquat);
                     vf_view_draw_lines(view, line_id, m.as_ptr(), [0.35, 0.42, 0.5, 0.0].as_ptr());
                 }
+            }
+            /* Кадр, в котором набор реально красил меши, — в счётчик строки
+             * `[dbg] tint …`. Печать — на СМЕНУ набора: каждый кадр печатать
+             * нельзя (в движущейся сцене соседи меняются постоянно). */
+            if tinted_any {
+                tint_frames += 1;
+            }
+            if tint_logged != sel_ids {
+                println!(
+                    "[dbg] tint sel {} amber · neigh {} blue · frames {}",
+                    ids_join(&sel_ids),
+                    if tint_neigh.is_empty() {
+                        "none".to_string()
+                    } else {
+                        ids_join(&tint_neigh)
+                    },
+                    tint_frames
+                );
+                tint_logged = sel_ids.clone();
+                tint_frames = 0;
+                tint_neigh_seen = tint_neigh.clone();
             }
             /* ── F3+B: габаритные боксы тел и подписи ──────────────────────
              * Боксы рисуются ПОСЛЕ сцены и БЕЗ проверки глубины: габарит
@@ -2642,6 +3353,190 @@ fn main() {
                 let cl = std::ffi::CString::new(line).unwrap_or_default();
                 vf_view_boxes_line(view, cl.as_ptr());
             }
+            /* ── F3+D: слои 1–10 дебаггера кадров ─────────────────────────
+             * Один кадр = одна перестройка формы RGB-линий + один draw +
+             * одна строка HUD. Пока дебаггер выключен — один `if`, ноль
+             * вызовов в окно: стоимость такта не меняется вообще (все
+             * readback живут в такте и тоже под `ctl.on()`).
+             * На паузе рисуется снимок выбранной стадии, вне паузы — такт
+             * из кольца (`view_back` — шаг назад, только записанные числа).
+             * Слои 2/4 — счётчики в HUD (GPU-сетка наружу не уходит). ── */
+            if dbg_on {
+                if let Some(d) = sim.dbg_handle() {
+                    if d.ctl.on() {
+                        use voxelforge_world::dbg_view::draw_record_sel;
+                        let back = (-d.ctl.view_back()).max(0) as usize;
+                        let lset = if dbg_layer_only > 0 { 100 + dbg_layer_only } else { d.ctl.layer_set() };
+                        let paused = d.ctl.paused();
+                        /* Пара тактов, которую кадр ВИДИТ: (prev, cur) одного
+                         * банка. Оверлей интерполирует ровно её и тем же
+                         * `alpha`, что ушёл в шейдер мешей. */
+                        let pair = d.pair_for_frame(out.pub_tick);
+                        /* На паузе и при шаге назад показываем ЗАПИСЬ: alpha
+                         * = 1, ровно записанные числа. */
+                        let alpha_view = if paused || back > 0 { 1.0 } else { out.alpha };
+                        let tickrec = if back > 0 {
+                            d.get_back(back)
+                        } else {
+                            pair.as_ref().map(|(_, c)| c.clone())
+                        };
+                        let built = tickrec.map(|t| {
+                            let prev = if back > 0 {
+                                d.get_back(back + 1)
+                            } else {
+                                pair.as_ref().map(|(p, _)| p.clone())
+                            };
+                            /* Стадию показываем ТОЛЬКО на паузе: вне её кадр
+                             * обязан идти за мешем, а не замерзать на записи. */
+                            let stage = if paused { d.ctl.view_stage() } else { -1 };
+                            let dl = draw_record_sel(&t, prev.as_ref(), alpha_view, lset, stage, &sel_ids);
+                            let st = if stage >= 0 && (stage as usize) < t.stages.len() {
+                                Some(stage as usize)
+                            } else {
+                                None
+                            };
+                            let f = voxelforge_world::dbg_view::filter_counts(&t, &sel_ids);
+                            (dl, Some(t.tick), st, f)
+                        });
+                        if let Some((mut dl, tick_no, stage_no, filt)) = built {
+                            /* Эталонная линия контроля отрисовки (VF_DBG_REF). */
+                            if dbg_ref
+                                && dl.n < voxelforge_world::dbg_view::MAX_LINES
+                            {
+                                dl.pts.extend_from_slice(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                                dl.cols.extend_from_slice(&[
+                                    1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0,
+                                ]);
+                                dl.n += 1;
+                            }
+                            /* Счётчик на кадр: сколько линий реально ушло в
+                             * форму. Разделяет «геометрия не строится» и
+                             * «строится, но не рисуется» — две разные болезни. */
+                            /* Разбивка по видам: одна «линия» пары и 12 рёбер
+                             * бокса — разные вещи; по сумме не видно, ПОЧЕМУ
+                             * боксов на экране меньше, чем пар. */
+                            println!(
+                                "[dbg] draw {} lines: {} boxes ({} разных центров), {} arrows, {} points (layer set {}, tick {} / stage {}) alpha {:.3} | badge {} {} | sel {} | filter {}",
+                                dl.n,
+                                dl.boxes,
+                                dl.distinct_centers(0.01),
+                                dl.arrows,
+                                dl.points,
+                                if dbg_layer_only > 0 {
+                                    format!("only {dbg_layer_only}")
+                                } else {
+                                    format!("{}", d.ctl.layer_set())
+                                },
+                                tick_no.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
+                                stage_no.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
+                                alpha_view,
+                                if d.ctl.paused() { "PAUSE" } else { "PLAY" },
+                                d.last().map(|t| t.tick).unwrap_or(0),
+                                if sel_ids.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    format!("{} ({})", ids_join(&sel_ids), sel_ids.len())
+                                },
+                                match filt {
+                                    Some((kp, tp, kc, tc)) => format!("pairs {kp}/{tp} contacts {kc}/{tc}"),
+                                    None => "none".to_string(),
+                                }
+                            );
+                            if dbg_rgb_id < 0 {
+                                /* Форма один раз с потолком ёмкости; дальше
+                                 * только update поверх нарисованной кадром
+                                 * ранее — буферы формы на GPU не меняются. */
+                                let cap = voxelforge_world::dbg_view::MAX_LINES;
+                                let z = vec![0f32; cap * 6];
+                                let zc = vec![0f32; cap * 8];
+                                dbg_rgb_id =
+                                    vf_view_add_lines_rgb(view, z.as_ptr(), zc.as_ptr(), cap as u32);
+                            }
+                            if dbg_rgb_id >= 0 && dl.n > 0 {
+                                vf_view_update_lines_rgb(
+                                    view,
+                                    dbg_rgb_id,
+                                    dl.pts.as_ptr(),
+                                    dl.cols.as_ptr(),
+                                    dl.n as u32,
+                                );
+                                /* Единичная матрица: координаты мировые;
+                                 * xray — дебаггер видно сквозь тела.
+                                 * tint.a — МНОЖИТЕЛЬ альфы каждой вершины
+                                 * (view_line_rgb.vert): с 0 все линии гасли в
+                                 * нулевую альфу, и SRC_ALPHA-смешивание
+                                 * выдавало ровно фон. Не притенять = 1. */
+                                const IDENT: [f32; 16] = [
+                                    1.0, 0.0, 0.0, 0.0,
+                                    0.0, 1.0, 0.0, 0.0,
+                                    0.0, 0.0, 1.0, 0.0,
+                                    0.0, 0.0, 0.0, 1.0,
+                                ];
+                                vf_view_draw_lines_rgb(
+                                    view,
+                                    dbg_rgb_id,
+                                    IDENT.as_ptr(),
+                                    [1.0f32, 1.0, 1.0, 1.0].as_ptr(),
+                                    1,
+                                );
+                            }
+                            let set = d.ctl.layer_set() as usize & 3;
+                            let hud = format!(
+                                "set {set}/4 ({}) | ring -{back} | {}",
+                                ["all", "pairs", "contacts", "statics"][set],
+                                dl.hud
+                            );
+                            if let Ok(cs) = std::ffi::CString::new(hud) {
+                                vf_view_dbg_line(view, cs.as_ptr());
+                                dbg_hud_shown = true;
+                            }
+                        } else if let Ok(cs) =
+                            std::ffi::CString::new("[dbg] waiting for the first recorded tick")
+                        {
+                            /* Кольцо ещё пусто — рисовать нечего, но МОЛЧАТЬ
+                             * нельзя: пустой лог читается как «путь клавиш не
+                             * дошёл до обработчика» (см. спеку дебаггера). */
+                            println!(
+                                "[dbg] draw 0 lines: no recorded tick yet (layer set {}, badge {})",
+                                if dbg_layer_only > 0 {
+                                    format!("only {dbg_layer_only}")
+                                } else {
+                                    format!("{}", d.ctl.layer_set())
+                                },
+                                if d.ctl.paused() { "PAUSE" } else { "PLAY" }
+                            );
+                            vf_view_dbg_line(view, cs.as_ptr());
+                            dbg_hud_shown = true;
+                        }
+                    } else if dbg_hud_shown {
+                        vf_view_dbg_line(view, std::ptr::null());
+                        dbg_hud_shown = false;
+                    }
+                    /* Бейдж PLAY/PAUSE в ПРАВОМ ВЕРХНЕМ углу: номер такта и
+                     * состояние. Рисуется тем же UI-проходом, что панель
+                     * дебаггера; при выключенном дебаггере его нет вовсе. */
+                    if d.ctl.on() {
+                        let paused = d.ctl.paused();
+                        let tk = d.last().map(|t| t.tick).unwrap_or(0);
+                        let txt = format!("{} {tk}", if paused { "PAUSE" } else { "PLAY" });
+                        if let Ok(cs) = std::ffi::CString::new(txt) {
+                            vf_view_dbg_badge(view, cs.as_ptr(), paused as i32);
+                            dbg_badge_shown = true;
+                        }
+                    } else if dbg_badge_shown {
+                        vf_view_dbg_badge(view, std::ptr::null(), 0);
+                        dbg_badge_shown = false;
+                    }
+                }
+            } else if dbg_hud_shown || dbg_badge_shown {
+                if dbg_hud_shown {
+                    vf_view_dbg_line(view, std::ptr::null());
+                    dbg_hud_shown = false;
+                }
+                vf_view_dbg_badge(view, std::ptr::null(), 0);
+                dbg_badge_shown = false;
+            }
+
             /* Оверлей стадий: рисуется последним, поверх сцены. Числа те же,
              * что в консольной таблице, — F3 включает и выключает оба. Пустой
              * указатель при включённой диагностике значит «такт ещё не пришёл»:
@@ -2713,8 +3608,8 @@ fn main() {
                 let mut fl = VfFrameLog::default();
                 if vf_view_frame_log(view, &mut fl) != 0 {
                     /* Самое быстрое тело кадра: по нему видно, ровно ли идёт
-                     * поза на экране. Поза — ровно выражение шейдера
-                     * mix(prev, cur, alpha) по паре ИЗ БАНКА этого кадра. */
+                     * поза на экране. Поза — та же функция `frame_pose`, что
+                     * у боксов, меша и оверлея (один закон `interp`). */
                     let mut tr: Option<(u64, [f32; 3], f64)> = None;
                     for b in out.bodies.iter().filter(|b| b.alive) {
                         let d = [
@@ -2724,21 +3619,34 @@ fn main() {
                         ];
                         let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                         if tr.map_or(true, |t| l > t.2) {
-                            let a = out.alpha as f64;
-                            let p = [
-                                (b.prev[0] + d[0] * a) as f32,
-                                (b.prev[1] + d[1] * a) as f32,
-                                (b.prev[2] + d[2] * a) as f32,
-                            ];
+                            let p = frame_pose(b, out.alpha).0;
+                            let p = [p[0] as f32, p[1] as f32, p[2] as f32];
                             tr = Some((b.id, p, l));
                         }
                     }
                     let (tid, tp) = tr.map_or((0, [0.0f32; 3]), |t| (t.0, t.1));
+                    /* ПОКОЯЩЕЕСЯ тело кадра: минимальный сдвиг за такт. По нему
+                     * меряется «покой не дрожит» ЧИСЛОМ: размах его Y за кадры
+                     * при гуляющем alpha обязан быть 0.000 мм. */
+                    let mut rest: Option<(u64, f32, f32)> = None;
+                    for b in out.bodies.iter().filter(|b| b.alive) {
+                        let d = [
+                            b.pos[0] - b.prev[0],
+                            b.pos[1] - b.prev[1],
+                            b.pos[2] - b.prev[2],
+                        ];
+                        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() as f32;
+                        if rest.map_or(true, |r| l < r.2) {
+                            let y = frame_pose(b, out.alpha).0[1] as f32;
+                            rest = Some((b.id, y, l));
+                        }
+                    }
+                    let (rid, ry, rdp) = rest.map_or((0, 0.0f32, 0.0f32), |r| r);
                     println!(
                         "[frame] {} mode={} bank={} value={} gen={}->{} ordered={} \
                          prep={:.2} fence={:.2} acq={:.2} rec={:.2} sub={:.2} pres={:.2} \
                          ivl={:.2} alpha={:.3} hash={:016x} tick={} march={} \
-                         id={} p={:.4},{:.4},{:.4}",
+                         id={} p={:.4},{:.4},{:.4} rest={} ry={:.6} rdp={:.5} py={:.6}",
                         frame_no,
                         if fl.present_mode == 0 { "fifo" } else { "mailbox" },
                         fl.bank,
@@ -2760,7 +3668,18 @@ fn main() {
                         tid,
                         tp[0],
                         tp[1],
-                        tp[2]
+                        tp[2],
+                        rid,
+                        ry,
+                        rdp,
+                        rest.map(|r| {
+                            out.bodies
+                                .iter()
+                                .find(|b| b.id == r.0)
+                                .map(|b| b.prev[1] as f32)
+                                .unwrap_or(0.0)
+                        })
+                        .unwrap_or(0.0)
                     );
                 }
             }
@@ -2870,6 +3789,29 @@ fn main() {
             t0 = std::time::Instant::now();
             frames = 0;
         }
+    }
+
+    /* ИТОГ ТИНТА НАБОРА одним числом: `sel … amber · neigh … blue · frames N`.
+     * Строка — про кадры, в которых меши реально красились; соседи считаны по
+     * последней записи такта (нужен VF_DBG=1 — кольцо пишется дебаггером). */
+    if !sel_ids.is_empty() || tint_frames > 0 {
+        let mut fin_neigh: Vec<u64> = tint_neigh_seen.clone();
+        if let Some(dsh) = sim.dbg_handle() {
+            let now = dsh.neighbors(&sel_ids);
+            if !now.is_empty() {
+                fin_neigh = now;
+            }
+        }
+        println!(
+            "[dbg] tint sel {} amber · neigh {} blue · frames {}",
+            ids_join(&sel_ids),
+            if fin_neigh.is_empty() {
+                "none".to_string()
+            } else {
+                ids_join(&fin_neigh)
+            },
+            tint_frames
+        );
     }
 
     if dbg_steps {
