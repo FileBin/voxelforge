@@ -445,7 +445,7 @@ void main() {
         float infl = min(infl_a, 0.5 * sdf_thick_of(descs[j]));
         float pad = pc_marg_steps() > 0.0
                   ? pc_marg_steps() * step_min + infl
-                  : step_min + closing + SLACK * step_min;
+                  : MARG_FRAC * step_min + closing + SLACK * step_min;
 
         /* ВОРОНКА: пара ВОШЛА (AABB тел пересеклись, обе не спят, поля есть). */
         cnt(SDF_PAIR_IN);
