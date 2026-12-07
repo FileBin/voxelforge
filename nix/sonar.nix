@@ -2,36 +2,51 @@
 #
 # Здесь НЕТ ни одного файла в репозитории: и сервер, и плагин Rust тянутся
 # из сети по URL и складываются в /nix/store. В дереве проекта остаются только
-# данные сервера (./sonar-local/data) — их в git не пускаем (см. .gitignore).
+# данные сервера (./sonar-local/) — их в git не пускаем (см. .gitignore).
 #
 # ПЕРВЫЙ ЗАПУСК (один раз, нужна сеть):
 #   nix build .#sonar-server
-# Nix сам скажет правильный хеш в ошибке вида «got: sha256-…» — впиши его
-# ниже вместо lib.fakeHash и повтори. Так же для плагина.
+# Nix сам печатает правильный хеш в ошибке вида «got: sha256-…» — вписать его
+# ниже вместо lib.fakeHash и повторить. Так же для плагина.
 #
 # ДАЛЬШЕ — ОФЛАЙН:
-#   nix run .#sonar-server        # сервер на http://localhost:9000
-#   nix develop .#sonar           # shell: сканер + clippy в PATH
-#   scripts/sonar-scan.sh         # анализ (использует SONAR_HOST_URL/TOKEN)
+#   nix run .#sonar-server              # сервер на http://localhost:9000
+#   scripts/sonar-scan.sh               # анализ (SONAR_HOST_URL/SONAR_TOKEN)
+#
+# ПОЧЕМУ ТАКАЯ ОБЁРТКА.
+# 1) /nix/store только для чтения, а SonarQube пишет в data/temp/logs, в
+#    <home>/extensions/plugins, <home>/extensions/downloads и <home>/web/deploy.
+#    Поэтому домашний каталог сервера «зеркалится» в каталог данных: каталоги
+#    создаются настоящими, файлы становятся симлинками в /nix/store. Дублирования
+#    байтов нет, а серверу есть куда писать.
+# 2) sonar.sh НЕ разбирает -D в аргументах (аргумент — только start|stop|status),
+#    зато подставляет SONAR_APP_JAVA_OPTS в командную строку JVM, берёт java из
+#    SONAR_JAVA_PATH и кладёт pid в PIDDIR. Пути задаём через SONAR_APP_JAVA_OPTS.
+# 3) sonar.sh сам разрешает симлинки и переходит в «настоящий» каталог, поэтому
+#    в зеркале лежит КОПИЯ обёрнутого sonar.sh, а не симлинк: иначе home
+#    снова оказался бы в /nix/store.
 { lib, stdenv, fetchurl, jre_headless, makeWrapper, unzip, writeShellScriptBin }:
 
 let
-  # Версия и URL — с https://www.sonarsource.com/products/sonarqube/downloads/
-  # (ZIP Community Build). Меняется вместе с версией; хеш — после первой сборки.
+  # Версия и URL — со страницы https://www.sonarsource.com/products/sonarqube/downloads/
+  # (ZIP Community Build). Проверено 2026-12-07: актуальный Community Build.
   sonarVersion = "26.11.0.134175";
   sonarUrl = "https://binaries.sonarsource.com/Distribution/sonarqube/sonarqube-${sonarVersion}.zip";
 
-  # Community-плагин Rust (в Community Build 26.11+ анализатор Rust вынесен
-  # из поставки): https://github.com/SonarQubeCommunity/sonar-rust/releases
-  rustPluginVersion = "0.3.0";
-  rustPluginUrl = "https://github.com/SonarQubeCommunity/sonar-rust/releases/download/v${rustPluginVersion}/sonar-rust-plugin-${rustPluginVersion}.jar";
+  # Community-плагин Rust. В Community Build 26.11 анализатор Rust больше НЕ
+  # в поставке (в lib/extensions есть csharp/java/js/..., rust — нет), ставится
+  # вручную: https://github.com/SonarQubeCommunity/sonar-rust/releases
+  # Тег без ведущей «v»; рядом выкладывается <jar>.sha256 — хеш ниже ему равен.
+  rustPluginVersion = "1.8.1.3395";
+  rustPluginUrl = "https://github.com/SonarQubeCommunity/sonar-rust/releases/download/${rustPluginVersion}/sonar-rust-plugin-${rustPluginVersion}.jar";
 
   sonarqube = stdenv.mkDerivation {
     pname = "sonarqube-community";
     version = sonarVersion;
     src = fetchurl {
       url = sonarUrl;
-      hash = lib.fakeHash; # ← заменить на хеш из сообщения Nix
+      # sha256 от скачанного ZIP с binaries.sonarsource.com.
+      hash = "sha256-vBi/D5+u1tJ8lmiomrhshLIu3syxBQ++u50yO9UG59w=";
     };
     nativeBuildInputs = [ unzip makeWrapper ];
     dontConfigure = true;
@@ -40,11 +55,11 @@ let
       runHook preInstall
       mkdir -p $out/share $out/bin
       cp -r sonarqube-* $out/share/sonarqube
-      # Данные и плагины — в каталоге проекта, а не в /nix/store (он только для чтения).
+      # Java и флаги JVM — в обёртку sonar.sh: пути к каталогам известны только
+      # обёртке с плагином (она знает каталог данных), а SONAR_JAVA_PATH нужен всегда.
       wrapProgram $out/share/sonarqube/bin/linux-x86-64/sonar.sh \
-        --set JAVA_HOME ${jre_headless} \
-        --set SONAR_HOME $out/share/sonarqube \
-        --add-flags "-Dsonar.path.data=\''${SONAR_DATA_DIR:-$PWD/sonar-local/data}"
+        --prefix PATH : ${lib.makeBinPath [ unzip ]} \
+        --set SONAR_JAVA_PATH ${jre_headless}/bin/java
       ln -s $out/share/sonarqube/bin/linux-x86-64/sonar.sh $out/bin/sonarqube
       runHook postInstall
     '';
@@ -52,21 +67,63 @@ let
 
   rustPlugin = fetchurl {
     url = rustPluginUrl;
-    hash = lib.fakeHash; # ← заменить на хеш из сообщения Nix
+    # Равен sonar-rust-plugin-1.8.1.3395.jar.sha256 из релиза.
+    hash = "sha256-KpDbNRXkoWjVnUCxOvSdKnlpxXzOtKDGlCNAbqm9jnU=";
   };
 
-  # Кладём jar в каталог плагинов рядом с данными — так Nix-сервер видит его
-  # без записи в /nix/store.
+  # Запуск: зеркало дома + плагин Rust в extensions/plugins зеркала.
   withPlugin = writeShellScriptBin "sonarqube-with-rust" ''
+    # shellcheck disable=SC2039,SC3040,SC3044
     set -eu
-    data="''${SONAR_DATA_DIR:-$PWD/sonar-local/data}"
-    mkdir -p "$data/extensions/plugins"
-    cp -f ${rustPlugin} "$data/extensions/plugins/sonar-rust-plugin.jar"
-    export SONAR_DATA_DIR="$data"
-    exec ${sonarqube}/bin/sonarqube "$@"
+    shopt -s nullglob dotglob
+
+    home=${sonarqube}/share/sonarqube
+    data="''${SONAR_DATA_DIR:-$PWD/sonar-local}"
+    inst="$data/instance-$sonarVersion"
+
+    # Зеркало дерева: каталоги настоящие, файлы — симлинки в /nix/store.
+    mirror() {
+      local src="$1" dst="$2" e b
+      mkdir -p "$dst"
+      for e in "$src"/*; do
+        b="$(basename "$e")"
+        if [ -d "$e" ]; then mirror "$e" "$dst/$b"; else ln -sfn "$e" "$dst/$b"; fi
+      done
+    }
+
+    # Пересоздаём, если сменилась сборка/дом (симлинки могли протухнуть).
+    if [ ! -e "$inst/.nix-home" ] || [ "$(cat "$inst/.nix-home")" != "$home" ]; then
+      rm -rf "$inst"
+      mirror "$home" "$inst"
+      echo "$home" > "$inst/.nix-home"
+    fi
+
+    # sonar.sh разрешает симлинки и уходит в «настоящий» каталог — кладём
+    # копию обёрнутого скрипта, чтобы home остался в зеркале.
+    mkdir -p "$inst/bin/linux-x86-64"
+    install -m 0755 "$home/bin/linux-x86-64/sonar.sh" "$inst/bin/linux-x86-64/sonar.sh"
+
+    # Туда же — плагин Rust (в поставки Community Build его нет).
+    mkdir -p "$inst/extensions/plugins"
+    cp -f ${rustPlugin} "$inst/extensions/plugins/sonar-rust-plugin-${rustPluginVersion}.jar"
+
+    mkdir -p "$data/temp" "$data/logs"
+    export PIDDIR="$data/temp"
+    export SONAR_APP_JAVA_OPTS="''${SONAR_APP_JAVA_OPTS:-} \
+      -Dsonar.path.data=$data/data \
+      -Dsonar.path.temp=$data/temp \
+      -Dsonar.path.logs=$data/logs \
+      -Dsonar.search.port=''${SONAR_SEARCH_PORT:-0} \
+      -Dsonar.web.port=''${SONAR_WEB_PORT:-9000} \
+      -Dsonar.telemetry.enable=false"
+
+    cd "$inst/bin/linux-x86-64"
+    # По умолчанию console: сервер в текущем терминале, Ctrl-C его гасит.
+    exec ./sonar.sh "''${1:-console}"
   '';
 in
 {
   inherit sonarqube rustPlugin;
   server = withPlugin;
+  inherit sonarVersion rustPluginVersion;
 }

@@ -23,6 +23,13 @@
 
       forAll = f: nixpkgs.lib.genAttrs systems (system: f system (pkgsFor system));
 
+      # SonarQube: сервер и плагин Rust тянутся fetchurl'ом в /nix/store.
+      # Один флейк, отдельного нет; реализация — в nix/sonar.nix.
+      sonarFor = system: pkgs: import ./nix/sonar.nix {
+        inherit (pkgs) lib stdenv fetchurl jre_headless makeWrapper unzip
+          writeShellScriptBin;
+      };
+
       toolchain = pkgs: with pkgs; [
         cargo
         rustc
@@ -263,14 +270,17 @@
            * Nix'ом из сети, в репозитории бинарников нет. См. `nix/sonar.nix`. */
           sonar-server = {
             type = "app";
-            program = "${(import ./nix/sonar.nix {
-              inherit (pkgs) lib stdenv fetchurl jre_headless makeWrapper unzip
-                writeShellScriptBin;
-            }).server}/bin/sonarqube-with-rust";
+            program = "${(sonarFor system pkgs).server}/bin/sonarqube-with-rust";
           };
         });
 
       packages = forAll (system: pkgs: {
+        /* SonarQube Community Build + плагин Rust, целиком из URL
+         * (в репозитории бинарников нет). `nix build .#sonar-server` —
+         * собрать; `nix run .#sonar-server` — собрать и поднять. */
+        sonar-server = (sonarFor system pkgs).server;
+        sonar-rust-plugin = (sonarFor system pkgs).rustPlugin;
+
         # SPIR-V из GLSL: собирается один раз и передаётся движку путём.
         spirv = pkgs.runCommand "voxelforge-spv" {
           nativeBuildInputs = [ pkgs.shaderc ];

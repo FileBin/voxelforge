@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # АНАЛИЗ ПРОЕКТА СКАНОМ SONAR — без Докера, без облака.
 #
-# Сервер поднимается отдельно (Nix, данные в ./sonar-local/data):
-#   nix run ./nix/sonar#server
+# Сервер поднимается отдельно (Nix, данные в ./sonar-local/):
+#   nix run .#sonar-server
 #
 # Токен берётся в интерфейсе сервера: My Account → Security → Generate Token.
 # В репозиторий и в историю shell он не попадает — только через окружение:
