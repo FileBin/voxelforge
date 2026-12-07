@@ -591,6 +591,13 @@ void main() {
                 }
                 cnt(SDF_PAIR_WRITE);
                 uint slot = atomicAdd(pcnt[SDF_PAIRS], 1u);
+                /* ПОТОЛОК СЧЁТЧИКА: число групп indirect-диспатча не может быть
+                 * больше 65535 (гарантия спеки) и больше буфера пар. Раньше
+                 * кламп делал отдельный проход `sdf_contact_cmd`; теперь команда
+                 * читается прямо из этого слова, поэтому клампим здесь. */
+                if (slot >= min(MAX_SDF_PAIRS, 65535u)) {
+                    atomicMin(pcnt[SDF_PAIRS], min(MAX_SDF_PAIRS, 65535u));
+                }
                 /* сумма за такт: список живёт ОДИН подшаг (см. SDF_PAIR_SUM) */
                 atomicAdd(pcnt[SDF_PAIR_SUM], 1u);
                 if (slot >= MAX_SDF_PAIRS) {

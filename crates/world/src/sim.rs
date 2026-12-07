@@ -1146,8 +1146,8 @@ pub const PAIR_CNT_WORDS: usize = 13;
 /// ТЕКУЩЕГО подшага (его читает `sdf_contact.comp` и обнуляет `clear.comp` на
 /// каждом подшаге), дальше дроп и сумма за такт. Пары `SDF_*` — в `common.glsl`.
 pub const SDF_PAIRS: usize = 0;
-pub const SDF_PAIR_DROP: usize = 1;
-pub const SDF_PAIR_DISP: usize = 2;
+pub const SDF_PAIR_DROP: usize = 64;
+pub const SDF_PAIR_DISP: usize = 65;
 /// СУММА пар по подшагам за такт (диагностика). Список пар строится на каждом
 /// подшаге, поэтому «пар за такт» — это сумма, а `SDF_PAIRS` после такта равен
 /// числу пар ПОСЛЕДНЕГО подшага. Среднее = сумма / число подшагов.
@@ -1233,7 +1233,7 @@ pub const SDF_PAIR_WHY_B: usize = 63;
 /// корзины + 5 счётчиков, плюс запас под следующие шаги (тайловый кэш пишет
 /// сюда же). Хост обнуляет буфер целиком раз в такт, шейдеры читают только
 /// слова SDF_PAIRS/… — лишние слова никого не замедляют.
-pub const SDF_CNT_WORDS: usize = 64;
+pub const SDF_CNT_WORDS: usize = 66;
 
 /// Итог гистограммы работы по парам (`GpuSim::sdf_pair_hist`).
 ///
@@ -5319,18 +5319,11 @@ impl GpuSim {
                             groups: [g_body, 1, 1],
                         });
                     }
-                    if self.sdf_indirect {
-                        /* Команда индиректного диспатча контактов: x = РЕАЛЬНОЕ
-                         * число пар из счётчика (его только что заполнил широкий
-                         * проход), y = z = 1. Одна нить, три слова. */
-                        steps.push(Step {
-                            indirect: None,
-                            pipe: P_SDFCMD,
-                            bufs: vec![self.sdf_paircnt, self.sdf_cmd],
-                            push,
-                            groups: [1, 1, 1],
-                        });
-                    }
+                    /* ПРОХОДА КОМАНДЫ БОЛЬШЕ НЕТ: `clear.comp` держит слова 1..2
+                     * равными 1, а слово 0 — счётчик пар, поэтому буфер счётчика
+                     * уже сам является `VkDispatchIndirectCommand`. Один барьер
+                     * на подшаг снят (жалоба «sdf_contact_cmd растёт до 40 мс» —
+                     * это был хвост предыдущей стадии в его интервале). */
                 }
                 /* 3. КОНТАКТЫ ПОЛЕЙ — ОДНА СТАДИЯ НА ВСЁ: пары динамических тел
                  * уже лежат в буфере, а статика приходит сюда же обычной парой
@@ -5345,7 +5338,8 @@ impl GpuSim {
                      * почти все они выходят первой проверкой. */
                     steps.push(Step {
                         indirect: if self.sdf_indirect {
-                            Some((self.sdf_cmd, 0u64))
+                            /* [count, 1, 1] лежит прямо в буфере счётчиков. */
+                            Some((self.sdf_paircnt, 0u64))
                         } else {
                             None
                         },
@@ -7829,10 +7823,19 @@ impl GpuSim {
     /// список пар строится на каждом подшаге и счётчик обнуляется на каждом
     /// (`clear.comp`). За такт копится `read_sdf_pair_sum()`.
     pub fn read_sdf_paircnt(&self) -> [u32; 3] {
-        let mut w = [0u32; 3];
+        /* Счётчики дропов больше НЕ в словах 1–2: эти слова держат константу
+         * команды indirect-диспатча (`y = z = 1`, их пишет `clear.comp`).
+         * Читаем их по своим индексам, а не «первые три слова». */
+        let mut w = [0u32; SDF_CNT_WORDS];
         unsafe {
             check_status(
-                vf_buffer_read(self.ctx, self.sdf_paircnt, 0, w.as_mut_ptr() as *mut c_void, 12),
+                vf_buffer_read(
+                    self.ctx,
+                    self.sdf_paircnt,
+                    0,
+                    w.as_mut_ptr() as *mut c_void,
+                    SDF_CNT_WORDS * 4,
+                ),
                 "read_sdf_paircnt",
             );
         }

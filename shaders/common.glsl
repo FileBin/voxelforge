@@ -333,8 +333,12 @@ const uint PC_PAIR_DROP = 12u;  /* пары сверх MAX_PAIRS */
 const uint SDF_PAIRS = 0u;      /* число пар ТЕКУЩЕГО подшага — его читает
                                  * sdf_contact.comp; обнуляет clear.comp на
                                  * каждом подшаге (списку жить один подшаг) */
-const uint SDF_PAIR_DROP = 1u;  /* пары сверх MAX_SDF_PAIRS (за такт) */
-const uint SDF_PAIR_DISP = 2u;  /* пары вне покрытия диспатча контакта (за такт) */
+/* СЛОВА 1 и 2 — КОНСТАНТА КОМАНДЫ INDIRECT-ДИСПАТЧА (`y = z = 1`), их пишет
+ * `clear.comp`; сами счётчики дропов уехали за 63 (SDF_CNT_WORDS = 66).
+ * Так `vkCmdDispatchIndirect` читает `[count, 1, 1]` прямо из этого буфера —
+ * отдельный проход `sdf_contact_cmd` больше не нужен. */
+const uint SDF_PAIR_DROP = 64u; /* пары сверх MAX_SDF_PAIRS (за такт) */
+const uint SDF_PAIR_DISP = 65u; /* пары вне покрытия диспатча контакта (за такт) */
 /* СУММА пар по подшагам за такт: списка пар больше нет «одного на такт»,
  * поэтому прежнее «пар за такт» — это именно сумма, а не SDF_PAIRS (тот после
  * такта равен числу пар ПОСЛЕДНЕГО подшага). Копит широкая фаза, обнуляет
@@ -450,7 +454,7 @@ const uint SDF_PAIR_WHY_A = 62u;
 const uint SDF_PAIR_WHY_B = 63u;
 
 /* Слов в `sdf_paircnt` (sim::SDF_CNT_WORDS) — с запасом под следующие шаги. */
-const uint SDF_CNT_WORDS = 64u;
+const uint SDF_CNT_WORDS = 66u;
 
 /* ---------- ГАБАРИТ ПОЛЯ: ПОЛУРАЗМЕР И ТОЛЩИНА ----------
  * `sdf_half_of`  — ПОЛУРАЗМЕР габарита поля (максимальный, метры), «свой

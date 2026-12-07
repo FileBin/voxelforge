@@ -22,5 +22,11 @@ void main() {
     uint nc = uint(pc.grid.x * pc.grid.y * pc.grid.z);
     if (i < nb) cnt[i] = 0u;
     if (i < nc) cellcnt[i] = 0u;
-    if (i == 0u) pcnt[SDF_PAIRS] = 0u;
+    if (i == 0u) {
+        pcnt[SDF_PAIRS] = 0u;
+        /* ХВОСТ КОМАНДЫ INDIRECT: y и z обязаны быть 1 всегда — иначе
+         * `vkCmdDispatchIndirect` прочитает нули и диспатч станет невалидным. */
+        pcnt[1] = 1u;
+        pcnt[2] = 1u;
+    }
 }
