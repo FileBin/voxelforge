@@ -98,19 +98,22 @@ let
     if [ ! -d "$inst" ]; then
       # Собираем в ./sonar-local/, потом один rename: каталог либо полный,
       # либо его нет (оборванный запуск не оставляет половину дерева).
+      mkdir -p "$data"
       rm -rf "$inst.tmp" "$inst"
       cp -a "$home" "$inst.tmp"
       mv "$inst.tmp" "$inst"
       # Устаревшие копии других сборок — долой, по гигабайту не копим.
-      find "$data" -maxdepth 1 -type d -name 'instance-*' \
-        ! -name "instance-${instanceKey}" -exec rm -rf {} + 2>/dev/null || true
+      for old in "$data"/instance-*; do
+        [ -d "$old" ] || continue
+        [ "$old" = "$inst" ] || rm -rf "$old"
+      done
     fi
 
     # Плагин Rust (в поставки Community Build его нет).
     mkdir -p "$inst/extensions/plugins"
     cp -f "$plugin" "$inst/extensions/plugins/sonar-rust-plugin-${rustPluginVersion}.jar"
 
-    mkdir -p "$data/temp" "$data/logs"
+    mkdir -p "$data" "$data/temp" "$data/logs"
     export PIDDIR="$data/temp"
     export SONAR_APP_JAVA_OPTS="''${SONAR_APP_JAVA_OPTS:-} \
       -Dsonar.path.home=$inst \
