@@ -2634,13 +2634,15 @@ mod tests {
     /// (`view_mesh.frag`: `base = tint.rgb`), а не линий оверлея.
     #[test]
     fn neighbor_tint_is_blue_and_selected_tint_is_amber() {
-        assert!(
+        /* Значения — константы: нарушение ловится на компиляции, тест —
+         * чтобы контракт был виден в отчёте тестов. */
+        const _: () = assert!(
             NEIGHBOR_TINT[2] > NEIGHBOR_TINT[0] + 0.5 && NEIGHBOR_TINT[2] > NEIGHBOR_TINT[1] + 0.4,
-            "синий тинт соседей: {NEIGHBOR_TINT:?}"
+            "тинт соседей перестал быть синим"
         );
-        assert!(
+        const _: () = assert!(
             SELECTED_TINT[0] > SELECTED_TINT[2] + 0.5 && SELECTED_TINT[1] > SELECTED_TINT[2],
-            "янтарный тинт выбранного: {SELECTED_TINT:?}"
+            "тинт выбранного перестал быть янтарным"
         );
     }
 

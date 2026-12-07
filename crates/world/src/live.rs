@@ -1175,8 +1175,6 @@ pub struct Live {
     /// Фазы последнего прохода и окно статистики (VF_PERF=1).
     pub ccd_ph: CcdPhases,
     pub ccd_stat: CcdStat,
-    /// Замерять фазы CCD (VF_PERF=1): таймеры в горячем пути стоят денег.
-    ccd_prof: bool,
     /// Сколько миллисекунд занял ПРОШЛЫЙ такт целиком на потоке физики, мс.
     /// Нужно ограничителю такта (`loadlog::LoadMeter`): когда `perf` включён,
     /// честнее число — таймстемпы GPU (`perf_last_tick_ms`), а без него это
@@ -1476,8 +1474,8 @@ impl Live {
             last_ccd_ms: 0.0,
             ccd_probes: Vec::new(),
             ccd_ph: CcdPhases::default(),
+            /* флаг профилирования прожит в `ccd_stat`: читатель его уже получил. */
             ccd_stat: CcdStat::new(ccd_prof),
-            ccd_prof,
             tick_wall_ms: 0.0,
         };
         /* Инициализация/загрузка: тело из сейва или сцены может состоять из

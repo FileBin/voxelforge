@@ -1370,12 +1370,6 @@ pub struct PartDebugRaw {
 /// marching_tets.comp). Вершины не делятся между треугольниками, поэтому
 /// потолок держим с запасом: у плиты на шаге 0.035 — ~24 тыс.
 pub const MAX_MESH_VERTS: usize = 98304;
-/// Порог «тонкого поля» в узлах: если самая глубокая точка занятой области
-/// (`val < 0`, значение = расстояние до границы + 0.5 узла) ближе этого, тело
-/// тоньше ~5 узлов — и ячейка с шагом 2 может целиком «перешагнуть» его
-/// поверхность. Такие тела марчатся ПЛОТНЫМ обходом (шаг 1, все узлы поля).
-/// Толстые (плита, шары) остаются на прежнем шаге 2 — бит в бит.
-const THIN_HALF_NODES: f32 = 2.5;
 /// Сколько ячеек марчинга может быть у одного тела (потолок диспатча).
 /// 32³ = 32768 — хватает полю 65³ узлов; при больших полях диспатч
 /// обрезается и пишет об этом в лог (молча терять поверхность нельзя).
@@ -1428,28 +1422,6 @@ pub(crate) fn mesh_cells(lo: [i32; 3], dims: [i32; 3]) -> u32 {
     cells
 }
 
-/// Тонкое ли поле — решение ВСЕГО адаптивного покрытия.
-///
-/// Признак — толщина ЗАНЯТОЙ области, а не размер блока: в блоке уже лежит
-/// запас в 6 пустых узлов (`pad`), поэтому габарит поля у тонкой пластины
-/// такой же, как у толстой. Значение поля у занятого узла — `-(d + 0.5)`, где
-/// `d` — расстояние до ближайшего пустого узла, то есть `-val` и есть
-/// полутощина. Тело тоньше `2·THIN_HALF_NODES` узлов марчится по всем
-/// подрешёткам: у него поверхность может лежать ЦЕЛИКОМ на классах чётности,
-/// которых базовое покрытие не сэмплирует.
-fn thin_field(f: &crate::field::NodeField) -> bool {
-    let mut any = false;
-    for v in &f.val {
-        if *v >= 0.0 {
-            continue;
-        }
-        any = true;
-        if -*v > THIN_HALF_NODES {
-            return false;
-        }
-    }
-    any
-}
 
 /// Сколько ячеек даёт ПЛОТНЫЙ обход тонкого поля — та же формула, что в
 /// `marching_tets.comp`: ячейка накрывает пару СОСЕДНИХ узлов по каждой оси
@@ -2333,7 +2305,7 @@ pub struct GpuSim {
     /// на CPU при заливке полей (`upload_sdf`) — таблицу дескрипторов с
     /// устройства больше НЕ читаем: она нужна только шейдеру.
     mesh_cells_max: u32,
-    /// Есть ли в таблице полей ХОТЬ ОДНО тонкое (см. `thin_field`). Бит 8 в
+    /// Есть ли в таблице полей ХОТЬ ОДНО поле на плотном обходе (см. `march_plan`). Бит 8 в
     /// `pc.hi.w` марчера: без него шейдер идёт прежним путём и не трогает
     /// дополнительные подрешётки. Флаг только включает ветку — КАКОЕ поле
     /// тонкое, шейдер читает из дескриптора (`dims2.z`).
@@ -5731,7 +5703,9 @@ impl GpuSim {
             }
         }
         /* Замер памяти: ряд во времени под VF_MEM_LOG=1 (memlog.rs). */
-        crate::memlog::window(self.ctx, self.cap, self.n, self.alloc_bytes);
+        /* SAFETY: `self.ctx` жив — мы внутри метода `&mut GpuSim`, ядро
+         * живёт столько же, сколько буферы. */
+        unsafe { crate::memlog::window(self.ctx, self.cap, self.n, self.alloc_bytes) };
     }
 
     fn frame_ex(&mut self, dt: f32, substeps: u32, iterations: u32, external_contacts: bool) {
@@ -6742,7 +6716,7 @@ impl GpuSim {
     }
 
     /// Дескриптор поля в 64 байта — ровно то, что лежит в таблице SDF.
-    /// `dims2.z` — признак «тонкое поле» (см. `thin_field`): марчер обходит
+    /// `dims2.z` — признак плотного обхода (см. `march_plan`): марчер обходит
     /// для него ПЛОТНУЮ сетку (шаг 1, все узлы поля). `dims2.w` — «у слота есть
     /// карта минимумов по блокам 4³»: только этот флаг разрешает контакту
     /// пропускать блоки перебора.
@@ -9345,7 +9319,7 @@ impl GpuSim {
     /// дожидался конвейера. Пары нужны только следующему за ними такту, а он
     /// идёт в ТОЙ ЖЕ очереди, поэтому порядок гарантирует сама очередь: ждать
     /// fence не нужно вовсе.
-    pub fn tet_pair_steps(&mut self, push: Push) -> Vec<Step> {
+    fn tet_pair_steps(&mut self, push: Push) -> Vec<Step> {
         /* Счётчики — в ноль с хоста: предыдущий такт уже закрыт (wait_idle),
          * иначе это была бы запись по считающемуся буферу. В `pair_count`
          * лежит не только число пар, но и блок диагностики прохода пар
@@ -12047,16 +12021,17 @@ mod shader_caps {
     /// дроп затирал бы чужие цифры, а «дроп 0» означал бы «не туда записали».
     #[test]
     fn drop_counters_fit_their_buffers() {
-        /* pair_count — 256 Б (см. mk(256, true) в GpuSim::new). */
+        /* pair_count — 256 Б (см. mk(256, true) in GpuSim::new). Компильная
+         * проверка: раскладка слов — константа, ловить её в рантайме поздно. */
         const PAIR_COUNT_WORDS: usize = 256 / 4;
-        assert!(
-            PAIR_CNT_WORDS <= PAIR_COUNT_WORDS,
-            "счётчики {PAIR_CNT_WORDS} слов не влезают в pair_count ({PAIR_COUNT_WORDS})"
-        );
+        const _: () = assert!(PAIR_CNT_WORDS <= PAIR_COUNT_WORDS,
+            "счётчики слов не влезают в pair_count");
         /* Слова 1..7 заняты диагностикой прохода пар (рассмотрено, макс. ячейка,
          * по записям, не влезло в дебаге). Счётчики начинаются после них. */
-        assert!(PC_CELL_REQ > 7, "PC_CELL_REQ={PC_CELL_REQ} залезает на VF_PAIR_STATS");
-        assert_eq!(PC_PAIRS, 0, "слово 0 занято числом пар — его читает sat.comp");
+        const _: () = assert!(PC_CELL_REQ > 7,
+            "PC_CELL_REQ залезает на слова VF_PAIR_STATS");
+        /* Слово 0 занято числом пар — его читает sat.comp: константный факт. */
+        const _: () = assert!(PC_PAIRS == 0, "слово 0 занято числом пар (sat.comp)");
         /* Индексы счётчиков не должны повторяться: два атомика в одно слово —
          * это и «дроп 0», и чужие числа. */
         let tet: [usize; 5] = [PC_CELL_REQ, PC_CELL_DROP, PC_CELL_WIN, PC_CELL_DISP, PC_PAIR_DROP];
@@ -12065,11 +12040,12 @@ mod shader_caps {
                 assert_ne!(a, b, "слова счётчиков переполнения совпали: {a}");
             }
         }
-        /* SDF-путь: [0] — число пар (его читает sdf_contact.comp), дальше дроп. */
-        assert_eq!(SDF_PAIRS, 0);
-        assert_ne!(SDF_PAIR_DROP, SDF_PAIRS);
-        assert_ne!(SDF_PAIR_DISP, SDF_PAIR_DROP);
-        assert!(SDF_CNT_WORDS >= 3, "sdf_paircnt мал под счётчики: {SDF_CNT_WORDS} слов");
+        /* SDF-путь: [0] — число пар (его читает sdf_contact.comp), дальше дроп.
+         * Всё — константы раскладки, проверяются на компиляции. */
+        const _: () = assert!(SDF_PAIRS == 0, "слово 0 — число пар (sdf_contact.comp)");
+        const _: () = assert!(SDF_PAIR_DROP != SDF_PAIRS, "дроп залез на счётчик пар");
+        const _: () = assert!(SDF_PAIR_DISP != SDF_PAIR_DROP, "дисп и дроп — одно слово");
+        const _: () = assert!(SDF_CNT_WORDS >= 3, "sdf_paircnt мал под счётчики");
     }
 
     /// Число storage-буферов в `PIPE_BUFNS` обязано совпадать с числом
@@ -12119,15 +12095,12 @@ mod shader_caps {
     /// этого нужен девайс с маленьким лимитом.
     #[test]
     fn sdf_pool_fits_max_storage_buffer_range() {
-        const SPEC_MIN_RANGE: usize = 1 << 27; /* 128 МиБ, минимум по спеке */
-        let pool = SDF_SLOTS * SDF_STRIDE * 4;
-        assert!(
-            pool <= SPEC_MIN_RANGE,
-            "пул SDF {pool} Б > гарантированного maxStorageBufferRange {SPEC_MIN_RANGE} Б: \
-             дескриптор невалиден на любом драйвере с минимальным лимитом"
-        );
+        /* 128 МиБ — гарантированный спекой минимум maxStorageBufferRange. */
+        const _: () = assert!(SDF_SLOTS * SDF_STRIDE * 4 <= (1 << 27),
+            "пул SDF больше гарантированного maxStorageBufferRange: \
+             дескриптор невалиден на любом драйвере с минимальным лимитом");
         /* И самое большое поле (плита 39³ = 59319 узлов) обязано влезать в слот. */
-        assert!(59319 <= SDF_STRIDE, "поле плиты не влезает в слот {SDF_STRIDE}");
+        const _: () = assert!(59319 <= SDF_STRIDE, "поле плиты не влезает в слот");
     }
 
     /// Претензии CCD индексируются как `ia * MAX_BODIES + ib`: ёмкость буфера
@@ -12242,12 +12215,13 @@ mod shader_caps {
         );
     }
 
-    /// Признак «тонкое поле» — по ТОЛЩИНЕ ЗАНЯТОСТИ, а не по габариту блока
-    /// (в блоке уже лежит запас 6 пустых узлов). Тонкое — все 8 подрешёток,
-    /// толстое — прежний один класс (бит в бит).
+    /// Плотный обход включается ПО БЮДЖЕТУ ЯЧЕЕК (`MAX_DENSE_CELLS`), а не по
+    /// признаку тонкости: решение владельца в `march_plan`. Тонкая пластина
+    /// в бюджет влезает и просит ячеек больше базового покрытия (8 подрешёток);
+    /// большое поле из бюджета выпадает и идёт прежним шагом 2 — бит в бит.
     #[test]
-    fn thin_field_is_decided_by_occupancy_thickness() {
-        use super::{march_plan, thin_field, THIN_HALF_NODES};
+    fn dense_march_is_decided_by_cell_budget() {
+        use super::{march_plan, MAX_DENSE_CELLS};
         /* Поле 9³ с плоским срезом толщиной `layers` узлов: значения —
          * ±(d + 0.5) узла, как у настоящего поля. */
         let slab = |layers: usize| {
@@ -12267,18 +12241,23 @@ mod shader_caps {
             }
             f
         };
-        assert!(thin_field(&slab(1)), "срез в 1 узел обязан быть тонким");
-        assert!(thin_field(&slab(2)), "срез в 2 узла обязан быть тонким");
-        /* Толстая занятость: середина дальше порога от поверхности. */
-        let mut thick = slab(1);
-        thick.val[4 * 9 + 4] = -(THIN_HALF_NODES + 1.0);
-        assert!(!thin_field(&thick), "толстая занятость не должна быть тонкой");
-        /* Нет занятости вовсе — марчить нечего, адаптив не нужен. */
-        assert!(!thin_field(&slab(0)));
+        /* 9³ поле: 512 ячеек плотно — в бюджет, значит плотный путь. */
+        let (dense, cells) = march_plan(&slab(1));
+        assert!(dense && cells <= MAX_DENSE_CELLS, "мелкое поле обязано марчиться плотно");
+        assert!(cells > super::mesh_cells([-4, -4, -4], [9, 9, 9]),
+            "плотный обход обязан покрыть больше базового (8 подрешёток)");
 
-        /* Тонкое поле просит ячеек БОЛЬШЕ базового (8 подрешёток). */
-        let (thin, cells) = march_plan(&slab(1));
-        assert!(thin && cells > super::mesh_cells([-4, -4, -4], [9, 9, 9]));
+        /* Большое поле (65³ узлов) в бюджет НЕ влезает: остаётся базовый
+         * шаг 2 — молчаливой обрезки поверхности нет. */
+        let big = crate::field::NodeField {
+            lo: [-32, -32, -32],
+            dims: [65, 65, 65],
+            val: vec![9.5; 65 * 65 * 65],
+            step: 0.07,
+        };
+        let (dense_big, cells_big) = march_plan(&big);
+        assert!(!dense_big, "поле сверх бюджета не обязано просить плотный обход");
+        assert!(cells_big <= super::MAX_MESH_CELLS);
     }
 
     /// Пул мешей разложен по НЕСКОЛЬКИМ буферам, и каждое окно дескриптора
@@ -12577,10 +12556,24 @@ mod pipe_table_tests {
         assert_eq!(PIPE_NAMES[P_DBG_COPY], "dbg_copy");
         assert_eq!(PIPE_NAMES[P_NANSCAN], "nan_scan");
         assert_eq!(PIPE_NAMES[P_SDFCCDP], "sdf_ccd_pairs");
+        /* Хост эту стадию БОЛЬШЕ НЕ диспатчит (счётчик пар сам является
+         * indirect-командой), но пайплайн грузится по PIPE_NAMES — индекс
+         * закреплён, чтобы слияние ветвей не сдвинуло таблицу. */
+        assert_eq!(PIPE_NAMES[P_SDFCMD], "sdf_contact_cmd");
         assert_eq!(PIPE_NAMES[P_TEXPROBE], "sdf_tex_probe");
         assert_eq!(PIPE_NAMES[P_SDFBLOCK], "sdf_blockmin");
         assert_eq!(PIPE_BUFNS[P_STATICCLAMP], 5);
         assert_eq!(PIPE_BUFNS[P_DBG_COPY], 2);
+    }
+
+    /// Слои отчёта NaN: Rust и `nan_scan.comp` ссылаются на слова числами.
+    /// Слово захвата (29) хост не читает — оно нужно шейдеру для
+    /// atomicCompSwap, — поэтому контракт закреплён здесь, а не в `read_nan_report`.
+    #[test]
+    fn nan_report_words_match_the_shader() {
+        assert_eq!(NAN_REP_CLAIM, 29, "nan_scan.comp пишет захват в слово 29");
+        assert_eq!(NAN_REP_COUNT, 0, "счётчик срабатываний — слово 0 (приёмка «0»)");
+        assert!(NAN_REP_WORDS > 49, "поле партнёра (40..47) влезло?");
     }
 
     /// Все шаги обоих путей такта несут ровно столько буферов, сколько ждёт

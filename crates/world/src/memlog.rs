@@ -284,7 +284,11 @@ fn mib(b: u64) -> f64 {
 ///
 /// `cap` — ёмкость буферов, `live` — живых тел, `our_total` —
 /// `GpuSim::alloc_bytes`: сколько байт мы попросили у драйвера (с `retired`).
-pub fn window(ctx: *mut c_void, cap: usize, live: usize, our_total: u64) {
+///
+/// # Safety
+/// Прокидывает `ctx` в `device`: хэндл обязан быть null или живым
+/// Vulkan-девайсом (не после `drop` симуляции).
+pub unsafe fn window(ctx: *mut c_void, cap: usize, live: usize, our_total: u64) {
     let Some(st) = state() else { return };
     let mut s = st.lock().unwrap();
     s.calls += 1;
