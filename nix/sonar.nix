@@ -1,29 +1,29 @@
 # SONARQUBE ДЛЯ VOXELFORGE — ЦЕЛИКОМ ЧЕРЕЗ NIX, БЕЗ ЛОКАЛЬНЫХ БИНАРНИКОВ.
 #
 # Здесь НЕТ ни одного файла в репозитории: и сервер, и плагин Rust тянутся
-# из сети по URL и складываются в /nix/store. В дереве проекта остаются только
-# данные сервера (./sonar-local/, в .gitignore).
+# из сети по URL и складываются в /nix/store. В дереве проекта остаётся только
+# рабочий каталог ./sonar-local/ (он в .gitignore).
 #
 # ЗАПУСК:
 #   nix run .#sonar-server              # http://localhost:9000 (admin/admin)
 #   scripts/sonar-scan.sh               # анализ (SONAR_HOST_URL/SONAR_TOKEN)
 #
-# ПОЧЕМУ ТАКАЯ ОБЁРТКА (всё это — цена «read-only /nix/store без Docker'а»):
+# ПОЧЕМУ ТАКАЯ ОБЁРТКА — это цена «read-only /nix/store без Docker'а»:
 # 1) SonarQube пишет в data/temp/logs и в <home>/extensions/{plugins,downloads},
-#    <home>/web/deploy, а <home> лежит в /nix/store. Поэтому домашний каталог
-#    «зеркалится» в каталог данных: каталоги создаются настоящими, файлы —
-#    симлинки в /nix/store. Байты не дублируются (кроме прикладного jar, см. 3).
-# 2) sonar.sh НЕ понимает -D в аргументах (аргумент — start|stop|status), зато
+#    <home>/web/deploy — значит <home> не может быть в /nix/store.
+# 2) Симлинки не спасают: и Java (home берётся из расположения jar), и
+#    Elasticsearch (политика entitlement проверяет КАНОНИЧЕСКИЕ пути модулей)
+#    разрешают симлинки в /nix/store — сервер падает то на «Fail to create
+#    <nix>/extensions/downloads», то на NotEntitledException. Hardlink тоже не
+#    вариант: /nix — отдельный mount, ln даёт EXDEV. Поэтому <home> один раз
+#    копируется в ./sonar-local/instance-<ключ>/ (~945 МБ, в git не попадает) и
+#    лежит там как обычное дерево. Ключ в имени — хеш сборок сервера и плагина;
+#    устаревшие копии обёртка удаляет сама.
+# 3) sonar.sh НЕ понимает -D в аргументах (аргумент — start|stop|status), зато
 #    подставляет SONAR_APP_JAVA_OPTS в командную строку JVM, берёт java из
 #    SONAR_JAVA_PATH и кладёт pid в PIDDIR. Пути задаём через SONAR_APP_JAVA_OPTS.
-#    Никакого wrapProgram: обёртка exec'ит скрипт по абсолютному пути в
-#    /nix/store, а sonar.sh разрешает симлинки и объявляет home = /nix/store —
-#    ровно то, от чего мы убегаем. Вместо этого зеркало получает НАСТОЯЩИЙ
-#    sonar.sh, а окружение выставляет скрипт-обёртка ниже.
-# 3) Java определяет home из расположения своего jar. Симлинк она разрешает в
-#    /nix/store и упирается в «Fail to create .../extensions/downloads», а
-#    hardlink через mount /nix/store невозможен (EXDEV). Поэтому прикладной jar
-#    в зеркале — копия (~116 МБ в ./sonar-local/, не в git).
+#    wrapProgram не используем: он оставляет .sonar.sh-wrapped в /nix/store и
+#    exec'ит его по абсолютному пути — home вернулся бы туда же.
 { lib, stdenv, fetchurl, jre_headless, procps, gnused, gnugrep, unzip, writeShellScriptBin }:
 
 let
@@ -77,16 +77,14 @@ let
     hash = "sha256-KpDbNRXkoWjVnUCxOvSdKnlpxXzOtKDGlCNAbqm9jnU=";
   };
 
-  # Ключ зеркала: меняется вместе со сборками сервера и плагина, поэтому зеркало
-  # с симлинками в протухший /nix/store никогда не переиспользуется.
+  # Ключ рабочего каталога: меняется вместе со сборками сервера и плагина.
   instanceKey = builtins.substring 0 12
     (builtins.hashString "sha256" "${sonarqube}\n${rustPlugin}");
 
-  # Запуск: зеркало home + плагин Rust в extensions/plugins зеркала.
+  # Запуск: копия home в каталоге данных + плагин Rust в extensions/plugins.
   withPlugin = writeShellScriptBin "sonarqube-with-rust" ''
     # shellcheck disable=SC2039,SC3040,SC3044
     set -eu
-    shopt -s nullglob dotglob
 
     home=${sonarqube}/share/sonarqube
     plugin=${rustPlugin}
@@ -94,39 +92,21 @@ let
     inst="$data/instance-${instanceKey}"
 
     export SONAR_JAVA_PATH=${jre_headless}/bin/java
-    # ps и grep нужны самому sonar.sh (он запускается до любой нашей обёртки).
+    # ps и grep нужны самому sonar.sh (он стартует раньше любой обёртки).
     export PATH="${lib.makeBinPath [ procps gnugrep ]}:$PATH"
 
-    # Зеркало дерева: каталоги настоящие, файлы — симлинки в /nix/store.
-    mirror() {
-      local src="$1" dst="$2" e b
-      mkdir -p "$dst"
-      for e in "$src"/*; do
-        b="$(basename "$e")"
-        if [ -d "$e" ]; then mirror "$e" "$dst/$b"; else ln -sfn "$e" "$dst/$b"; fi
-      done
-    }
-
-    marker="$inst/.nix-instance"
-    if [ ! -f "$marker" ] || [ "$(cat "$marker")" != "$home $plugin" ]; then
-      rm -rf "$inst"
-      mirror "$home" "$inst"
-      printf '%s %s' "$home" "$plugin" > "$marker"
+    if [ ! -d "$inst" ]; then
+      # Собираем в ./sonar-local/, потом один rename: каталог либо полный,
+      # либо его нет (оборванный запуск не оставляет половину дерева).
+      rm -rf "$inst.tmp" "$inst"
+      cp -a "$home" "$inst.tmp"
+      mv "$inst.tmp" "$inst"
+      # Устаревшие копии других сборок — долой, по гигабайту не копим.
+      find "$data" -maxdepth 1 -type d -name 'instance-*' \
+        ! -name "instance-${instanceKey}" -exec rm -rf {} + 2>/dev/null || true
     fi
 
-    # sonar.sh разрешает симлинки и уходит в «настоящий» каталог, поэтому в
-    # зеркале лежит его копия: иначе home снова стал бы /nix/store.
-    mkdir -p "$inst/bin/linux-x86-64"
-    rm -f "$inst/bin/linux-x86-64/sonar.sh"
-    install -m 0755 "$home/bin/linux-x86-64/sonar.sh" "$inst/bin/linux-x86-64/sonar.sh"
-
-    # Прикладной jar — тоже копия (см. п.3 сверху): Java берёт home из пути к jar.
-    for j in "$home"/lib/sonar-application-*.jar "$home"/lib/sonar-shutdowner-*.jar; do
-      rm -f "$inst/lib/$(basename "$j")"
-      cp "$j" "$inst/lib/$(basename "$j")"
-    done
-
-    # Плагин Rust — сюда же (в поставки Community Build его нет).
+    # Плагин Rust (в поставки Community Build его нет).
     mkdir -p "$inst/extensions/plugins"
     cp -f "$plugin" "$inst/extensions/plugins/sonar-rust-plugin-${rustPluginVersion}.jar"
 
