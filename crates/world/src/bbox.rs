@@ -105,7 +105,7 @@ pub fn project(vp: &[f32; 16], p: [f32; 3], w: f32, h: f32) -> Option<(f32, f32,
     let cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
     let cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
     let cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
-    if !(cw > 1e-4) || !cx.is_finite() || !cy.is_finite() || !cw.is_finite() {
+    if cw <= 1e-4 || !cx.is_finite() || !cy.is_finite() || !cw.is_finite() {
         return None;
     }
     /* Вулкан: clip-Y смотрит ВНИЗ, а пиксели считаем от левого верхнего угла —

@@ -121,6 +121,7 @@ fn invalid_color() -> bool {
 ///   вместо 3–4, проникновение 1.8–3.2 м против 0.3–0.7);
 /// * 6 на 26/120 м/с держится, но на 240 м/с даёт вылет тела в одном из двух
 ///   прогонов — это уже не «не хуже».
+///
 /// Владелец решил: цену втрое принимаем осознанно, поведение не ухудшаем.
 /// Уменьшать — только вместе с доказательством, что физика не хуже.
 ///
@@ -639,7 +640,7 @@ fn shard_box_for_tets(
     tets: &[Tet],
 ) -> Option<([i32; 3], [usize; 3], f32)> {
     let step = f.step;
-    if !(step > 0.0) || tets.is_empty() {
+    if step.is_nan() || step <= 0.0 || tets.is_empty() {
         return None;
     }
     let (mut lo_n, mut hi_n) = ([i32::MAX; 3], [i32::MIN; 3]);
@@ -5349,7 +5350,7 @@ fn solid_inertia_diag(b: &LiveBody) -> [f64; 3] {
         let det = u[0] * (v[1] * w2[2] - v[2] * w2[1]) - u[1] * (v[0] * w2[2] - v[2] * w2[0])
             + u[2] * (v[0] * w2[1] - v[1] * w2[0]);
         let vol = (det / 6.0).abs();
-        if !(vol > 0.0) {
+        if vol.is_nan() || vol <= 0.0 {
             continue;
         }
         let m = crate::config::physics().density * vol;
@@ -5365,17 +5366,15 @@ fn solid_inertia_diag(b: &LiveBody) -> [f64; 3] {
         /* Объём нужен второму моменту; масса уже учтена в `m`. */
         vols.push(vol);
     }
-    if !(total > 0.0) {
+    if total.is_nan() || total <= 0.0 {
         return [0.0; 3];
     }
     let com = [w[0] / total, w[1] / total, w[2] / total];
     /* Второй момент S (симметричная 3×3) о ЦМ, взвешенный плотностью. */
     let mut s = [[0.0f64; 3]; 3];
-    let mut ti = 0usize;
-    for t in &b.local {
+    for (ti, t) in b.local.iter().enumerate() {
         let vol = vols[ti];
-        ti += 1;
-        if !(vol > 0.0) {
+        if vol.is_nan() || vol <= 0.0 {
             continue;
         }
         let mut p = [[0.0f64; 3]; 4];
@@ -5431,7 +5430,7 @@ fn solid_inertia_diag(b: &LiveBody) -> [f64; 3] {
      * момента: он не «подгоняет форму», он ограничивает обратную величину
      * снизу так, чтобы контактный рычаг оставался устойчивым. */
     let imax = i[0].max(i[1]).max(i[2]);
-    if !(imax > 0.0) || !imax.is_finite() {
+    if imax <= 0.0 || !imax.is_finite() {
         return [0.0; 3];
     }
     let floor = 1e-3 * imax;
@@ -5510,7 +5509,7 @@ fn validate_scene(sc: &crate::snapshot::Scene) -> Result<Vec<usize>, String> {
         if b.tets.is_empty() {
             return Err(format!("снимок: у тела id={} нет тетов", b.id));
         }
-        if !(b.mass > 0.0) || !b.mass.is_finite() {
+        if b.mass <= 0.0 || !b.mass.is_finite() {
             return Err(format!("снимок: у тела id={} масса {}", b.id, b.mass));
         }
         if !b.pos.iter().all(|v| v.is_finite())

@@ -12,6 +12,7 @@
 //!   1. `$VF_PHYSICS_CONF` / `$VF_SCENE_CONF` (путь целиком);
 //!   2. `./physics.conf` / `./scene.conf` (личный оверрайд рядом с запуском);
 //!   3. `$XDG_CONFIG_HOME/voxelforge/physics.conf` (или `~/.config/voxelforge/…`).
+//!
 //! Нет файла — встроенные значения, БЕЗ ошибки: движок работает как раньше.
 //!
 //! Формат — без serde (в крейте нет зависимостей): `ключ = значение`, `#` до
@@ -24,7 +25,7 @@
 //! Это РАСКЛАДКА памяти: их смена ломает буферы, снимки и шейдеры, поэтому
 //! они остаются константами в `sim.rs` и `live.rs`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Встроенные дефолты — ОДНИ на весь крейт. `live::DENSITY` и прочие
@@ -395,7 +396,7 @@ fn parse_file(path: &PathBuf) -> Option<Vec<(String, String, usize)>> {
 }
 
 /// Строка → число; ошибка печатается с именем файла и строкой.
-fn num<T: std::str::FromStr>(path: &PathBuf, ln: usize, key: &str, v: &str) -> Option<T> {
+fn num<T: std::str::FromStr>(path: &Path, ln: usize, key: &str, v: &str) -> Option<T> {
     match v.trim().parse::<T>() {
         Ok(x) => Some(x),
         Err(_) => {
@@ -408,7 +409,7 @@ fn num<T: std::str::FromStr>(path: &PathBuf, ln: usize, key: &str, v: &str) -> O
     }
 }
 
-fn vec3(path: &PathBuf, ln: usize, key: &str, v: &str) -> Option<[f64; 3]> {
+fn vec3(path: &Path, ln: usize, key: &str, v: &str) -> Option<[f64; 3]> {
     let parts: Vec<&str> = v.split(',').map(|s| s.trim()).collect();
     if parts.len() != 3 {
         eprintln!(
@@ -525,7 +526,7 @@ fn apply_physics(path: &PathBuf, p: &mut Physics) -> (Option<PathBuf>, usize) {
     }
     /* Отрицательный порог сна — не «сразу спать», а дефолт: иначе мир
      * засыпает на первом такте и это выглядит как «физика встала». */
-    if !(p.sleep_time > 0.0) {
+    if p.sleep_time.is_nan() || p.sleep_time <= 0.0 {
         p.sleep_time = def.sleep_time;
     }
     (Some(path.clone()), n)

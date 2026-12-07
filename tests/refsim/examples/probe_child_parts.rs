@@ -62,7 +62,7 @@ fn ring_and_core() -> Vec<Node> {
 fn tet_clusters(tets: &[Tet]) -> Vec<usize> {
     let mut face_owner: HashMap<[Node; 3], usize> = HashMap::new();
     let mut parent: Vec<usize> = (0..tets.len()).collect();
-    fn root(p: &mut Vec<usize>, mut i: usize) -> usize {
+    fn root(p: &mut [usize], mut i: usize) -> usize {
         while p[i] != i {
             p[i] = p[p[i]];
             i = p[i];

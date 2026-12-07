@@ -116,8 +116,8 @@ fn main() {
     if path.exists() {
         let raw = std::fs::read(&path).unwrap();
         let mut m = Vec::with_capacity(raw.len() / 4);
-        for c in raw.chunks_exact(4) {
-            m.push(f32::from_le_bytes(c.try_into().unwrap()));
+        for c in raw.as_chunks::<4>().0 {
+            m.push(f32::from_le_bytes(*c));
         }
         let k = (m.len() / 36).min(snap.len());
         for i in 0..k {

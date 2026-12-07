@@ -240,7 +240,7 @@ pub fn probe_set(
         for y in (0..ny).step_by(stride) {
             for x in (0..nx).step_by(stride) {
                 let v = f.val[(z * ny + y) * nx + x];
-                if !(v < 0.0) {
+                if v.is_nan() || v >= 0.0 {
                     continue;
                 }
                 neg += 1;

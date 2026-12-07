@@ -93,17 +93,6 @@ fn lowest_y(b: &voxelforge_world::live::LiveBody, pos: [f64; 3], q: [f64; 4]) ->
     pos[1]
 }
 
-fn lowest_node(b: &voxelforge_world::live::LiveBody, pos: [f64; 3], q: [f64; 4]) -> f64 {
-    let mut ymin = f64::MAX;
-    for t in b.local_tets() {
-        for v in t {
-            let w = rot(q, [v[0] as f64, v[1] as f64, v[2] as f64]);
-            ymin = ymin.min(pos[1] + w[1]);
-        }
-    }
-    ymin
-}
-
 fn patch_geom(b: &voxelforge_world::live::LiveBody, pos: [f64; 3], q: [f64; 4]) -> (f64, f64, f64) {
     /* Узлы тетов в мире; опора — те, что в пределах 2 мм от низа. */
     let mut pts: Vec<[f64; 3]> = Vec::new();

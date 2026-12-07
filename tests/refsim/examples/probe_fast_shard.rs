@@ -39,14 +39,10 @@ struct Solid {
     h: [f32; 3],
     /// Толщина занятых узлов по каждой оси, в узлах (минимум — «толщина» скола).
     thick: [usize; 3],
-    min_thick: usize,
     step: f32,
     dims: [usize; 3],
     nodes: usize,
     neg: usize,
-    /// Центр габарита поля в мире (у скола он может быть вне материала).
-    box_c: [f32; 3],
-    box_h: [f32; 3],
     /// Точка ПРИЦЕЛИВАНИЯ — центр самой населённой колонки узлов вдоль x.
     /// Центр габарита занятых узлов у невыпуклого скола лежит в пустоте, и шар,
     /// пущенный туда, честно пролетает МИМО материала: это не туннелирование.
@@ -133,29 +129,14 @@ fn solid(b: &LiveBody) -> Option<Solid> {
         h[k] = 0.5 * (chi[k] - clo[k]);
         thick[k] = (hi[k] - lo[k] + 1) as usize;
     }
-    /* Габарит БЛОКА поля (для сверки: куда целились и где материал). */
-    let bh = [
-        (nx as f32 - 1.0) * f.step * 0.5,
-        (ny as f32 - 1.0) * f.step * 0.5,
-        (nz as f32 - 1.0) * f.step * 0.5,
-    ];
-    let bl = [
-        b.sdf_shift[0] + (nx as f32 - 1.0) * f.step * 0.5,
-        b.sdf_shift[1] + (ny as f32 - 1.0) * f.step * 0.5,
-        b.sdf_shift[2] + (nz as f32 - 1.0) * f.step * 0.5,
-    ];
-    let bw = quat_rot(q, bl);
     Some(Solid {
         c,
         h,
         thick,
-        min_thick: *thick.iter().min().unwrap(),
         step: f.step,
         dims: [nx, ny, nz],
         nodes: nx * ny * nz,
         neg,
-        box_c: [bw[0] + pos[0], bw[1] + pos[1], bw[2] + pos[2]],
-        box_h: bh,
         aim,
         aim_f,
         x_lo: cmin + pos[0],

@@ -69,10 +69,10 @@ pub(crate) const P_CONVEX: usize = 36;
 /// Широкий проход SDF по ПАРАМ ЧАСТЕЙ (`sdf_pairs_parts.comp`): отсев по
 /// габаритам частей вместо габаритов тел. VF_CONTACT_PARTS=0 — по телам.
 pub(crate) const P_SDFPAIRSP: usize = 37;
-/// Команда ИНДИРЕКТНОГО диспатча контактов (`sdf_contact_cmd.comp`): пишет
-/// `VkDispatchIndirectCommand` с РЕАЛЬНЫМ числом пар из `sdf_paircnt`.
-/// VF_INDIRECT=0 — откат на прямой диспатч по n·(n−1)/2 групп.
-pub(crate) const P_SDFCMD: usize = 38;
+/* Индекса константой НЕТ намеренно: стадию `sdf_contact_cmd` (слот 38) хост
+ * не диспатчит — счётчик пар сам является VkDispatchIndirectCommand, а
+ * пайплайн грузится по ИМЕНИ. Держать номер константой = мёртвое число,
+ * уезжающее при перестановке таблицы. */
 /// Сборка indirect-команд мешей НА УСТРОЙСТВЕ (`mesh_cmd.comp`): CPU больше не
 /// обходит тела и не заливает 5 слов команды (см. `build_meshes`).
 pub(crate) const P_MESHCMD: usize = 39;

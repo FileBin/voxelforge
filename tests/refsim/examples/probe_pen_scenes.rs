@@ -377,8 +377,7 @@ fn scene_fast(sh: &std::path::Path, speeds: &[f64], ticks: usize) {
         /* Индекс снаряда — последнее живое тело. */
         let mut run = Stats::default();
         let bullet = (0..w.bodies.len())
-            .filter(|&i| w.bodies[i].alive && w.bodies[i].sdf.is_some())
-            .next_back()
+            .rfind(|&i| w.bodies[i].alive && w.bodies[i].sdf.is_some())
             .unwrap_or(0);
         let plate_x = p[0];
         let mut passed = false;

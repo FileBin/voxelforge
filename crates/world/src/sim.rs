@@ -22,15 +22,14 @@ mod reports;
 
 pub use statics::{MAX_STATIC_PRIMS, PRIM_PLANE, PRIM_BOX, SDF_KIND_PRIMS,
     StaticShape, StaticBody, StaticScene};
-pub(crate) use statics::{STATIC_PRIM_BYTES, STATIC_HDR_BYTES, STATIC_MISC_MARK, StaticPrimGpu,
-    quat_matrix, prim_rot_cpu};
+pub(crate) use statics::{STATIC_PRIM_BYTES, STATIC_HDR_BYTES, STATIC_MISC_MARK, StaticPrimGpu};
 pub use pipes::{PIPE_NAMES, MAX_POOL_TETS, pipe_uses_tex, pipe_has_hybrid};
 pub(crate) use pipes::{P_INTEGRATE, P_CLEAR, P_COUNT, P_SCAN, P_FILL, P_BROAD, P_SOLVE,
     P_SLEEP, P_POS, P_SOLVE_CONTACTS, P_SOLVE_APPLY, P_SAT, P_DEP, P_SELECT, P_TETKEY,
     P_TETSCAN, P_TETFILL, P_TETPAIRS, P_IMPACT, P_BODYAABB, P_SNAPSHOT, P_STATS, P_BODYINIT,
     P_TETBLOCKSUM, P_TETBLOCKPREF, P_TETSCANP, P_TETPAIRSFLAT, P_SDFFILL, P_SDFCONTACT,
     P_SDFPAIRS, P_PUBLISH, P_FRAMEREAD, P_COMPONENTS, P_CCD, P_SHARDFIELD, P_MESH, P_CONVEX,
-    P_SDFPAIRSP, P_SDFCMD, P_MESHCMD, P_SDFCCDP, P_TEXPROBE, P_SDFBLOCK, P_STATICCLAMP,
+    P_SDFPAIRSP, P_MESHCMD, P_SDFCCDP, P_TEXPROBE, P_SDFBLOCK, P_STATICCLAMP,
     P_NANSCAN, P_DBG_COPY, PIPE_BUFNS};
 pub use layout::{SDF_STRIDE, CCD_TRACE_W, CCD_TRACE_RECS, CCD_TRACE_WORDS, SDF_SLOTS,
     MAX_SDF_PAIRS, PC_PAIRS, PC_CELL_REQ, PC_CELL_DROP, PC_CELL_WIN, PC_CELL_DISP,
@@ -473,6 +472,9 @@ pub const MAX_BODIES: usize = MAX_BODIES_CAP;
 pub const BODY_CAP_RESERVE: usize = 32;
 /// Минимальная ёмкость: ниже 64 незачем — запас на раскол и мелочь.
 pub const BODY_CAP_MIN: usize = 64;
+/* `body_cap_for`/clamp выше требуют min <= max иначе clamp паникует —
+ * связка констант закреплена компиляцией. */
+const _: () = assert!(BODY_CAP_MIN <= MAX_BODIES_CAP);
 
 /// Ёмкость буферов на этот запуск: живые тела + запас, не ниже `BODY_CAP_MIN`
 /// и не выше `MAX_BODIES_CAP`. `VF_BODY_CAP=N` перекрывает выбор (тесты и
@@ -482,8 +484,7 @@ pub fn body_cap_for(live: usize, over: Option<usize>) -> usize {
         return c.clamp(1, MAX_BODIES_CAP);
     }
     live.saturating_add(BODY_CAP_RESERVE)
-        .max(BODY_CAP_MIN)
-        .min(MAX_BODIES_CAP)
+        .clamp(BODY_CAP_MIN, MAX_BODIES_CAP)
 }
 
 /// Ёмкость после роста: не меньше запрошенной и не меньше двойной текущей
@@ -6072,6 +6073,7 @@ impl GpuSim {
     ///   1) скан: где у осколка значение < 0 (бокс занятой области);
     ///   2) запекание в этот бокс, с шагом настолько мелким, насколько влезает
     ///      слот SDF.
+    ///
     /// Наружу (на CPU) из первого прохода уходят ШЕСТЬ ЦЕЛЫХ на осколок — сам
     /// бокс. Значения узлов CPU видит только при `read_back` (сверка и
     /// временный CPU-мешер).
@@ -7252,9 +7254,7 @@ impl GpuSim {
             false_def_um: w[SDF_HIST_FALSEDEF - SDF_HIST_BASE],
             ..Default::default()
         };
-        for b in 0..SDF_HIST_BUCKETS {
-            h.buckets[b] = w[b]; /* слова SDF_HIST_BASE..SDF_HIST_BASE+31 */
-        }
+        h.buckets.copy_from_slice(&w[..SDF_HIST_BUCKETS]);
         /* Работа пары ≈ число узлов; корзина b — это узлы в [2^b, 2^(b+1)),
          * поэтому представитель корзины — её середина ПО ЛОГАРИФМУ (1.5·2^b).
          * «90 % работы» считается по корзинам сверху вниз: ошибка оценки
@@ -11766,10 +11766,6 @@ mod pipe_table_tests {
         assert_eq!(PIPE_NAMES[P_DBG_COPY], "dbg_copy");
         assert_eq!(PIPE_NAMES[P_NANSCAN], "nan_scan");
         assert_eq!(PIPE_NAMES[P_SDFCCDP], "sdf_ccd_pairs");
-        /* Хост эту стадию БОЛЬШЕ НЕ диспатчит (счётчик пар сам является
-         * indirect-командой), но пайплайн грузится по PIPE_NAMES — ссылка и
-         * проверка держат индекс живым: слияние ветвей не сдвинет таблицу. */
-        assert_eq!(PIPE_NAMES[P_SDFCMD], "sdf_contact_cmd");
         assert_eq!(PIPE_NAMES[P_TEXPROBE], "sdf_tex_probe");
         assert_eq!(PIPE_NAMES[P_SDFBLOCK], "sdf_blockmin");
         assert_eq!(PIPE_BUFNS[P_STATICCLAMP], 5);
@@ -11783,7 +11779,7 @@ mod pipe_table_tests {
     fn nan_report_words_match_the_shader() {
         assert_eq!(NAN_REP_CLAIM, 29, "nan_scan.comp пишет захват в слово 29");
         assert_eq!(NAN_REP_COUNT, 0, "счётчик срабатываний — слово 0 (приёмка «0»)");
-        assert!(NAN_REP_WORDS > 49, "поле партнёра (40..47) влезло?");
+        const _: () = assert!(NAN_REP_WORDS > 49, "поле партнёра (40..47) влезло?");
     }
 
     /// Все шаги обоих путей такта несут ровно столько буферов, сколько ждёт

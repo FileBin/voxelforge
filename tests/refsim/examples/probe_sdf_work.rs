@@ -257,7 +257,7 @@ fn scan_work(
         let cga = qrot(qs, g(ds, [node[0] as f32, node[1] as f32, node[2] as f32]));
         let cgb = qrot(qt, g(dt, nb0));
         let opp = -(cga[0] * cgb[0] + cga[1] * cgb[1] + cga[2] * cgb[2]);
-        if !(opp > 0.0) || !opp.is_finite() {
+        if opp <= 0.0 || !opp.is_finite() {
             w.opp_bad += 1;
             lane_loads[lane] += cost;
             continue;
@@ -434,7 +434,7 @@ fn lay_grid(w: &mut Live, n: usize) {
     let side = (n as f32).cbrt().ceil().max(1.0) as usize;
     let step = 0.42f32;
     let mut seed = 0x2545F491u32;
-    let mut rnd = |s: &mut u32| -> f32 {
+    let rnd = |s: &mut u32| -> f32 {
         *s = s.wrapping_mul(1664525).wrapping_add(1013904223);
         (*s >> 8) as f32 / 16777216.0
     };
@@ -564,8 +564,8 @@ fn main() {
                 if path.exists() {
                     let raw = std::fs::read(&path).unwrap();
                     let mut m = Vec::with_capacity(raw.len() / 4);
-                    for c in raw.chunks_exact(4) {
-                        m.push(f32::from_le_bytes(c.try_into().unwrap()));
+                    for c in raw.as_chunks::<4>().0 {
+                        m.push(f32::from_le_bytes(*c));
                     }
                     let k = (m.len() / 36).min(cur.len());
                     if m.len() / 36 < cur.len() {
@@ -742,7 +742,7 @@ fn main() {
         );
         /* перекос: доля выборок самой тяжёлой пары и самой тяжёлого потока */
         rows.sort_by_key(|(_, _, k)| std::cmp::Reverse(k.loads));
-        let top = rows.iter().take(5).map(|(a, b, k)| k.loads).sum::<u64>();
+        let top = rows.iter().take(5).map(|(_, _, k)| k.loads).sum::<u64>();
         println!(
             "    перекос пар: топ-5 из {} пар дают {:.0}% выборок · худшая пара {} тыс",
             rows.len(),

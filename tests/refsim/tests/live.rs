@@ -45,22 +45,18 @@ fn rot_inv(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     [v[0] + 2.0 * c2[0], v[1] + 2.0 * c2[1], v[2] + 2.0 * c2[2]]
 }
 
-fn rot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
-    rot_inv([q[0], -q[1], -q[2], -q[3]], v)
-}
-
 /// Полуширина поля тела вдоль +X: расстояние от центра до нуля поля (метры).
 /// Нужна, чтобы ставить синтетические пары по ПОВЕРХНОСТИ ПОЛЯ, а не по
 /// оболочке тетов — это разные поверхности с расхождением в полшага сетки.
 fn field_half_width(w: &Live, b: usize) -> f64 {
     let bb = &w.bodies[b];
     let f = bb.sdf.as_ref().expect("у тела нет поля");
-    let y = (f.dims[1] / 2);
-    let z = (f.dims[2] / 2);
+    let y = f.dims[1] / 2;
+    let z = f.dims[2] / 2;
     let row: Vec<(f32, f32)> = (0..f.dims[0])
         .map(|x| {
             let v = f.val[(z * f.dims[1] + y) * f.dims[0] + x];
-            let pos = ((f.lo[0] + x as i32) as f32 * f.step + bb.sdf_shift[0]);
+            let pos = (f.lo[0] + x as i32) as f32 * f.step + bb.sdf_shift[0];
             (pos, v)
         })
         .collect();
@@ -283,8 +279,7 @@ fn one_substep_fast_bullet_does_not_pass_through() {
     let plate_x = p[0];
     assert!(w.shoot([p[0] - 4.0, p[1] + 0.15, p[2]], [1.0, 0.0, 0.0], 60.0));
     let bullet = (0..w.bodies.len())
-        .filter(|&i| w.bodies[i].alive && w.bodies[i].sdf.is_some())
-        .next_back()
+        .rfind(|&i| w.bodies[i].alive && w.bodies[i].sdf.is_some())
         .expect("снаряд не попал в мир");
     let mut worst = 0.0f32;
     for _ in 0..8 {

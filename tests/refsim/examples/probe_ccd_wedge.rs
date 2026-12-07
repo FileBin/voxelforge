@@ -137,10 +137,6 @@ struct Row {
     v_ball: f32,
     cracks: u32,
     shards: i64,
-    n_old: u32,
-    n_new: u32,
-    cand_old: u32,
-    cand_new: u32,
 }
 
 
@@ -532,10 +528,6 @@ fn main() {
                 v_ball: vtx,
                 cracks,
                 shards,
-                n_old,
-                n_new,
-                cand_old,
-                cand_new,
             });
             w.despawn_manual(slot);
             w.despawn_manual(ti);

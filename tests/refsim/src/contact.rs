@@ -134,9 +134,7 @@ impl ContactSim {
         let k = c.axis;
 
         // Направление, в котором тела расходятся.
-        let dir = if c.a == GROUND {
-            1.0
-        } else if self.bodies[c.b].pos[k] >= self.bodies[c.a].pos[k] {
+        let dir = if c.a == GROUND || self.bodies[c.b].pos[k] >= self.bodies[c.a].pos[k] {
             1.0
         } else {
             -1.0

@@ -320,7 +320,7 @@ impl Rates {
          * суммы кадров. Тогда честнее показать среднее вместо «min > mean».
          * От двух кадров крайние уже имеют смысл. */
         let few = self.frames < 2;
-        let fps_min = if few || !(self.iv_max_ms > 0.0) {
+        let fps_min = if few || self.iv_max_ms.is_nan() || self.iv_max_ms <= 0.0 {
             fps_mean
         } else {
             1000.0 / self.iv_max_ms

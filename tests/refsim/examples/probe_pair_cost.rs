@@ -135,7 +135,7 @@ fn median(v: &mut Vec<f32>) -> f32 {
 }
 
 /// Медиана БЕЗ выбрасывания нулей (для счётчиков: 0 пар — законное число).
-fn med(v: &mut Vec<f32>) -> f32 {
+fn med(v: &mut [f32]) -> f32 {
     if v.is_empty() {
         return 0.0;
     }

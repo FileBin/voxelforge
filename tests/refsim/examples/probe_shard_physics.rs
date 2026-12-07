@@ -203,7 +203,6 @@ fn main() {
     let verbose = std::env::var("VF_VERBOSE").is_ok();
     let trace = std::env::var("VF_TRACE").is_ok();
     let field_oracle = std::env::var("VF_FIELD").is_ok();
-    let mut dumped = false;
     let dt = 1.0f32 / 20.0;
     /* Широкий проход живёт в push как `pc.prm0.x`, то есть h = dt / ПОДШАГИ, а не
      * dt: с двумя подшагами оба запаса вдвое меньше. Оракул, взявший dt, находит
@@ -431,8 +430,7 @@ fn main() {
                                     if sphere_hit { "" } else { " (сфера режет)" }
                                 ));
                             }
-                            if !sphere_hit && std::env::var("VF_CASE").as_deref() == Ok("2") && !dumped {
-                                dumped = true;
+                            if !sphere_hit && std::env::var("VF_CASE").as_deref() == Ok("2") {
                                 println!(
                                     "=== ПЕРЕКРЫТИЕ БЕЗ ПАРЫ: слоты {s} и {} · перекрытие {real_pen:.4} м ===",
                                     o.slot
@@ -461,11 +459,7 @@ fn main() {
                                 std::process::exit(0);
                             }
                         }
-                        if sphere_hit
-                            && std::env::var("VF_CASE").as_deref() == Ok("1")
-                            && !dumped
-                        {
-                            dumped = true;
+                        if sphere_hit && std::env::var("VF_CASE").as_deref() == Ok("1") {
                             println!("=== СЛУЧАЙ: слоты {s} и {} ===", o.slot);
                             println!(
                                 "  A: id {} частей {} desc lo {:?} dims {:?}x{:?}x{:?} step {:.5} shift {:?} pos {:?} vel {:?}",

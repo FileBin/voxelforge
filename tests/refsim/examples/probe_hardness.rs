@@ -133,7 +133,7 @@ fn main() {
         }
         w.gpu.wait_idle();
         let top = surface_y(&w.bodies[0], 0.0, 0.0).expect("поверхность плиты не найдена");
-        let half = if scene == "drop" { 0.14 } else { 0.14 };
+        let half = 0.14;
         let slot = if scene == "drop" {
             /* шар r=0.14 — тот же, что снаряд: путь через shoot, чтобы сцена
              * была ровно та же, что в живом мире */

@@ -117,7 +117,7 @@ fn main() {
     /* Сверка по частям: счётчики и дефект, GPU против CPU (по убыванию узлов). */
     {
         let mut gv: Vec<(usize, f32, f32)> = g.parts.iter().map(|p| (p.count, p.defect, p.frac)).collect();
-        gv.sort_by(|a, b| b.0.cmp(&a.0));
+        gv.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut cv: Vec<(usize, f32, f32)> = cpu
             .iter()
             .map(|p| {
@@ -132,7 +132,7 @@ fn main() {
                 (p.count, m.defect, m.frac)
             })
             .collect();
-        cv.sort_by(|a, b| b.0.cmp(&a.0));
+        cv.sort_by_key(|a| std::cmp::Reverse(a.0));
         println!(
             "выборка поверхности: GPU {} / CPU {}",
             g.samples,

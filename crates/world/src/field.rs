@@ -239,9 +239,7 @@ fn tet_vol(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> f32 {
 /// границе не встречается — марчинг выдаёт ноль треугольников.
 pub fn from_tets(tets: &[[Node; 4]], pad: i32) -> NodeField {
     assert!(!tets.is_empty(), "поле без тетов");
-    let (lo, dims) = match bounds_of(tets.iter().flat_map(|t| t.iter()), pad) {
-        (l, d) => (l, d),
-    };
+    let (lo, dims) = bounds_of(tets.iter().flat_map(|t| t.iter()), pad);
     let (blo, bhi) = (
         [lo[0], lo[1], lo[2]],
         [

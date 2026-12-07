@@ -433,8 +433,8 @@ fn main() {
             let (mut w, slot) = world_with(&sh, &tb, quat, place_h, sub, it, [0.9, 0.0], cols);
             let mut worst = f64::MAX;
             let (mut vy_lo, mut vf_lo) = (f64::MAX, f64::MAX);
-            let mut om_end = 0.0f64;
-            let mut last = 0.0f64;
+            let mut om_end;
+            let mut last;
             for t in 0..ticks {
                 w.step(0.05, sub, it);
                 let (pos, q, vel, ang) = pose(&mut w, slot);

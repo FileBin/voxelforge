@@ -2848,7 +2848,7 @@ mod tests {
     fn magenta_segments(d: &DbgLines) -> Vec<([f32; 3], [f32; 3])> {
         d.com_pts
             .as_chunks::<6>().0.iter()
-            .zip(d.com_cols.chunks_exact(8))
+            .zip(d.com_cols.as_chunks::<8>().0.iter())
             .filter(|(_, c)| {
                 (c[0] - COM_COLOR[0]).abs() < 1e-3
                     && (c[1] - COM_COLOR[1]).abs() < 1e-3
