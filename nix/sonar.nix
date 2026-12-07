@@ -101,6 +101,9 @@ let
       mkdir -p "$data"
       rm -rf "$inst.tmp" "$inst"
       cp -a "$home" "$inst.tmp"
+      # /nix/store файлы — 0444, owner-writable только нам: без chmod
+      # сервер не сможет положить плагин в extensions/plugins.
+      chmod -R u+w "$inst.tmp"
       mv "$inst.tmp" "$inst"
       # Устаревшие копии других сборок — долой, по гигабайту не копим.
       for old in "$data"/instance-*; do
