@@ -16,7 +16,7 @@ fn main() {
     w.refresh_poses();
     let n = w.bodies.len().min(8);
     let mut prev: Vec<[f64; 3]> = w.bodies[..n].iter().map(|b| b.pos).collect();
-    let mut flips = 0;
+    let flips = 0;
     let mut samples = 0;
     for t in 0..30 {
         for _ in 0..1 {

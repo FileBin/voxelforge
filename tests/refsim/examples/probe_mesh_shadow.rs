@@ -61,7 +61,7 @@ fn main() {
     /* В многотельной сцене ядро должно знать про ДВА активных тела, иначе
      * `pc.grid.w = 1` и шейдер выходит по `slot >= grid.w` для слота 1. */
     let mut gpu = if multi {
-        let mut g = GpuSim::new(vec![gb.clone(), gb], &sh, params);
+        let mut g = GpuSim::new(vec![gb, gb], &sh, params);
         g.set_active(2);
         g
     } else {
@@ -311,7 +311,7 @@ fn cell_of(t: &Tri, _f: &NodeField, shift: [f32; 3]) -> [i32; 3] {
     ]
 }
 
-fn key(t: &Tri) -> (([i32; 3]), ([i32; 3]), ([i32; 3])) {
+fn key(t: &Tri) -> ([i32; 3], [i32; 3], [i32; 3]) {
     let q = |p: [f32; 3]| {
         [
             (p[0] * 1000.0).round() as i32,
@@ -626,7 +626,7 @@ fn shadow(f: &NodeField, shift: [f32; 3]) -> (Vec<Tri>, Vec<TetTrace>) {
                             /* канонический порядок пары — по координатам узлов
                              * (как в исправленном шейдере и как `pack()` на CPU) */
                             let (na, nb) = (nodes[a], nodes[b]);
-                            if (na < nb) {
+                            if na < nb {
                                 ka[np] = na;
                                 kb[np] = nb;
                             } else {

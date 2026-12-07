@@ -158,9 +158,8 @@ mod tests {
                 .collect()
         }
         /* Сцена замера: 5 тел по 10 878 (как рамка+ядро) и 7 по 1 818. */
-        let shapes: Vec<Vec<[[f32; 3]; 4]>> = std::iter::repeat(tets(10_878))
-            .take(5)
-            .chain(std::iter::repeat(tets(1_818)).take(7))
+        let shapes: Vec<Vec<[[f32; 3]; 4]>> = std::iter::repeat_n(tets(10_878), 5)
+            .chain(std::iter::repeat_n(tets(1_818), 7))
             .collect();
         let demand: usize = shapes.iter().map(|b| b.len()).sum();
         let floor = 64 * POOL_TETS_PER_SLOT;

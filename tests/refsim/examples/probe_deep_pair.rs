@@ -188,11 +188,10 @@ fn sharp_shard() -> TetBody {
         if std::env::var("VF_SHARD_DUMP").is_ok() {
             eprintln!("  осколок {i}: тетов {} · габарит [{:.2},{:.2},{:.2}] · отнош {:.1}", s.tets.len(), d[0], d[1], d[2], ar);
         }
-        if mn >= 0.02 && mn <= 0.16 && mx <= 1.0 && mx > 0.5 {
-            if best.map(|(b, ..)| ar > b).unwrap_or(true) {
+        if (0.02..=0.16).contains(&mn) && mx <= 1.0 && mx > 0.5
+            && best.map(|(b, ..)| ar > b).unwrap_or(true) {
                 best = Some((ar, i, [d[0], d[1], d[2]]));
             }
-        }
     }
     let (ar, i, d) = best.expect("раскол не дал вытянутого осколка нужного размера");
     eprintln!(

@@ -45,7 +45,7 @@ fn body_from_nodes(nodes: &[Node]) -> TetBody {
     }
     let flat: Vec<[Node; 4]> = tets.iter().map(|t| t.v).collect();
     let f = field::from_occupancy_metric(&flat, 6, 3, node_step(0));
-    let mut b = TetBody {
+    let b = TetBody {
         tets,
         level_cap: 1,
         origin: [0.0; 3],

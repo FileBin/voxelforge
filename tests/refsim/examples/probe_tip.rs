@@ -250,8 +250,8 @@ fn column_low(
         match at(y) {
             None => y += 0.25 * step,
             Some(v) => {
-                if let Some((py, pv)) = prev {
-                    if pv >= 0.0 && v < 0.0 {
+                if let Some((py, pv)) = prev
+                    && pv >= 0.0 && v < 0.0 {
                         let (mut lo, mut hi) = (py, y);
                         for _ in 0..34 {
                             let m = 0.5 * (lo + hi);
@@ -262,7 +262,6 @@ fn column_low(
                         }
                         return Some(0.5 * (lo + hi));
                     }
-                }
                 prev = Some((y, v));
                 y += (v.abs().max(0.25 * step as f32)) as f64;
             }
@@ -289,11 +288,10 @@ fn surface_low(b: &LiveBody, pos: [f64; 3], q: [f64; 4], n: usize) -> Option<[f6
         for j in 0..n {
             let x = c[0] - r + 2.0 * r * (i as f64 + 0.5) / n as f64;
             let z = c[2] - r + 2.0 * r * (j as f64 + 0.5) / n as f64;
-            if let Some(y) = column_low(f, b.sdf_shift, q, pos, x, z, y0, y1) {
-                if best.map_or(true, |b2| y < b2.0) {
+            if let Some(y) = column_low(f, b.sdf_shift, q, pos, x, z, y0, y1)
+                && best.is_none_or(|b2| y < b2.0) {
                     best = Some((y, x, z));
                 }
-            }
         }
     }
     let (mut y, mut x, mut z) = best?;
@@ -304,13 +302,12 @@ fn surface_low(b: &LiveBody, pos: [f64; 3], q: [f64; 4], n: usize) -> Option<[f6
             for j in 0..5 {
                 let xx = x + (i as f64 - 2.0) * 0.5 * w;
                 let zz = z + (j as f64 - 2.0) * 0.5 * w;
-                if let Some(yy) = column_low(f, b.sdf_shift, q, pos, xx, zz, y0, y1) {
-                    if yy < y {
+                if let Some(yy) = column_low(f, b.sdf_shift, q, pos, xx, zz, y0, y1)
+                    && yy < y {
                         y = yy;
                         x = xx;
                         z = zz;
                     }
-                }
             }
         }
     }

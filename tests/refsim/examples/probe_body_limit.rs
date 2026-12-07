@@ -26,11 +26,10 @@ fn rss_mb() -> f64 {
         let _ = f.read_to_string(&mut s);
     }
     for line in s.lines() {
-        if let Some(v) = line.strip_prefix("VmHWM:") {
-            if let Some(kb) = v.trim().split_whitespace().next() {
+        if let Some(v) = line.strip_prefix("VmHWM:")
+            && let Some(kb) = v.split_whitespace().next() {
                 return kb.parse::<f64>().unwrap_or(0.0) / 1024.0;
             }
-        }
     }
     0.0
 }

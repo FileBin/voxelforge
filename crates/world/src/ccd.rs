@@ -694,7 +694,7 @@ pub fn first_contact_cost(
             let (mut mn, mut at) = (f32::MAX, 0.0f32);
             for k in 0..=16 {
                 let s = lo0 + (hi0 - lo0) * (k as f32 / 16.0);
-                if let Some((g, _, _)) = deepest(s) { if g < mn { mn = g; at = s; } }
+                if let Some((g, _, _)) = deepest(s) && g < mn { mn = g; at = s; }
             }
             eprintln!("[ccd] в интервале {lo0:.4}..{hi0:.4} минимум {mn:.4} при {at:.4}");
         }
@@ -713,7 +713,7 @@ pub fn first_contact_cost(
         }
         used += 1;
     }
-    if let (Some(t), Some(c)) = (t_bisect, cost.as_deref_mut()) {
+    if let (Some(t), Some(c)) = (t_bisect, cost) {
         c.bisect_ns += t.elapsed().as_nanos() as u64;
         c.bisect_iters += used;
     }

@@ -325,7 +325,7 @@ fn run(
     }
     let cracks0 = w.cracks;
     let alive0 = w.bodies.iter().filter(|b| b.alive).count();
-    let travel = (s.x_hi + 1.0) - from[0] as f32;
+    let travel = (s.x_hi + 1.0) - from[0];
     let nsteps = (((travel / (speed as f32 * dt)) as usize) + 6).max(8);
 
     let mut r = Row {
@@ -484,11 +484,10 @@ fn run(
         class, speed, mode, r.outcome, r.hit_steps, r.inside_steps, r.inside_no_contact,
         r.max_pen, r.dv, r.ccd, r.vx, r.x_end, r.cracks, r.split
     );
-    if let Some(k) = first_hit {
-        if !trace {
+    if let Some(k) = first_hit
+        && !trace {
             let _ = k;
         }
-    }
     rows.push(r);
     /* убрать шар из мира */
     if mode == "bullet" {

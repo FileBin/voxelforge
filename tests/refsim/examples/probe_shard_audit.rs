@@ -99,7 +99,7 @@ fn main() {
                         continue;
                     }
                     if vol_check {
-                        let mut tb = TetBody {
+                        let tb = TetBody {
                             tets: b.tets.clone(),
                             level_cap: b.level_cap,
                             origin: b.origin,

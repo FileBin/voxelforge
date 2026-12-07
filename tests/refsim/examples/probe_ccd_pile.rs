@@ -41,7 +41,7 @@ fn env_f32(name: &str, def: f32) -> f32 {
 fn box_of(b: &LiveBody) -> Option<(f32, f32, usize)> {
     let f = b.sdf.as_ref()?;
     let dm = [f.dims[0], f.dims[1], f.dims[2]];
-    if dm.iter().any(|&d| d == 0) {
+    if dm.contains(&0) {
         return None;
     }
     let h = [
@@ -298,14 +298,13 @@ fn copies_candidates(
         let exact = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         /* ошибку сетки меряем только у тел В ПОЛОСЕ кандидатов: у далёких тел
          * абсолютная разница большая и ничего не значит. */
-        if exact <= hi_i + hi_j + 0.10 {
-            if dmin[j] - exact > max_err {
+        if exact <= hi_i + hi_j + 0.10
+            && dmin[j] - exact > max_err {
                 max_err = dmin[j] - exact;
                 if std::env::var("VF_PREFDBG").is_ok() {
                     println!("      преф: тело {j} копий {copies} n {nbits} exact {exact:.4} копии {:.4} a {hi_i:.3} b {hi_j:.3}", dmin[j]);
                 }
             }
-        }
         if exact <= hi_i + hi_j + 0.05 && !hit[j] {
             misses += 1;
         }
@@ -406,7 +405,7 @@ fn main() {
             println!("снаряд не создан");
             return;
         }
-        let ball = *w.bullets.back().unwrap();
+        let _ball = *w.bullets.back().unwrap();
         w.gpu.wait_idle();
         pile = vec![ti];
         println!("одиночный осколок слот {ti} · шар {speed:.0} м/с");
@@ -510,7 +509,7 @@ fn main() {
         max_x = max_x.max(xa);
         tot_res += ev_ball.len();
         tot_hit = tot_hit.max(hit);
-        if first.is_none() && ev_ball.len() > 0 {
+        if first.is_none() && !ev_ball.is_empty() {
             first = Some((t, xa, g2[ball].vel_m[0]));
         }
         if trace || !ev_ball.is_empty() || hit > 0 {

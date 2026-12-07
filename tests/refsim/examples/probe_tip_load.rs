@@ -74,8 +74,8 @@ fn lowest_y(b: &voxelforge_world::live::LiveBody, pos: [f64; 3], q: [f64; 4]) ->
     let ds = (0.25 * f.step as f64).max(2e-4);
     while t <= span {
         let cur = at(t);
-        if let (Some(a), Some(b2)) = (prev, cur) {
-            if a < 0.0 && b2 >= 0.0 {
+        if let (Some(a), Some(b2)) = (prev, cur)
+            && a < 0.0 && b2 >= 0.0 {
                 let (mut lo, mut hi) = (prev_t, t);
                 for _ in 0..40 {
                     let m = 0.5 * (lo + hi);
@@ -86,7 +86,6 @@ fn lowest_y(b: &voxelforge_world::live::LiveBody, pos: [f64; 3], q: [f64; 4]) ->
                 }
                 return pos[1] - 0.5 * (lo + hi);
             }
-        }
         prev = cur;
         prev_t = t;
         t += ds;
@@ -258,7 +257,7 @@ fn main() {
              *   off > Rf  ⇔  ЦМ ВНЕ пятна  ⇔  room = 0 (паре нечем
              *   сопротивляться крену, тело обязано опрокинуться). */
             let (rf, off, room) = patch_geom(&w.bodies[slot], posw, q);
-            if verbose && (sub_i <= 24 || sub_i % 10 == 0 || th > 20.0 && sub_i % 2 == 0) {
+            if verbose && (sub_i <= 24 || sub_i.is_multiple_of(10) || th > 20.0 && sub_i.is_multiple_of(2)) {
                 println!(
                     "  п{:4} т{:4} · θ {:6.2}° · y {:.4} · |v| {:.4} · ωx {:+7.3} · Rf {:.4} · \
                      off {:.4} · room {:.4} · {}",

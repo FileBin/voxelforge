@@ -37,7 +37,13 @@
 //! Сверка CPU↔GPU (`probe_convex_set`, `probe_convex`) обязана брать второй.
 
 use crate::field::NodeField;
-use crate::parts::{self, Bounds, DEFAULT_ERODE};
+use crate::parts::{self, Bounds};
+/* `DEFAULT_ERODE` нужен только тестам ниже — clippy в обычной сборке считает
+ * импорт неиспользуемым и сносит его (из-за этого тесты перестали
+ * компилироваться). Держим под `cfg(test)`, чтобы и линтер был доволен,
+ * и тесты собирались. */
+#[cfg(test)]
+use crate::parts::DEFAULT_ERODE;
 use std::sync::Arc;
 
 /// Потолок числа частей: защита от взрыва на шумной поверхности. Совпадает с
@@ -244,7 +250,7 @@ pub fn sample_len(f: &NodeField) -> usize {
         let x = i % nx;
         let y = (i / nx) % ny;
         let z = i / (nx * ny);
-        if (x / stride + 3 * (y / stride) + 7 * (z / stride)) % 32 != 0 {
+        if !(x / stride + 3 * (y / stride) + 7 * (z / stride)).is_multiple_of(32) {
             continue;
         }
         n += 1;
@@ -451,7 +457,7 @@ pub fn measure_abs(f: &NodeField, part: &[u32], k: usize, abs_steps: f32) -> Vec
          * поверхностный узел шага выборки. */
         let (lx, ly, lz) = local_xyz(f, i);
         let cell = lx as usize / stride + 3 * (ly as usize / stride) + 7 * (lz as usize / stride);
-        if cell % 32 != 0 {
+        if !cell.is_multiple_of(32) {
             continue;
         }
         list.push(i);
@@ -1106,9 +1112,8 @@ mod debug_probe {
         let mut bad = 0;
         let mut total = 0;
         for i in (0..n0).step_by(stride) {
-            if f.val[i] < 0.0 || f.val[i] > SURFACE_BAND {
-                if f.val[i].abs() > SURFACE_BAND { continue; }
-            }
+            if (f.val[i] < 0.0 || f.val[i] > SURFACE_BAND)
+                && f.val[i].abs() > SURFACE_BAND { continue; }
             let nx = f.dims[0];
             let x = f.lo[0] + (i % nx) as i32;
             let y = f.lo[1] + ((i / nx) % f.dims[1]) as i32;

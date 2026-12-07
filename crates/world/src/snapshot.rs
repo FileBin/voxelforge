@@ -642,7 +642,7 @@ fn body_from_json(b: &Json) -> Result<BodyRec, String> {
         Some(f) => {
             let lo = f.i32x3_of("lo")?;
             let dims = f.usize_arr_of("dims")?;
-            if dims.len() != 3 || dims.iter().any(|&d| d == 0) {
+            if dims.len() != 3 || dims.contains(&0) {
                 return Err(format!("{}: sdf.dims должен быть три положительных числа", where_()));
             }
             let n = dims[0] * dims[1] * dims[2];
@@ -657,7 +657,7 @@ fn body_from_json(b: &Json) -> Result<BodyRec, String> {
                 ));
             }
             let val = raw
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
             Some(FieldRec {
@@ -1091,11 +1091,10 @@ impl<'a> Parser<'a> {
         if txt.is_empty() || txt == "-" {
             return Err(format!("пустое число на байте {start}"));
         }
-        if !is_float {
-            if let Ok(i) = txt.parse::<i64>() {
+        if !is_float
+            && let Ok(i) = txt.parse::<i64>() {
                 return Ok(Json::Int(i));
             }
-        }
         let x: f64 = txt.parse().map_err(|_| format!("плохое число \"{txt}\""))?;
         if !x.is_finite() {
             return Err(format!("число {txt} не конечно"));
@@ -1134,7 +1133,7 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
         }
     };
     let bytes = s.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err("длина не кратна 4".into());
     }
     for q in bytes.chunks(4) {
@@ -1171,11 +1170,10 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 /// → `~/.local/share/voxelforge/snapshots`. Один и тот же у снимка по F5 и по
 /// `VF_SNAPSHOT_AT`: пользователю не нужно помнить два места.
 pub fn snapshot_dir() -> std::path::PathBuf {
-    if let Ok(d) = std::env::var("VF_SNAPSHOT_DIR") {
-        if !d.is_empty() {
+    if let Ok(d) = std::env::var("VF_SNAPSHOT_DIR")
+        && !d.is_empty() {
             return std::path::PathBuf::from(d);
         }
-    }
     let base = match std::env::var("XDG_DATA_HOME") {
         Ok(d) if !d.is_empty() => std::path::PathBuf::from(d),
         _ => match std::env::var("HOME") {

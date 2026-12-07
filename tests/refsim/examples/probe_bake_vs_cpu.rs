@@ -55,7 +55,7 @@ fn main() {
         let tet_tets: f32 = bakes[k].tets.iter().map(Tet::volume).sum();
         let g = match v {
             Ok(b) => {
-                let mut tb = TetBody {
+                let tb = TetBody {
                     tets: bakes[k].tets.clone(),
                     level_cap: 3,
                     origin: plate.origin,

@@ -91,13 +91,13 @@ fn confine(w: &mut Live) -> usize {
             if b.pos[k] > lim {
                 b.pos[k] = lim;
                 if b.vel[k] > 0.0 {
-                    b.vel[k] = -0.25 * b.vel[k];
+                    b.vel[k] *= -0.25;
                 }
                 touched = true;
             } else if b.pos[k] < -lim {
                 b.pos[k] = -lim;
                 if b.vel[k] < 0.0 {
-                    b.vel[k] = -0.25 * b.vel[k];
+                    b.vel[k] *= -0.25;
                 }
                 touched = true;
             }

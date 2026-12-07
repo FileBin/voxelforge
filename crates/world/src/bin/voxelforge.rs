@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use voxelforge_world::bcc::BASE;
 use voxelforge_world::collide;
-use voxelforge_world::tet::{split_surfaces, Lcg, TetBody};
+use voxelforge_world::tet::{Lcg, TetBody};
 use voxelforge_world::sim::{find_shaders, GpuBody, GpuSim, Params};
 use voxelforge_world::types::Body;
 use voxelforge_world::vfw::{self, BodyFrame, Shape};
@@ -174,7 +174,7 @@ fn main() {
         // скорость снаряда, а энергия удара — это скорость ДО столкновения
         let snap0 = snap.clone();
         // контакты по тетраэдрам живых тел
-        let mut positions: Vec<[f32; 3]> = snap
+        let positions: Vec<[f32; 3]> = snap
             .iter()
             .map(|b| [b.pos_r[0], b.pos_r[1], b.pos_r[2]])
             .collect();
@@ -204,7 +204,7 @@ fn main() {
             }
             // Удар фиксируем ЗДЕСЬ: к началу следующего кадра солвер уже
             // растащит тела, и контакт снаряд–плита исчезнет из списка.
-            if std::env::var("VF_DEBUG").is_ok() && f >= 3 && f <= 5 {
+            if std::env::var("VF_DEBUG").is_ok() && (3..=5).contains(&f) {
                 println!(
                     "    кадр {f}: снаряд x={:.2} контактов {} ({:?})",
                     snap[ball_slot].pos_r[0],
@@ -280,7 +280,7 @@ fn main() {
             }
             // Удар фиксируем ЗДЕСЬ: к началу следующего кадра солвер уже
             // растащит тела, и контакт снаряд–плита исчезнет из списка.
-            if std::env::var("VF_DEBUG").is_ok() && f >= 3 && f <= 5 {
+            if std::env::var("VF_DEBUG").is_ok() && (3..=5).contains(&f) {
                 println!(
                     "    кадр {f}: снаряд x={:.2} контактов {} ({:?})",
                     snap[ball_slot].pos_r[0],

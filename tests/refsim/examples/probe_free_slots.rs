@@ -104,15 +104,14 @@ fn main() {
             }
             w.step(1.0 / 20.0, 10, 18);
             // ручной деспавн: раз в 7 тактов убираем самое старое тело-осколок
-            if step % 7 == 3 {
-                if let Some(sl) = (0..w.bodies.len())
+            if step % 7 == 3
+                && let Some(sl) = (0..w.bodies.len())
                     .find(|&i| w.bodies[i].alive && w.bodies[i].kind == Kind::Shard)
                 {
                     w.despawn_manual(sl);
                     // повторный деспавн того же слота не должен ничего ломать
                     w.despawn_manual(sl);
                 }
-            }
             peak_free = peak_free.max(w.free_slots());
             peak_alive = peak_alive.max(w.alive_count());
             if !check(&w, "A/такт", step) {

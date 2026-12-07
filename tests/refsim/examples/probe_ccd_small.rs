@@ -135,12 +135,11 @@ fn sync_mirror(w: &mut Live) {
 /// порог CCD берёт vmax из статистики устройства (прошлый такт). Публичный путь
 /// один — выстрел, который пересчитывает vmax; снаряд тут же убираем.
 fn poke_vmax(w: &mut Live) {
-    if w.shoot([7.0, 9.0, -7.0], [1.0, 0.0, 0.0], 0.01) {
-        if let Some(slot) = w.bullets.back().copied() {
+    if w.shoot([7.0, 9.0, -7.0], [1.0, 0.0, 0.0], 0.01)
+        && let Some(slot) = w.bullets.back().copied() {
             hide(w, slot);
             w.bullets.pop_back();
         }
-    }
     w.gpu.write_bodies(&w.mirror);
 }
 
@@ -151,7 +150,7 @@ fn poke_vmax(w: &mut Live) {
 fn build_shards(w: &mut Live) -> Vec<usize> {
     sync_mirror(w);
     let p = w.bodies[0].pos;
-    let _ = w.split(0, [p[0] as f32 + 0.2, p[1] as f32 + 0.3, p[2] as f32], 9000.0, 6);
+    w.split(0, [p[0] as f32 + 0.2, p[1] as f32 + 0.3, p[2] as f32], 9000.0, 6);
     sync_mirror(w);
     /* Ещё три поколения: каждый шаг — три самых крупных куска на 4 части.
      * Так доходим до осколков в 15–25 см с полем в 10–20 узлов по оси. */
@@ -162,7 +161,7 @@ fn build_shards(w: &mut Live) -> Vec<usize> {
         big.sort_by_key(|&i| std::cmp::Reverse(w.bodies[i].tets.len()));
         for &bi in big.iter().take(3) {
             let p = w.bodies[bi].pos;
-            let _ = w.split(bi, [p[0] as f32 + 0.05, p[1] as f32 + 0.05, p[2] as f32], 4000.0, 4);
+            w.split(bi, [p[0] as f32 + 0.05, p[1] as f32 + 0.05, p[2] as f32], 4000.0, 4);
             sync_mirror(w);
         }
     }

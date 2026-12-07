@@ -125,7 +125,7 @@ fn mass_centroid(b: &LiveBody, _n: usize) -> Option<([f64; 3], f64)> {
 fn mass_centroid_field(b: &LiveBody, n: usize) -> Option<([f64; 3], f64)> {
     let f = b.sdf.as_ref()?;
     let (lo, hi) = field_box(f, b.sdf_shift);
-    let (c, dv, mut s, mut vol) = (
+    let (c, _dv, mut s, mut vol) = (
         [(hi[0] - lo[0]) / n as f64, (hi[1] - lo[1]) / n as f64, (hi[2] - lo[2]) / n as f64],
         [0.0f64; 3],
         [0.0f64; 3],
@@ -141,12 +141,11 @@ fn mass_centroid_field(b: &LiveBody, n: usize) -> Option<([f64; 3], f64)> {
                     lo[1] + (j as f64 + 0.5) * c[1],
                     lo[2] + (k as f64 + 0.5) * c[2],
                 ];
-                if let Some(v) = field_local(f, b.sdf_shift, p) {
-                    if v < 0.0 {
+                if let Some(v) = field_local(f, b.sdf_shift, p)
+                    && v < 0.0 {
                         s = [s[0] + p[0] * dv, s[1] + p[1] * dv, s[2] + p[2] * dv];
                         vol += dv;
                     }
-                }
             }
         }
     }
@@ -213,7 +212,7 @@ fn axis_of(q0: [f64; 4], q1: [f64; 4], pos0: [f64; 3], pos1: [f64; 3]) -> Option
     /* t = pos1 − R·pos0; но неподвижную точку ищем как c = pos0 + uα + vβ,
      * чтобы числа были локальными: A·c = t ⇒ A(uα + vβ) = t − A·pos0. */
     let a0 = sub3(pos0, rv(pos0)); /* A·pos0 */
-    let rhs = sub3(sub3(sub3(pos1, rv(pos0)), pos0), [0.0; 3]);
+    let _rhs = sub3(sub3(sub3(pos1, rv(pos0)), pos0), [0.0; 3]);
     /* rhs = t − pos0 + ... аккуратнее: A·c = t, c = pos0 + x ⇒ A·x = t − A·pos0 */
     let apos0 = sub3(pos0, rv(pos0));
     let _ = (a0,);
@@ -299,14 +298,13 @@ fn main() {
                         blo[1] + (bhi[1] - blo[1]) * (j as f64 + 0.5) / n as f64,
                         blo[2] + (bhi[2] - blo[2]) * (k as f64 + 0.5) / n as f64,
                     ];
-                    if let Some(v) = field_local(fs, w.bodies[slot].sdf_shift, p) {
-                        if v < 0.0 {
+                    if let Some(v) = field_local(fs, w.bodies[slot].sdf_shift, p)
+                        && v < 0.0 {
                             for a in 0..3 {
                                 ilo[a] = ilo[a].min(p[a]);
                                 ihi[a] = ihi[a].max(p[a]);
                             }
                         }
-                    }
                 }
             }
         }

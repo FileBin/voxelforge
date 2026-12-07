@@ -371,7 +371,7 @@ fn bfs(dist: &mut [f32], queue: &mut std::collections::VecDeque<usize>, dims: [u
         let y = (i / nx) % ny;
         let z = i / (nx * ny);
         let d = dist[i] + 1.0;
-        let mut push = |j: usize, dist: &mut [f32], queue: &mut std::collections::VecDeque<usize>| {
+        let push = |j: usize, dist: &mut [f32], queue: &mut std::collections::VecDeque<usize>| {
             if dist[j] > d {
                 dist[j] = d;
                 queue.push_back(j);
@@ -395,65 +395,6 @@ fn bfs(dist: &mut [f32], queue: &mut std::collections::VecDeque<usize>, dims: [u
         if z > 0 {
             push(i - nx * ny, dist, queue);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Куб из узлов 0..=4: внутри минус, снаружи плюс, переход через ноль есть.
-    #[test]
-    fn cube_field_is_signed() {
-        let mut occ = Vec::new();
-        for z in 0..5 {
-            for y in 0..5 {
-                for x in 0..5 {
-                    occ.push((x, y, z));
-                }
-            }
-        }
-        let f = from_occupied(occ.into_iter(), 2);
-        assert!(f.at([2, 2, 2]) < 0.0, "центр обязан быть внутри");
-        assert!(f.at([-1, 2, 2]) > 0.0, "снаружи обязан быть плюс");
-        assert!(f.min_abs() <= 0.51, "нет перехода через ноль: {}", f.min_abs());
-    }
-
-    /// Шар: расстояние растёт от центра к краю — проверяем знак на радиусе.
-    #[test]
-    fn ball_field_grows_outward() {
-        let mut occ = Vec::new();
-        let r = 4i32;
-        for z in -r..=r {
-            for y in -r..=r {
-                for x in -r..=r {
-                    if x * x + y * y + z * z <= r * r {
-                        occ.push((x, y, z));
-                    }
-                }
-            }
-        }
-        let f = from_occupied(occ.into_iter(), 2);
-        let c = f.at([0, 0, 0]);
-        let mid = f.at([2, 0, 0]);
-        let out = f.at([r + 1, 0, 0]);
-        assert!(c < mid, "в центре должно быть глубже: {c} vs {mid}");
-        assert!(mid < 0.0 && out > 0.0, "знак сломан: {mid}, {out}");
-    }
-
-    /// Поле по объёму тетов: у куба из двух тетов переход через ноль есть даже
-    /// тогда, когда узлы-вершины не образуют сплошной сетки.
-    #[test]
-    fn field_from_tet_volume_has_zero_crossing() {
-        /* Два больших тета по противоположным углам: у них есть узлы строго
-         * внутри (на тонких сколах таких узлов нет, и тест был бы пустым). */
-        let tets = [
-            [(0, 0, 0), (4, 0, 0), (0, 4, 0), (0, 0, 4)],
-            [(4, 4, 4), (0, 4, 4), (4, 0, 4), (4, 4, 0)],
-        ];
-        let f = from_tets(&tets, 3);
-        assert!(f.min_abs() <= 0.51, "нет перехода через ноль: {}", f.min_abs());
-        assert!(f.val.iter().any(|v| *v < 0.0), "нет внутренности поля");
     }
 }
 
@@ -874,4 +815,63 @@ pub fn expand(f: &NodeField, layers: i32) -> NodeField {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Куб из узлов 0..=4: внутри минус, снаружи плюс, переход через ноль есть.
+    #[test]
+    fn cube_field_is_signed() {
+        let mut occ = Vec::new();
+        for z in 0..5 {
+            for y in 0..5 {
+                for x in 0..5 {
+                    occ.push((x, y, z));
+                }
+            }
+        }
+        let f = from_occupied(occ.into_iter(), 2);
+        assert!(f.at([2, 2, 2]) < 0.0, "центр обязан быть внутри");
+        assert!(f.at([-1, 2, 2]) > 0.0, "снаружи обязан быть плюс");
+        assert!(f.min_abs() <= 0.51, "нет перехода через ноль: {}", f.min_abs());
+    }
+
+    /// Шар: расстояние растёт от центра к краю — проверяем знак на радиусе.
+    #[test]
+    fn ball_field_grows_outward() {
+        let mut occ = Vec::new();
+        let r = 4i32;
+        for z in -r..=r {
+            for y in -r..=r {
+                for x in -r..=r {
+                    if x * x + y * y + z * z <= r * r {
+                        occ.push((x, y, z));
+                    }
+                }
+            }
+        }
+        let f = from_occupied(occ.into_iter(), 2);
+        let c = f.at([0, 0, 0]);
+        let mid = f.at([2, 0, 0]);
+        let out = f.at([r + 1, 0, 0]);
+        assert!(c < mid, "в центре должно быть глубже: {c} vs {mid}");
+        assert!(mid < 0.0 && out > 0.0, "знак сломан: {mid}, {out}");
+    }
+
+    /// Поле по объёму тетов: у куба из двух тетов переход через ноль есть даже
+    /// тогда, когда узлы-вершины не образуют сплошной сетки.
+    #[test]
+    fn field_from_tet_volume_has_zero_crossing() {
+        /* Два больших тета по противоположным углам: у них есть узлы строго
+         * внутри (на тонких сколах таких узлов нет, и тест был бы пустым). */
+        let tets = [
+            [(0, 0, 0), (4, 0, 0), (0, 4, 0), (0, 0, 4)],
+            [(4, 4, 4), (0, 4, 4), (4, 0, 4), (4, 4, 0)],
+        ];
+        let f = from_tets(&tets, 3);
+        assert!(f.min_abs() <= 0.51, "нет перехода через ноль: {}", f.min_abs());
+        assert!(f.val.iter().any(|v| *v < 0.0), "нет внутренности поля");
+    }
 }

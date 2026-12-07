@@ -45,7 +45,7 @@ fn main() {
     /* --- сцена: плита как в живом мире ----------------------------------- */
     let plate = TetBody::cube([0.0, 0.0, 0.0], 8, 1);
     let pf = plate.sdf().clone();
-    let pc = plate.world_centroid();
+    let _pc = plate.world_centroid();
     println!(
         "плита: поле lo {:?} dims {:?} step {:.5} · узлов {} · тетов {}",
         pf.lo,
@@ -200,11 +200,10 @@ fn shader_tet_table(dir: &std::path::Path) -> Vec<[i32; 4]> {
         }
         let mut vals = Vec::new();
         for tok in line.split_whitespace() {
-            if let Some(rest) = tok.strip_prefix("%int_") {
-                if let Ok(v) = rest.parse::<i32>() {
+            if let Some(rest) = tok.strip_prefix("%int_")
+                && let Ok(v) = rest.parse::<i32>() {
                     vals.push(v);
                 }
-            }
         }
         if vals.len() == 48 {
             return vals.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();

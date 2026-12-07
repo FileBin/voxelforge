@@ -177,12 +177,12 @@ fn confine(w: &mut Live) {
             if b.pos[k] > lim {
                 b.pos[k] = lim;
                 if b.vel[k] > 0.0 {
-                    b.vel[k] = -0.25 * b.vel[k];
+                    b.vel[k] *= -0.25;
                 }
             } else if b.pos[k] < -lim {
                 b.pos[k] = -lim;
                 if b.vel[k] < 0.0 {
-                    b.vel[k] = -0.25 * b.vel[k];
+                    b.vel[k] *= -0.25;
                 }
             }
         }
@@ -227,7 +227,7 @@ fn fill(w: &mut Live, target: usize) {
 fn scene_plate(sh: &std::path::Path, ticks: usize) {
     let mut w = Live::new(sh);
     let ball = voxelforge_world::tet::TetBody::ball([0.0, 0.0, 0.0], 0.14, 0);
-    let top = w.bodies[0].pos[1] as f64 + 0.6;
+    let top = w.bodies[0].pos[1] + 0.6;
     let slot = w.spawn_tet(&ball, [0.0, top, 0.0], [0.0, -4.0, 0.0], Kind::Target);
     let pb = &w.bodies[0];
     let pf = pb.sdf.as_ref().unwrap();

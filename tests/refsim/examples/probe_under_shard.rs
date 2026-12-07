@@ -171,7 +171,7 @@ fn scene_roll(sh: &std::path::Path, speed: f64, ticks: usize, sub: u32, dt: f32)
     };
     /* Спин ставим В БУФЕР ТЕЛ: у spawn_tet угловой скорости нет. */
     if spin {
-        let mut all = w.gpu.read_bodies();
+        let all = w.gpu.read_bodies();
         let mut g = all[slot];
         g.ang_i = [0.0, 0.0, -(speed / R) as f32, g.ang_i[3]];
         w.gpu.write_slots(&[(slot, g)]);

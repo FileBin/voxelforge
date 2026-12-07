@@ -216,7 +216,7 @@ pub fn pack(
     }
     out.accepted_tets = cursor;
     out.dropped_slots = (shapes.len() - slots) as u32;
-    while out.work.len() % wg as usize != 0 {
+    while !out.work.len().is_multiple_of(wg as usize) {
         out.work.push(tail);
     }
     debug_assert!(out.check(pool_tets).is_ok(), "{:?}", out.check(pool_tets));

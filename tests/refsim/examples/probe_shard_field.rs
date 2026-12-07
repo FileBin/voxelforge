@@ -87,8 +87,8 @@ fn main() {
                         ];
                         parent.sample(pnf) * (pstep / b.step)
                     } else {
-                        let far = parent.dims.iter().copied().max().unwrap() as f32 * 2.0;
-                        far
+                        
+                        parent.dims.iter().copied().max().unwrap() as f32 * 2.0
                     };
                     let pm = [p[0] * b.step, p[1] * b.step, p[2] * b.step];
                     let mut plane = f32::NEG_INFINITY;
@@ -109,7 +109,7 @@ fn main() {
             origin: plate.origin,
             sdf: Default::default(),
         };
-        let mut tb = tb;
+        let tb = tb;
         let _ = tb.sdf.set(voxelforge_world::field::NodeField {
             lo: b.lo,
             dims: b.dims,
@@ -163,7 +163,7 @@ fn main() {
         .enumerate()
         .map(|(k, v)| {
             let b = &bakes[k];
-            let mut tb = TetBody { tets: b.tets.clone(), level_cap: 3, origin: plate.origin, sdf: Default::default() };
+            let tb = TetBody { tets: b.tets.clone(), level_cap: 3, origin: plate.origin, sdf: Default::default() };
             let _ = tb.sdf.set(voxelforge_world::field::NodeField { lo: v.lo, dims: v.dims, val: v.vals.clone(), step: v.step });
             mesh_volume(&tb.surface())
         })

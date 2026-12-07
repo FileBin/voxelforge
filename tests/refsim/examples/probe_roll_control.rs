@@ -40,7 +40,7 @@ fn run(name: &str, local: Vec<[[f32; 3]; 4]>, mut b: Body, sh: &std::path::Path,
         hi: [8.0, 10.0, 8.0],
         ..Params::default()
     };
-    let mut gpu = GpuSim::new(vec![gb], &sh, params);
+    let mut gpu = GpuSim::new(vec![gb], sh, params);
     let tets = vec![local];
     let (mut travelled, mut turned, mut with_contacts, mut pen_sum) = (0.0f32, 0.0f32, 0usize, 0.0f32);
     let mut prev_x = 0.0f32;

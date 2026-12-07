@@ -96,7 +96,7 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// Опора тела вдоль мирового направления ОТ ЕГО ЦЕНТРА, метры.
 ///
 /// `None` — ни у одной части нет вершин: опора не считается (шли сферой).
-pub fn body_support(geo: &BodyGeo, pos: [f32; 3], quat: [f32; 4], u: [f32; 3]) -> Option<f32> {
+pub fn body_support(geo: &BodyGeo, _pos: [f32; 3], quat: [f32; 4], u: [f32; 3]) -> Option<f32> {
     let un = qinv_rot(quat, u);
     let mut best: Option<f32> = None;
     for p in geo.parts {

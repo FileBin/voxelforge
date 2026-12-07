@@ -380,7 +380,7 @@ pub struct LiveBody {
 impl LiveBody {
     fn rebuild(&mut self) {
         let tb = {
-            let mut b = TetBody {
+            let b = TetBody {
                 tets: self.tets.clone(),
                 level_cap: self.level_cap,
                 origin: self.origin,
@@ -1894,7 +1894,7 @@ impl Live {
          * устройства (предыдущий такт уже закрыт — wait_idle выше), и тогда
          * проверяются границы мира. Между чтениями работают только TTL и сон
          * снарядов — им позиция не нужна. */
-        if self.ticks % CULL_PERIOD == 0 {
+        if self.ticks.is_multiple_of(CULL_PERIOD) {
             self.sync_all();
             self.cull(true);
         } else {
@@ -2194,7 +2194,7 @@ impl Live {
                         "  TR tick{} slot{i} p({:.4},{:.4},{:.4})\n",
                         self.ticks, p[0], p[1], p[2]
                     ));
-                    let prims: &[_] = tprims.as_deref().unwrap_or(&[]);
+                    let prims: &[_] = tprims.unwrap_or(&[]);
                     let cons: &[_] = tcons.get(i).map(Vec::as_slice).unwrap_or(&[]);
                     let probe = |out: &mut String, w: [f32; 3], tag: &str| {
                         let mut best = (f32::MAX, usize::MAX);
@@ -2296,7 +2296,7 @@ impl Live {
          * GPU — ждём значение его таймлайна. Одна очередь — порядок держит
          * сама очередь, ждать нечего. */
         let sync = self.mesh_sync.clone();
-        let mut gate = sync.lock.lock().unwrap();
+        let gate = sync.lock.lock().unwrap();
         /* Ждём ЛЮБОЙ уже отправленный марчинг: поля на устройстве — те, что
          * он читает, а submit'ы кадра идут по одной очереди, поэтому
          * последнего значения достаточно. */
@@ -2640,7 +2640,7 @@ impl Live {
                 box_h,
             });
         }
-        if std::env::var_os("VF_DBG_PAIRS").is_some() && self.ticks % 25 == 0 {
+        if std::env::var_os("VF_DBG_PAIRS").is_some() && self.ticks.is_multiple_of(25) {
             let slots: Vec<u32> = poses.iter().map(|p| p.slot).collect();
             let dead: Vec<(usize, bool, [f64; 3])> = self
                 .bodies
@@ -2804,7 +2804,7 @@ impl Live {
         let pa = *poses.iter().find(|p| p.id == ida)?;
         let pb = *poses.iter().find(|p| p.id == idb)?;
         let geoms = self.part_geoms(&[(pa.slot as usize, ida), (pb.slot as usize, idb)]);
-        let geo = |id: u64, p: &crate::dbg::DbgPose| match geoms.iter().find(|b| b.id == id) {
+        let geo = |id: u64, _p: &crate::dbg::DbgPose| match geoms.iter().find(|b| b.id == id) {
             Some(b) => crate::pair_geom::BodyGeo {
                 step: b.step,
                 shift: b.shift,
@@ -2920,7 +2920,7 @@ impl Live {
             });
         }
         if poses.len() < 2 {
-            if self.ticks % 25 == 0 {
+            if self.ticks.is_multiple_of(25) {
                 println!("[pair-why] такт {}: id {ida} или {idb} в сцене нет", self.ticks);
             }
             return;
@@ -3215,7 +3215,7 @@ impl Live {
         /* Всё чтение ниже — только под флагом: без него вышли выше. */
         let counts = self.gpu.mesh_index_counts_dbg(0);
         let parts = self.gpu.read_parts(self.bodies.len());
-        let spb = self.gpu.mesh_slots_per_buf().max(1) as u32;
+        let spb = self.gpu.mesh_slots_per_buf().max(1);
         let mut facts: Vec<(usize, SlotFact)> = Vec::with_capacity(slots.len());
         for slot in slots {
             let (id, alive) = match self.bodies.get(slot) {
@@ -3762,11 +3762,10 @@ impl Live {
     /// `None` — у тела нет ни поля, ни тетов (марчить нечего и не из чего).
     fn field_that_marches(&self, tb: &TetBody) -> Option<crate::field::NodeField> {
         let have = tb.sdf.get().cloned();
-        if let Some(f) = &have {
-            if f.has_marchable_surface() {
+        if let Some(f) = &have
+            && f.has_marchable_surface() {
                 return have;
             }
-        }
         if tb.tets.is_empty() {
             return have;
         }
@@ -3994,7 +3993,7 @@ impl Live {
                  * поверхности из него не выходит — часть исчезает с экрана,
                  * хотя её теты сталкиваются. Такая часть получает поле из
                  * занятости своих тетов (см. `field_that_marches`). */
-                sdf: self.field_that_marches(&fr),
+                sdf: self.field_that_marches(fr),
                 sdf_shift: [0.0; 3],
                 level_cap: fr.level_cap,
                 local: Vec::new(),
@@ -4121,7 +4120,7 @@ impl Live {
         /* ПОЛЕ РОДИТЕЛЯ — в осколки. Раньше здесь стоял `sdf: Default::default()`,
          * и `shatter_fields` считал поле заново BFS-ом по занятости: осколки
          * выходили «старой» грубой формы, пока целые тела были гладкими. */
-        let mut tb = TetBody {
+        let tb = TetBody {
             tets: self.bodies[ti].tets.clone(),
             level_cap: self.bodies[ti].level_cap,
             origin: self.bodies[ti].origin,
@@ -4289,7 +4288,7 @@ impl Live {
             let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
             let m = density * b.volume as f64;
             for k in 0..3 {
-                net[k] += m * (d[k] / l) as f64;
+                net[k] += m * (d[k] / l);
             }
         }
         let drift = [net[0] / mass_total, net[1] / mass_total, net[2] / mass_total];
@@ -5265,7 +5264,7 @@ impl Live {
          * стояли в постоянном отступе от них, независимо от формы. Запечённое
          * поле — настоящие расстояния, по нему интерполяция и работает. */
         let tb = {
-            let mut tb = TetBody {
+            let tb = TetBody {
                 tets: b.tets.clone(),
                 level_cap: b.level_cap,
                 origin: b.origin,
@@ -5895,7 +5894,7 @@ mod split_loop_tests {
         let plate = TetBody::cube([0.0, 0.0, 0.0], 8, 1);
         let parent_vol = plate.volume();
         let c = plate.world_centroid();
-        let focus = [c[0] as f32, c[1] as f32, c[2] as f32];
+        let focus = [c[0], c[1], c[2]];
         let mut splits = 0usize;
         for (i, energy) in [900.0f32, 1600.0, 2400.0].into_iter().enumerate() {
             let n = (2.0 + energy / 700.0) as usize;

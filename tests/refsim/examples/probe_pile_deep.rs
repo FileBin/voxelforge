@@ -127,12 +127,12 @@ fn confine(w: &mut Live) {
             if b.pos[k] > lim {
                 b.pos[k] = lim;
                 if b.vel[k] > 0.0 {
-                    b.vel[k] = -0.25 * b.vel[k];
+                    b.vel[k] *= -0.25;
                 }
             } else if b.pos[k] < -lim {
                 b.pos[k] = -lim;
                 if b.vel[k] < 0.0 {
-                    b.vel[k] = -0.25 * b.vel[k];
+                    b.vel[k] *= -0.25;
                 }
             }
         }

@@ -156,7 +156,7 @@ fn main() {
 
     let mut same = 0usize;
     let mut bad: Vec<String> = Vec::new();
-    println!("{:26} {:>5} {:>5} {:>7} {:>7}  {}", "тело", "GPU", "CPU", "узлыG", "узлыC", "сверка");
+    println!("{:26} {:>5} {:>5} {:>7} {:>7}  сверка", "тело", "GPU", "CPU", "узлыG", "узлыC");
     for (name, f) in &bodies {
         let g = gpu.run_convex(f, false).expect("разложение на устройстве");
         /* Оракул берём БЕЗ шага связности: `run_convex` получает поле одного

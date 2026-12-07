@@ -285,7 +285,7 @@ fn mesh_one(sh: &std::path::Path, f: &NodeField) -> Out {
     let mut volume = 0.0f64;
     let mut area = 0.0f64;
     let mut max_area = 0.0f64;
-    for t in idx[..ic].chunks_exact(3) {
+    for t in idx[..ic].as_chunks::<3>().0 {
         let p = |k: u32| {
             let v = verts[k as usize];
             [v[0] as f64, v[1] as f64, v[2] as f64]
@@ -438,7 +438,7 @@ fn mesh_one(sh: &std::path::Path, f: &NodeField) -> Out {
      * треугольников, делящих РЕБРО (две общие вершины). Общий угол (одна
      * вершина) не считается: там любые углы законны. */
     let mut edge_tris: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-    for (i, t) in idx[..ic].chunks_exact(3).enumerate() {
+    for (i, t) in idx[..ic].as_chunks::<3>().0.iter().enumerate() {
         let v: Vec<usize> = t.iter().map(|k| vid_of[*k as usize]).collect();
         for e in 0..3 {
             let (a, b) = (v[e], v[(e + 1) % 3]);
@@ -453,7 +453,7 @@ fn mesh_one(sh: &std::path::Path, f: &NodeField) -> Out {
     let mut dih_max = 0.0f64;
     let mut pairs = 0usize;
     let mut creased = 0usize;
-    for (_, ts) in &edge_tris {
+    for ts in edge_tris.values() {
         if ts.len() != 2 {
             continue;
         }
@@ -476,7 +476,7 @@ fn mesh_one(sh: &std::path::Path, f: &NodeField) -> Out {
      * кратность рёбер: 2 — норма, 1 — щель (дырка), 4+ — дубль поверхности. */
     let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
     let mut degen = 0usize;
-    for (i, t) in idx[..ic].chunks_exact(3).enumerate() {
+    for t in idx[..ic].as_chunks::<3>().0.iter() {
         /* Вырожденный треугольник (нулевая площадь) в замкнутости не участвует:
          * его рёбра-«точки» дают ложную «щель», а дырки в поверхности он не
          * делает. Такие появляются там, где ноль поля лёг РОВНО в узел. */
@@ -504,12 +504,12 @@ fn mesh_one(sh: &std::path::Path, f: &NodeField) -> Out {
     for (a, b) in &open {
         for v in [a, b] {
             let p = rep[*v];
-            open_bbox[0] = open_bbox[0].min(p[0] as f64);
-            open_bbox[1] = open_bbox[1].max(p[0] as f64);
-            open_bbox[2] = open_bbox[2].min(p[1] as f64);
-            open_bbox[3] = open_bbox[3].max(p[1] as f64);
-            open_bbox[4] = open_bbox[4].min(p[2] as f64);
-            open_bbox[5] = open_bbox[5].max(p[2] as f64);
+            open_bbox[0] = open_bbox[0].min(p[0]);
+            open_bbox[1] = open_bbox[1].max(p[0]);
+            open_bbox[2] = open_bbox[2].min(p[1]);
+            open_bbox[3] = open_bbox[3].max(p[1]);
+            open_bbox[4] = open_bbox[4].min(p[2]);
+            open_bbox[5] = open_bbox[5].max(p[2]);
         }
     }
     let _ = &mut on_border;
@@ -529,12 +529,12 @@ fn mesh_one(sh: &std::path::Path, f: &NodeField) -> Out {
             let pb = rep[*b];
             println!(
                 "     ребро ({:.2},{:.2},{:.2}) — ({:.2},{:.2},{:.2}) узлов",
-                pa[0] as f64 / f.step as f64,
-                pa[1] as f64 / f.step as f64,
-                pa[2] as f64 / f.step as f64,
-                pb[0] as f64 / f.step as f64,
-                pb[1] as f64 / f.step as f64,
-                pb[2] as f64 / f.step as f64
+                pa[0] / f.step as f64,
+                pa[1] / f.step as f64,
+                pa[2] / f.step as f64,
+                pb[0] / f.step as f64,
+                pb[1] / f.step as f64,
+                pb[2] / f.step as f64
             );
         }
     }

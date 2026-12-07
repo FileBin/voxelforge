@@ -1225,8 +1225,8 @@ impl TetBody {
         let pts32 = self.shatter_pts(seeds, seed, focus);
         let pts: Vec<[f64; 3]> = pts32.iter().map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
         let (lo, hi) = self.bounds();
-        let lo = [lo[0] - self.origin[0], lo[1] - self.origin[1], lo[2] - self.origin[2]];
-        let hi = [hi[0] - self.origin[0], hi[1] - self.origin[1], hi[2] - self.origin[2]];
+        let _lo = [lo[0] - self.origin[0], lo[1] - self.origin[1], lo[2] - self.origin[2]];
+        let _hi = [hi[0] - self.origin[0], hi[1] - self.origin[1], hi[2] - self.origin[2]];
 
         let mut buckets: Vec<Vec<Tet>> = vec![Vec::new(); seeds];
         for t in &self.tets {
@@ -1416,7 +1416,7 @@ impl TetBody {
                 let c = t.centroid();
                 vol += v;
                 for k in 0..3 {
-                    cen[k] += c[k] as f64 * v as f64;
+                    cen[k] += c[k] * v as f64;
                 }
             }
             let w = vol.max(1e-12) as f64;
@@ -2521,7 +2521,7 @@ mod marching_diag {
         println!("DIAG тетов в теле: {}", body.tets.len());
         println!("DIAG вершин {}, треугольников {}", m.positions.len(), m.triangles());
         let mut hist: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-        for (_, n) in &mult {
+        for n in mult.values() {
             *hist.entry(*n).or_insert(0) += 1;
         }
         println!("DIAG гистограмма кратности рёбер: {hist:?} (всего рёбер {})", mult.len());
@@ -2532,7 +2532,7 @@ mod marching_diag {
             *tris.entry(k).or_insert(0) += 1;
         }
         let mut th: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-        for (_, n) in &tris { *th.entry(*n).or_insert(0) += 1; }
+        for n in tris.values() { *th.entry(*n).or_insert(0) += 1; }
         println!("DIAG гистограмма повторов треугольников: {th:?} (уникальных {})", tris.len());
         /* Сколько РАЗ обход посещает один и тот же тет */
         let mut seen: std::collections::HashMap<[Node; 4], usize> = std::collections::HashMap::new();
@@ -2546,11 +2546,11 @@ mod marching_diag {
             for t in bcc_tets((bx, by, bz)) { total += 1; *seen.entry(tet_key(&t)).or_insert(0) += 1; }
         }}}
         let mut mh: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-        for (_, n) in &seen { *mh.entry(*n).or_insert(0) += 1; }
+        for n in seen.values() { *mh.entry(*n).or_insert(0) += 1; }
         println!("DIAG обход: {total} тетов, уникальных {}, повторы {:?}", seen.len(), mh);
         /* Объём уникальных тетов против объёма области */
         let mut vol_unique = 0.0f64;
-        for (k, _) in seen.iter() {
+        for k in seen.keys() {
             let p: [[f64; 3]; 4] = std::array::from_fn(|i| [k[i].0 as f64, k[i].1 as f64, k[i].2 as f64]);
             let u = [p[1][0]-p[0][0], p[1][1]-p[0][1], p[1][2]-p[0][2]];
             let v = [p[2][0]-p[0][0], p[2][1]-p[0][1], p[2][2]-p[0][2]];
@@ -2567,7 +2567,7 @@ mod marching_diag {
             for t in bcc_tets_at((bx, by, bz)) { *seen2.entry(tet_key(&t)).or_insert(0) += 1; }
         }}}
         let mut vol2 = 0.0f64;
-        for (k, _) in seen2.iter() {
+        for k in seen2.keys() {
             let pp: [[f64; 3]; 4] = std::array::from_fn(|i| [k[i].0 as f64, k[i].1 as f64, k[i].2 as f64]);
             let u = [pp[1][0]-pp[0][0], pp[1][1]-pp[0][1], pp[1][2]-pp[0][2]];
             let v = [pp[2][0]-pp[0][0], pp[2][1]-pp[0][1], pp[2][2]-pp[0][2]];
@@ -2576,7 +2576,7 @@ mod marching_diag {
             vol2 += (det / 6.0).abs();
         }
         let mut mh2: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-        for (_, n) in &seen2 { *mh2.entry(*n).or_insert(0) += 1; }
+        for n in seen2.values() { *mh2.entry(*n).or_insert(0) += 1; }
         println!("DIAG bcc_tets_at: уникальных {}, объём {vol2:.1}, повторы {mh2:?}", seen2.len());
         {
             let tn: Vec<[Node; 4]> = body.tets.iter().map(|t| t.v).collect();
@@ -2798,9 +2798,8 @@ mod sdf_quality_tests {
                 mid * 100.0
             );
         }
-        for (name, body) in [
-            ("шар r=1", TetBody::ball([0.0, 0.0, 0.0], 1.0, 0)),
-        ] {
+        {
+            let (name, body) = ("шар r=1", TetBody::ball([0.0, 0.0, 0.0], 1.0, 0));
             let ts = body.march_edge_t();
             let bins = histogram(&ts);
             let n = ts.len() as f32;
@@ -3034,7 +3033,7 @@ mod sdf_quality_tests {
             parent.volume()
         );
         assert!(
-            (vol_sum - parent.volume()).abs() < 1e-4 * parent.volume() as f64,
+            (vol_sum - parent.volume()).abs() < 1e-4 * parent.volume(),
             "объём осколков не равен объёму родителя"
         );
     }
@@ -3134,7 +3133,7 @@ mod sdf_quality_tests {
             assert!(f99 < 0.002, "осколок {i}: грань тела не на месте: {f99} м");
         }
         println!("DIAG объём: осколки {vol:.6} против родителя {:.6}", parent.volume());
-        assert!((vol - parent.volume()).abs() < 1e-4 * parent.volume() as f64);
+        assert!((vol - parent.volume()).abs() < 1e-4 * parent.volume());
     }
 
     /// ГДЕ РОЖДАЮТСЯ ЗУБЦЫ У СРЕЗА. Живой сценарий: плита из headless (cube 8,
@@ -3265,7 +3264,7 @@ mod sdf_quality_tests {
                     }
                 }
             }
-            let mut ib = TetBody {
+            let ib = TetBody {
                 tets: fr.tets.clone(),
                 level_cap: fr.level_cap,
                 origin: fr.origin,
@@ -3300,7 +3299,7 @@ mod sdf_quality_tests {
             (teeth_ship as f32) < (teeth_exact as f32) * 1.5 + 20.0,
             "поле осколка заметно хуже точного: зубцов {teeth_ship} против {teeth_exact}"
         );
-        assert!((vol - parent.volume()).abs() < 1e-4 * parent.volume() as f64);
+        assert!((vol - parent.volume()).abs() < 1e-4 * parent.volume());
     }
 
     /// ЧИСТАЯ ЛИНЕЙНАЯ ИНТЕРПОЛЯЦИЯ: вершина меша — ровно точка ребра по

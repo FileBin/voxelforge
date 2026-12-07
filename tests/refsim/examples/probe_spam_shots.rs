@@ -133,14 +133,13 @@ fn violations(w: &Live, cap: usize) -> Vec<String> {
         if !b.alive {
             continue;
         }
-        if let Some(f) = &b.sdf {
-            if !field_fits(f) {
+        if let Some(f) = &b.sdf
+            && !field_fits(f) {
                 v.push(format!(
                     "тело {i}: поле {:?} не влезает в слот SDF ({SDF_STRIDE} слов)",
                     f.dims
                 ));
             }
-        }
         let finite = b.pos.iter().all(|x| x.is_finite())
             && b.vel.iter().all(|x| x.is_finite())
             && b.mass.is_finite()
@@ -324,7 +323,7 @@ fn main() {
                 v_parts.push(w.gpu.stage_ms_last("sdf_pairs_parts"));
                 v_contact.push(w.gpu.stage_ms_last("sdf_contact"));
             }
-            for f in 0..frames.max(0) {
+            for f in 0..frames {
                 let alpha = (f as f32 + 1.0) / frames as f32;
                 w.gpu.frame_submit(alpha, true);
             }

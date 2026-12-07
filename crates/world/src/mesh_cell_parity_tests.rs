@@ -114,7 +114,7 @@ fn every_inner_node_slab_is_covered_by_a_cell() {
                     for i in (flo[k] + 1)..=fhi - 1 {
                         /* полоса [i, i+1] внутри поля — обязана быть в покрытии */
                         assert!(
-                            i >= covered[0] && i + 1 <= covered[1],
+                            i >= covered[0] && i < covered[1],
                             "пропущен слой узлов {i} по оси {k}: поле {flo:?}+{dims3:?}, \
                              ячейки {lo:?}..{hi:?} шаг {cs} (fine {fine}), покрытие {covered:?}"
                         );

@@ -351,7 +351,7 @@ impl PileSim {
                         if nk < k {
                             continue; // пару ячеек считаем один раз
                         }
-                        let Some(other) = self.grid.get(&nk).map(|v| v.clone()) else {
+                        let Some(other) = self.grid.get(&nk).cloned() else {
                             continue;
                         };
                         for &ia in &here {

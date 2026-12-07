@@ -59,7 +59,7 @@ fn mesh_stats(v: &[[f32; 6]], idx: &[u32]) -> (usize, usize, f32) {
     };
     let mut edges: HashMap<([i64; 3], [i64; 3]), Vec<[f32; 3]>> = HashMap::new();
     let mut tris = 0usize;
-    for t in idx.chunks_exact(3) {
+    for t in idx.as_chunks::<3>().0 {
         tris += 1;
         let p = |k: u32| [v[k as usize][0], v[k as usize][1], v[k as usize][2]];
         let (pa, pb, pc) = (p(t[0]), p(t[1]), p(t[2]));

@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn over_capacity_is_caught() {
-        let alive = vec![true; 7];
+        let alive = [true; 7];
         let f = check(&alive[..], &[], 6, 0);
         assert!(f.iter().any(|x| matches!(x, Fault::Overflow { len: 7, max: 6 })), "{f:?}");
     }

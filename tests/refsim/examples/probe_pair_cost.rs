@@ -117,11 +117,10 @@ fn stage_ms(g: &voxelforge_world::sim::GpuSim, names: &[&str]) -> f32 {
     let rows = g.perf_rows();
     let mut s = 0.0;
     for r in rows {
-        if let Some(n) = voxelforge_world::sim::PIPE_NAMES.get(r.stage) {
-            if names.contains(n) {
+        if let Some(n) = voxelforge_world::sim::PIPE_NAMES.get(r.stage)
+            && names.contains(n) {
                 s += r.mean_ms;
             }
-        }
     }
     s
 }

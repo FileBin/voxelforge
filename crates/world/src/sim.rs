@@ -935,11 +935,9 @@ fn probe_grow_gap() {
     if let Some(ms) = std::env::var("VF_PROBE_GROW_GAP_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-    {
-        if ms > 0 {
+        && ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(ms));
         }
-    }
 }
 
 /// Слотов в пуле SDF при ёмкости `cap`: по слоту на тело плюс служебный
@@ -1894,7 +1892,7 @@ pub fn find_shaders(explicit: Option<&Path>) -> Option<PathBuf> {
         if !usable(&p) {
             eprintln!("[шейдеры] VF_SHADERS={p:?} не годится: нет solve.spv");
         }
-        return usable(&p).then(|| p);
+        return usable(&p).then_some(p);
     }
     for p in ["shaders/spv", "../../shaders/spv"] {
         let p = PathBuf::from(p);
@@ -2553,7 +2551,7 @@ impl GpuSim {
     /// (публикация 2) пишет банк `2 % 2 = 0`. Кадр читает банк 1, такт пишет
     /// банк 0 — разные буферы, гонки нет; пара и номер сходятся и дальше.
     fn publish_initial(&mut self) {
-        let g_body = ((self.n as u32) + WG - 1) / WG;
+        let g_body = (self.n as u32).div_ceil(WG);
         let p = self.push(0.0, g_body);
         let bufs = [self.bodies[0], self.bank[1]];
         let mut d = VfDispatch {
@@ -2714,12 +2712,12 @@ impl GpuSim {
          * ПОДНИМАЕТСЯ (w=1 в каждом hi): буфер новый, и первый такт после
          * роста обязан подтвердить боксы точным проходом. */
         let mut loc_data = read(self.baabb_loc, old_cap * 32);
-        for slot in loc_data.chunks_exact_mut(32) {
+        for slot in loc_data.as_chunks_mut::<32>().0 {
             slot[28..32].copy_from_slice(&1.0f32.to_ne_bytes());
         }
         /* Хвост новых слотов — тоже грязный, а не мусор из свежей памяти. */
         loc_data.resize(new_cap * 32, 0);
-        for slot in loc_data[old_cap * 32..].chunks_exact_mut(32) {
+        for slot in loc_data[old_cap * 32..].as_chunks_mut::<32>().0 {
             slot[28..32].copy_from_slice(&1.0f32.to_ne_bytes());
         }
 
@@ -2817,7 +2815,7 @@ impl GpuSim {
             b
         };
         let static_slots =
-            ((new_cap * STATIC_CH) + WG as usize - 1) / WG as usize * WG as usize;
+            (new_cap * STATIC_CH).div_ceil(WG as usize) * WG as usize;
         let bodies = [mk(new_cap * BODY_BYTES, true), mk(new_cap * BODY_BYTES, true)];
         let list = mk(new_cap * CAP * 48, true);
         let imp = mk(new_cap * CAP * 32, false);
@@ -3252,7 +3250,7 @@ impl GpuSim {
          * каналам. Свёртки — по 8 слотов НА ТЕЛО, поэтому размер считается от
          * числа тел сцены, а не от MAX_BODIES: в тестах куча — 1000 и 5000 тел.
          * Кандидатов — 8 u32 на элемент работы. */
-        let static_slots = ((cap * STATIC_CH) + WG as usize - 1) / WG as usize * WG as usize;
+        let static_slots = (cap * STATIC_CH).div_ceil(WG as usize) * WG as usize;
         let work = mk((pool_tets + WG as usize) * 4, true);
         let cand = mk((pool_tets + WG as usize) * STATIC_CH * 4, false);
         let static_score = mk(static_slots * 4, false);
@@ -3299,7 +3297,7 @@ impl GpuSim {
         let stat = mk(8, true);
         /* Очередь изменений тел: номер слота + само тело. Хост-видимая, чтобы
          * CPU клал туда только изменённое, а раскладку делал body_init. */
-        let nblocks = (ncells as usize + SCAN_BLOCK - 1) / SCAN_BLOCK + 1;
+        let nblocks = (ncells as usize).div_ceil(SCAN_BLOCK) + 1;
         let tetsums = mk(nblocks * 4, true);
         let bslots = mk(MAX_CHANGES * 4, true);
         let bstage = mk(MAX_CHANGES * BODY_BYTES, true);
@@ -3313,7 +3311,7 @@ impl GpuSim {
          * получило AABB «только по полю» (шар без поля — нулевой ящик). */
         let dirty = {
             let mut z = vec![0f32; cap * 8];
-            for s in z.chunks_exact_mut(8) {
+            for s in z.as_chunks_mut::<8>().0 {
                 s[7] = 1.0;
             }
             z
@@ -3617,7 +3615,7 @@ impl GpuSim {
                 magic, 0x0723_0203,
                 "шейдер {nm} не SPIR-V (magic {magic:#x}): {path:?}"
             );
-            assert!(bytes.len() % 4 == 0, "SPIR-V не кратен 4 байтам");
+            assert!(bytes.len().is_multiple_of(4), "SPIR-V не кратен 4 байтам");
             let mut p: *mut c_void = std::ptr::null_mut();
             let cname = std::ffi::CString::new(*nm).unwrap();
             let n_img = if tex { 1 } else { 0 };
@@ -3670,7 +3668,7 @@ impl GpuSim {
                 );
             }
         }
-        let mut me = Self {
+        let me = Self {
             ctx,
             name,
             n,
@@ -4153,7 +4151,7 @@ impl GpuSim {
                     s.counters = cnt;
                 }
                 DbgKind::Lcnt => {
-                    lcnt = (0..self.n).map(|i| u(i)).collect();
+                    lcnt = (0..self.n).map(&u).collect();
                 }
                 DbgKind::Pairs => {
                     let n = (cnt[SDF_PAIRS] as usize)
@@ -4568,7 +4566,7 @@ impl GpuSim {
         let mut p = base;
         p.prm2[1] = stage as f32;
         p.prm2[2] = self.nan_tick as f32;
-        let g = ((self.n + WG as usize - 1) / WG as usize) as u32;
+        let g = self.n.div_ceil(WG as usize) as u32;
         Step {
             indirect: None,
             pipe: P_NANSCAN,
@@ -4868,7 +4866,7 @@ impl GpuSim {
             n_buffers: 2,
             push: &p as *const Push as *const c_void,
             push_bytes: std::mem::size_of::<Push>() as u32,
-            groups: [((self.n as u32) + WG - 1) / WG, 1, 1],
+            groups: [(self.n as u32).div_ceil(WG), 1, 1],
             stage: P_FRAMEREAD as u32,
                     buf_off: std::ptr::null(),
             buf_range: std::ptr::null(),
@@ -5025,19 +5023,19 @@ impl GpuSim {
             self.nan_tick = self.nan_tick.wrapping_add(1);
         }
         let groups = chunks.clamp(1, total);
-        let per_group = (total + groups - 1) / groups;
+        let per_group = total.div_ceil(groups);
         let mut left = total;
         let h = dt / total as f32;
-        let g_body = ((self.n as u32) + WG - 1) / WG;
+        let g_body = (self.n as u32).div_ceil(WG);
         /* `body_aabb.comp` — ОДНА РАБОЧАЯ ГРУППА НА ТЕЛО (см. `BODY_AABB_WG`):
          * групп ровно n, а не ceil(n/64). Раньше делилось на группы по 64
          * потока, и на сцене из 6 тел работали 6 потоков из 64 — это и было
          * 59 % такта на реальном GPU (17.5 мс из 29.7, RX 6600). */
         let g_aabb = self.n as u32;
         let g_pairs = if self.pairs_on_gpu {
-            ((MAX_PAIRS as u32) + WG - 1) / WG
+            (MAX_PAIRS as u32).div_ceil(WG)
         } else {
-            ((self.n_pairs as u32) + WG - 1) / WG
+            (self.n_pairs as u32).div_ceil(WG)
         };
         /* SDF: одна рабочая группа на пару тел (64 затравки), число пар
          * шейдер читает из буфера. Групп — по ВОЗМОЖНОМУ числу пар текущей
@@ -5445,7 +5443,7 @@ impl GpuSim {
                         pipe: P_SOLVE_CONTACTS,
                         bufs: vec![a, self.list, self.lcount, self.imp],
                         push: rp,
-                        groups: [((self.n * CAP) as u32 + WG - 1) / WG, 1, 1],
+                        groups: [((self.n * CAP) as u32).div_ceil(WG), 1, 1],
                     });
                     /* Применять нечего: проход только ЗАПИСАЛ цель в контакт
                      * (`C.point.w`), импульсы считают итерации ниже. */
@@ -5457,7 +5455,7 @@ impl GpuSim {
                         pipe: P_SOLVE_CONTACTS,
                         bufs: vec![src, self.list, self.lcount, self.imp],
                         push,
-                        groups: [((self.n * CAP) as u32 + WG - 1) / WG, 1, 1],
+                        groups: [((self.n * CAP) as u32).div_ceil(WG), 1, 1],
                     });
                     steps.push(Step {
                         indirect: None,
@@ -5739,9 +5737,9 @@ impl GpuSim {
     fn frame_ex(&mut self, dt: f32, substeps: u32, iterations: u32, external_contacts: bool) {
         self.substeps = substeps.max(1);
         let h = dt / substeps as f32;
-        let g_body = ((self.n as u32) + WG - 1) / WG;
+        let g_body = (self.n as u32).div_ceil(WG);
         let biggest = (self.n as u32).max(self.ncells as u32);
-        let g_cell = (biggest + WG - 1) / WG;
+        let g_cell = biggest.div_ceil(WG);
         let push = self.push(h, g_cell);
 
         let mut steps: Vec<Step> = Vec::new();
@@ -5807,7 +5805,7 @@ impl GpuSim {
             // Два прохода: A — по точкам контакта (работа одинаковая),
             // B — по телам (только сложение). Иначе у тела с 24 контактами
             // работы в 24 раза больше, чем у тела с одним.
-            let g_contacts = ((self.n * CAP) as u32 + 63) / 64;
+            let g_contacts = ((self.n * CAP) as u32).div_ceil(64);
             // VF_SOLVE=bodies — вернуть солвер «по телам» для сравнения.
             let by_contacts = std::env::var("VF_SOLVE")
                 .map(|v| v != "bodies")
@@ -6110,9 +6108,9 @@ impl GpuSim {
         let texels = texels.max(4);
         let side = (texels as f64).cbrt().ceil().max(1.0) as u32;
         let side = side.next_power_of_two().min(self.max_3d);
-        let d = ((texels + (side as u64 * side as u64) - 1) / (side as u64 * side as u64))
+        let d = texels.div_ceil(side as u64 * side as u64)
             .max(1) as u32;
-        let d = ((d + 3) / 4 * 4).min(self.max_3d);
+        let d = (d.div_ceil(4) * 4).min(self.max_3d);
         if (side as u64) * (side as u64) * (d as u64) < texels {
             /* Не влезло в предел измерения 3D-текстуры: путь через sampler3D
              * выключается, поле читается из SSBO (см. `field_tex`). */
@@ -6951,7 +6949,7 @@ impl GpuSim {
             );
         }
 
-        let mut make = |bytes: usize| {
+        let make = |bytes: usize| {
             let mut b: *mut c_void = std::ptr::null_mut();
             unsafe {
                 check_status(vf_buffer_new(self.ctx, bytes, 1, &mut b), "shard: buffer");
@@ -7290,11 +7288,10 @@ impl GpuSim {
                     );
                 }
                 self.bytes_down += (n * 4) as u64;
-                if let Some(o) = out.get_mut(*w) {
-                    if let Ok(o) = o {
+                if let Some(o) = out.get_mut(*w)
+                    && let Ok(o) = o {
                         o.vals = v;
                     }
-                }
             }
         }
         unsafe {
@@ -7366,7 +7363,7 @@ impl GpuSim {
         let limit = unsafe { vf_max_storage_range(self.ctx) };
         let align = unsafe { vf_storage_offset_align(self.ctx) }.max(1);
         assert!(
-            MESH_SLOT_VERTS % align == 0,
+            MESH_SLOT_VERTS.is_multiple_of(align),
             "слот меша {MESH_SLOT_VERTS} Б не кратен выравниванию смещения {align}"
         );
         let nbody = self.n as u32;
@@ -8140,7 +8137,7 @@ impl GpuSim {
     /// не выдумываются: прочерки, а «всего пар» и «contact» остаются — эти
     /// числа есть всегда.
     pub fn sdf_hist_line(&self) -> String {
-        let h = match self.hist_snap.clone() {
+        let h = match self.hist_snap {
             Some(h) => h,
             None => self.sdf_pair_hist(),
         };
@@ -8852,7 +8849,7 @@ impl GpuSim {
             self.parts_stamp[slot] = stamp;
             done += 1;
             chunk_slots.push(slot);
-            if done as usize % BAKE_CHUNK == 0 {
+            if (done as usize).is_multiple_of(BAKE_CHUNK) {
                 unsafe {
                     check_status(vf_run(self.ctx, ds.as_mut_ptr(), ds.len() as u32), "bake_parts");
                 }
@@ -9083,7 +9080,7 @@ impl GpuSim {
             .take(MAX_PAIRS)
             .map(|(a, b)| [*a, *b])
             .collect();
-        while flat.len() % 64 != 0 {
+        while !flat.len().is_multiple_of(64) {
             flat.push([0xFFFF_FFFF, 0xFFFF_FFFF]);
         }
         self.n_pairs = flat.len();
@@ -9115,9 +9112,9 @@ impl GpuSim {
                 "zero_cells",
             );
         }
-        let g_body = ((self.n as u32) + WG - 1) / WG;
+        let g_body = (self.n as u32).div_ceil(WG);
         let push = self.push(1.0 / 60.0, g_body);
-        let mut steps = vec![Step {
+        let mut steps = [Step {
             indirect: None,
             pipe: P_TETKEY,
             bufs: vec![self.bodies[0], self.tets, self.span, self.tetcnt],
@@ -9178,9 +9175,9 @@ impl GpuSim {
                 "zero_cells",
             );
         }
-        let g_body = ((self.n as u32) + WG - 1) / WG;
+        let g_body = (self.n as u32).div_ceil(WG);
         let push = self.push(dt, g_body);
-        let g_cells = ((self.ncells as u32) + WG - 1) / WG;
+        let g_cells = (self.ncells as u32).div_ceil(WG);
         /* Одна группа на тело — см. `BODY_AABB_WG`. */
         let g_aabb = self.n as u32;
         let mut steps = vec![
@@ -9367,8 +9364,8 @@ impl GpuSim {
                 "zero_cells",
             );
         }
-        let g_body = ((self.n as u32) + WG - 1) / WG;
-        let g_cells = ((self.ncells as u32) + WG - 1) / WG;
+        let g_body = (self.n as u32).div_ceil(WG);
+        let g_cells = (self.ncells as u32).div_ceil(WG);
         /* Одна группа на тело — см. `BODY_AABB_WG`. */
         let g_aabb = self.n as u32;
         let mut steps = vec![
@@ -9437,7 +9434,7 @@ impl GpuSim {
              * По ячейкам: по одной группе на 64 ячейки, как раньше. */
             groups: [
                 if self.flat_pairs {
-                    ((MAX_CELL_TETS as u32) + WG - 1) / WG
+                    (MAX_CELL_TETS as u32).div_ceil(WG)
                 } else {
                     g_cells
                 },
@@ -9454,7 +9451,7 @@ impl GpuSim {
     /// В такте НЕ используется (там пары встроены в его список диспатчей) —
     /// остаётся для проб и тестов, которым нужен готовый буфер пар.
     pub fn run_tet_pairs(&mut self, dt: f32) -> usize {
-        let g_body = ((self.n as u32) + WG - 1) / WG;
+        let g_body = (self.n as u32).div_ceil(WG);
         let push = self.push(dt, g_body);
         let steps = self.tet_pair_steps(push);
         let mut keep: Vec<Vec<*mut c_void>> = steps.iter().map(|s| s.bufs.clone()).collect();
@@ -9527,7 +9524,7 @@ impl GpuSim {
 
     #[doc(hidden)]
     pub fn run_body_aabb(&mut self, dt: f32) -> f32 {
-        let g_body = ((self.n as u32) + WG - 1) / WG;
+        let g_body = (self.n as u32).div_ceil(WG);
         let push = self.push(dt, g_body);
         let mut bufs = vec![
             self.bodies[0],
@@ -9839,8 +9836,8 @@ impl GpuSim {
             );
         }
         let push = self.push(1.0 / 60.0, 1);
-        let groups = ((self.n_pairs as u32 + 63) / 64).max(1);
-        let mut steps = vec![Step {
+        let groups = (self.n_pairs as u32).div_ceil(64).max(1);
+        let mut steps = [Step {
             indirect: None,
             pipe: P_SAT,
             bufs: vec![
@@ -10002,7 +9999,7 @@ impl GpuSim {
                 groups: [1, 1, 1],
             }];
         }
-        let g = ((self.ncells as u32) + SCAN_BLOCK as u32 - 1) / SCAN_BLOCK as u32;
+        let g = (self.ncells as u32).div_ceil(SCAN_BLOCK as u32);
         vec![
             Step {
                 indirect: None,
@@ -10099,7 +10096,7 @@ impl GpuSim {
             n_buffers: 3,
             push: &push as *const Push as *const c_void,
             push_bytes: std::mem::size_of::<Push>() as u32,
-            groups: [((n as u32) + 15) / 16, 1, 1],
+            groups: [(n as u32).div_ceil(16), 1, 1],
             stage: P_BODYINIT as u32,
                     buf_off: std::ptr::null(),
             buf_range: std::ptr::null(),
@@ -10299,7 +10296,7 @@ impl GpuSim {
         let cmd = [
             0u32,
             1u32,
-            (local * MAX_MESH_VERTS as usize) as u32,
+            (local * MAX_MESH_VERTS) as u32,
             0u32,
             0u32,
         ];
@@ -12094,11 +12091,10 @@ mod shader_caps {
             for tok in text.split("binding = ") {
                 /* `binding = 7) buffer ...` → 7 */
                 let digits: String = tok.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(v) = digits.parse::<usize>() {
-                    if !bind.contains(&v) {
+                if let Ok(v) = digits.parse::<usize>()
+                    && !bind.contains(&v) {
                         bind.push(v);
                     }
-                }
             }
             bind.sort_unstable();
             let want: Vec<usize> = (0..PIPE_BUFNS[i] as usize).collect();
@@ -12595,7 +12591,7 @@ mod pipe_table_tests {
         for (i, n) in PIPE_NAMES.iter().enumerate() {
             assert!(!n.is_empty(), "пустое имя пайплайна на позиции {i}");
             let c = PIPE_BUFNS[i];
-            assert!(c >= 1 && c <= 16, "подозрительное число буферов у {n}: {c}");
+            assert!((1..=16).contains(&c), "подозрительное число буферов у {n}: {c}");
         }
     }
 }

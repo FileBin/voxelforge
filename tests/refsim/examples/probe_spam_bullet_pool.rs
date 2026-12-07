@@ -240,7 +240,7 @@ fn main() {
     let idx0 = w.gpu.mesh_index_count(slot);
     checks.push((idx0 > 0, format!("indirect: индексов {idx0}")));
     if let Some((verts, idx)) = mesh_verts(&mut w, slot, 4096) {
-        let drawn = (idx as usize).min(verts.len());
+        let drawn = idx.min(verts.len());
         let mut far = 0usize;
         let mut max_r = 0.0f32;
         for v in verts.iter().take(drawn) {
@@ -408,7 +408,7 @@ fn main() {
         ok &= idx > 0;
         let mut far = 0usize;
         if let Some((v, i2)) = mesh_verts(&mut w, slot, 2048) {
-            let drawn = (i2 as usize).min(v.len());
+            let drawn = i2.min(v.len());
             far = v
                 .iter()
                 .take(drawn)

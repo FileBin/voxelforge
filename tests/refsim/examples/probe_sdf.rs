@@ -80,7 +80,7 @@ fn main() {
     /* Второй шаг пути: из ЭТОЙ сетки собираем тело и его меш — то есть объект
      * создан целиком из данных, которые родились на устройстве. */
     let n_lo = [
-        (origin[0] / step).round() as i32 - 0,
+        ((origin[0] / step).round() as i32),
         (origin[1] / step).round() as i32,
         (origin[2] / step).round() as i32,
     ];

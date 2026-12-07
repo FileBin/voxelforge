@@ -295,7 +295,7 @@ fn propagate_min(label: &mut [u32], write: &[bool], seed: &[bool], dims: [usize;
             let x = i % nx;
             let y = (i / nx) % ny;
             let z = i / (nx * ny);
-            let mut push = |j: usize, label: &mut [u32], q: &mut std::collections::VecDeque<usize>| {
+            let push = |j: usize, label: &mut [u32], q: &mut std::collections::VecDeque<usize>| {
                 if write[j] && label[j] > l {
                     label[j] = l;
                     q.push_back(j);
@@ -694,7 +694,7 @@ mod tests {
             );
         }
         let inside = |f: &NodeField, p: [i32; 3]| {
-            (0..3).all(|k| p[k] >= f.lo[k] && p[k] <= f.lo[k] + f.dims[k] as i32 - 1)
+            (0..3).all(|k| p[k] >= f.lo[k] && p[k] < f.lo[k] + f.dims[k] as i32)
         };
         assert!(
             !inside(&seeds[0].sdf, [26, 12, 12]) && !inside(&seeds[1].sdf, [8, 12, 12]),

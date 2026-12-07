@@ -799,14 +799,13 @@ pub fn build(
                 }
             }
             let mut n = keep.first().map(|c| c.n).unwrap_or([0.0, 1.0, 0.0]);
-            if other >= 0 {
-                if let Some(ns) = normal_sum.get(&other) {
+            if other >= 0
+                && let Some(ns) = normal_sum.get(&other) {
                     let l = (ns[0] * ns[0] + ns[1] * ns[1] + ns[2] * ns[2]).sqrt();
                     if l > 1e-9 {
                         n = [ns[0] / l, ns[1] / l, ns[2] / l];
                     }
                 }
-            }
             for c in keep {
                 merged[bi].push(Contact {
                     other,

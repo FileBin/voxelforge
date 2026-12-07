@@ -54,7 +54,7 @@ fn main() {
      * Печатаем факт (dims, шаг, толщина), а не догадку. */
     if let Some(f) = w.bodies[target].sdf.as_ref() {
         let dims = f.dims;
-        let nodes = dims[0] as usize * dims[1] as usize * dims[2] as usize;
+        let nodes = dims[0] * dims[1] * dims[2];
         println!(
             "  поле цели: dims {dims:?} · узлов {nodes} · шаг {:.4} м · габарит сцены {:.3}",
             f.step as f64,

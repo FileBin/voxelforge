@@ -117,14 +117,12 @@ fn main() {
     }
     println!(
         "\nVRAM пула мешей на ёмкости 64 тела: было 2 банка = {} МиБ, стало 1 набор = {} МиБ",
-        2 * 64u64 * (voxelforge_world::sim::MESH_SLOT_VERTS
+        (2 * 64u64 * (voxelforge_world::sim::MESH_SLOT_VERTS
             + voxelforge_world::sim::MESH_SLOT_IDX
-            + 20)
-            >> 20,
-        64u64 * (voxelforge_world::sim::MESH_SLOT_VERTS
+            + 20)) >> 20,
+        (64u64 * (voxelforge_world::sim::MESH_SLOT_VERTS
             + voxelforge_world::sim::MESH_SLOT_IDX
-            + 20)
-            >> 20
+            + 20)) >> 20
     );
     println!(
         "Примечание: «такт, мс» — то, что платит тактовая очередь на событии состава \

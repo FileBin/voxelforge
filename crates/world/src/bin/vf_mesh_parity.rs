@@ -150,7 +150,7 @@ fn mesh_one(sh: &std::path::Path, f: &NodeField) -> MeshOut {
         hi[0] = hi[0].max(v[0]);
         hi[1] = hi[1].max(v[2]);
     }
-    for t in idx[..ic].chunks_exact(3) {
+    for t in idx[..ic].as_chunks::<3>().0 {
         let p = |k: u32| {
             let v = verts[k as usize];
             [v[0] as f64, v[1] as f64, v[2] as f64]

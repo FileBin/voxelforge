@@ -340,12 +340,11 @@ fn apply_env(physics: &mut Physics, scene: &mut Scene) -> usize {
     pf!("sleep_speed", sleep_speed, f32);
     pf!("sleep_time", sleep_time, f32);
     /* Строковый флаг: `VF_MANIFOLD=center|points` перекрывает файл. */
-    if let Ok(v) = std::env::var("VF_MANIFOLD") {
-        if let Some(x) = manifold_flag(&v) {
+    if let Ok(v) = std::env::var("VF_MANIFOLD")
+        && let Some(x) = manifold_flag(&v) {
             physics.manifold_center = x;
             n += 1;
         }
-    }
     macro_rules! sf {
         ($key:literal, $field:ident, $ty:ty) => {
             if let Some(v) = env_num::<$ty>($key) {

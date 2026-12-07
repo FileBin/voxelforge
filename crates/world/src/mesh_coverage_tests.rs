@@ -262,7 +262,7 @@ fn volume_and_bins(verts: &[[f32; 6]], idx: &[u32]) -> (f64, usize) {
         hi[1] = hi[1].max(v[2]);
     }
     let mut bins = std::collections::BTreeSet::new();
-    for t in idx.chunks_exact(3) {
+    for t in idx.as_chunks::<3>().0 {
         let p = |k: u32| {
             let v = verts[k as usize];
             [v[0] as f64, v[1] as f64, v[2] as f64]
@@ -474,7 +474,7 @@ fn shard_stats(verts: &[[f32; 6]], idx: &[u32], step: f32) -> ShardStats {
     let nt = nv / 3;
     let mut tri: Vec<([f64; 3], [f64; 3], f64)> = Vec::with_capacity(nt);
     let mut max_area = 0.0f64;
-    for t in idx[..nv].chunks_exact(3) {
+    for t in idx[..nv].as_chunks::<3>().0 {
         let p = |k: u32| {
             let v = verts[k as usize];
             [v[0] as f64, v[1] as f64, v[2] as f64]
@@ -548,7 +548,7 @@ fn shard_stats(verts: &[[f32; 6]], idx: &[u32], step: f32) -> ShardStats {
     }
 
     let mut edge_tris: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-    for (i, t) in idx[..nv].chunks_exact(3).enumerate() {
+    for (i, t) in idx[..nv].as_chunks::<3>().0.iter().enumerate() {
         let v: Vec<usize> = t.iter().map(|k| vid_of[*k as usize]).collect();
         /* Вырожденный (нулевая площадь после склейки) треугольник в
          * замкнутости не участвует: его «рёбра-точки» дают ложную щель. */

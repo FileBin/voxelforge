@@ -46,6 +46,7 @@ struct VfMemHeap {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[derive(Default)]
 struct VfMemSample {
     heap_count: u32,
     type_count: u32,
@@ -55,18 +56,6 @@ struct VfMemSample {
     type_flags: [u32; 32],
 }
 
-impl Default for VfMemSample {
-    fn default() -> Self {
-        Self {
-            heap_count: 0,
-            type_count: 0,
-            has_budget: 0,
-            heaps: [VfMemHeap::default(); 8],
-            type_heap: [0; 32],
-            type_flags: [0; 32],
-        }
-    }
-}
 
 #[repr(C)]
 struct VfStatus {
@@ -133,7 +122,7 @@ pub fn device(ctx: *mut c_void) -> Option<Device> {
 const MESH_SLOT: u64 = MESH_SLOT_VERTS + MESH_SLOT_IDX + 20;
 
 fn static_slots(cap: u64) -> u64 {
-    (cap * STATIC_CH as u64 + WG - 1) / WG * WG
+    (cap * STATIC_CH as u64).div_ceil(WG) * WG
 }
 
 fn sdf_slots(cap: u64) -> u64 {

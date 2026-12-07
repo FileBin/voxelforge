@@ -111,8 +111,8 @@ fn spam_shots_and_despawns_keep_slots_clean() {
         }
         w.step(1.0 / 20.0, 10, 18);
         assert_clean(&w, &format!("спам/такт, шаг {step}"));
-        if step % 5 == 2 {
-            if let Some(sl) = (0..w.bodies.len())
+        if step % 5 == 2
+            && let Some(sl) = (0..w.bodies.len())
                 .find(|&i| w.bodies[i].alive && w.bodies[i].kind == Kind::Shard)
             {
                 assert!(w.despawn_manual(sl));
@@ -121,7 +121,6 @@ fn spam_shots_and_despawns_keep_slots_clean() {
                 assert!(!w.despawn_manual(sl));
                 assert_clean(&w, &format!("спам/ручной деспавн {sl}, шаг {step}"));
             }
-        }
     }
     assert!(w.despawned() > 0, "деспавнов не было — сцена не та");
 }

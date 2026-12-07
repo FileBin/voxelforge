@@ -231,7 +231,7 @@ fn main() {
         /* поворот «только от ω» — ожидаемая поза, если бы коррекции не было */
         let q_w = integrate_q(q_prev, wv, dt);
         let a_w = angle_between(q_prev, q_w);          /* градусы, от импульса */
-        let a_tot = angle_between(q_prev, q);
+        let _a_tot = angle_between(q_prev, q);
         /* остаток — позиционная коррекция (может быть и против ω) */
         let a_dep = angle_between(q_w, q);
         rot_w_sum += a_w;

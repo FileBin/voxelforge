@@ -314,11 +314,10 @@ fn main() {
     }
     let mut rows: Vec<Row> = Vec::new();
     for kind in ["wedge", "cube", "plate", "fwedge"] {
-        if let Some(o) = &only {
-            if o != kind {
+        if let Some(o) = &only
+            && o != kind {
                 continue;
             }
-        }
         for &speed in &speeds {
             /* СВЕЖАЯ сцена на каждый выстрел: тело после удара — уже другое. */
             w.reset();
@@ -343,7 +342,7 @@ fn main() {
             };
             place(&mut w, ti, tpos, [1.0, 0.0, 0.0, 0.0]);
             w.gpu.wait_idle();
-            let (h, size, thick, nodes) = field_box(&w, ti).unwrap();
+            let (_h, size, thick, nodes) = field_box(&w, ti).unwrap();
             let vel = [
                 vdir[0] as f64 * speed,
                 vdir[1] as f64 * speed,

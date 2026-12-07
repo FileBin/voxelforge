@@ -55,12 +55,12 @@ fn rot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
 fn field_half_width(w: &Live, b: usize) -> f64 {
     let bb = &w.bodies[b];
     let f = bb.sdf.as_ref().expect("у тела нет поля");
-    let y = (f.dims[1] / 2) as usize;
-    let z = (f.dims[2] / 2) as usize;
+    let y = (f.dims[1] / 2);
+    let z = (f.dims[2] / 2);
     let row: Vec<(f32, f32)> = (0..f.dims[0])
         .map(|x| {
             let v = f.val[(z * f.dims[1] + y) * f.dims[0] + x];
-            let pos = ((f.lo[0] + x as i32) as f32 * f.step + bb.sdf_shift[0]) as f32;
+            let pos = ((f.lo[0] + x as i32) as f32 * f.step + bb.sdf_shift[0]);
             (pos, v)
         })
         .collect();

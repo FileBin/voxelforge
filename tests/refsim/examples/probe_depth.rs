@@ -87,9 +87,9 @@ fn run(name: &str, body: &TetBody, low: f32, want: f64) -> Row {
     /* тот же сдвиг у нового тела (считается так же, как в Live) */
     let c = body.world_centroid();
     let bsh = [
-        body.origin[0] - c[0] as f32,
-        body.origin[1] - c[1] as f32,
-        body.origin[2] - c[2] as f32,
+        body.origin[0] - c[0],
+        body.origin[1] - c[1],
+        body.origin[2] - c[2],
     ];
     let y = plate_top as f64 - low as f64 - want - bsh[1] as f64;
     let slot = w

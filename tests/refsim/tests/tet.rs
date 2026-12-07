@@ -117,7 +117,7 @@ fn shatter_covers_all_tets() {
     let mut owner: Vec<usize> = Vec::new();
     for (i, s) in shards.iter().enumerate() {
         all.extend_from_slice(&s.tets);
-        owner.extend(std::iter::repeat(i).take(s.tets.len()));
+        owner.extend(std::iter::repeat_n(i, s.tets.len()));
     }
     let meshes = voxelforge_world::tet::split_surfaces(body.origin, &all, &owner, shards.len());
     // Замкнутость гарантируется для тела целиком (тест выше). У осколка срез

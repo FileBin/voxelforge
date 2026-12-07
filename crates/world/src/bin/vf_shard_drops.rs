@@ -177,7 +177,7 @@ fn mesh_check(
 
     /* --- вырожденные по ПЛОЩАДИ ------------------------------------------ */
     let mut degen_val_sum = 0.0f64;
-    for t in idx[..n].chunks_exact(3) {
+    for t in idx[..n].as_chunks::<3>().0 {
         let (a, b, c) = (p3(t[0]), p3(t[1]), p3(t[2]));
         let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
@@ -259,7 +259,7 @@ fn mesh_check(
 
     /* --- кратность рёбер и вырожденные по склейке ------------------------ */
     let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
-    for t in idx[..n].chunks_exact(3) {
+    for t in idx[..n].as_chunks::<3>().0 {
         let v = [vid_of[at_of(t[0])], vid_of[at_of(t[1])], vid_of[at_of(t[2])]];
         if v[0] == v[1] || v[1] == v[2] || v[0] == v[2] {
             out.degen_weld += 1;
@@ -368,7 +368,7 @@ fn mesh_check(
             out.open_end += 1;
         }
     }
-    for (_, vs) in &comp {
+    for vs in comp.values() {
         let mut dmax = 0.0f64;
         for i in 0..vs.len() {
             for j in (i + 1)..vs.len() {
@@ -522,10 +522,10 @@ fn main() {
 
         let slot_stats = w.gpu.mesh_slot_stats_dbg(0);
         for slot in 0..w.bodies.len() {
-            if {
+            let res = {
                 let b = &w.bodies[slot];
                 !b.alive || seen.contains(&b.id) || !matches!(b.kind, Kind::Shard) || b.sdf.is_none()
-            } {
+            }; if res {
                 continue;
             }
             /* Снимок: ниже нужно `&mut w` для чтения меша с устройства. */

@@ -1006,8 +1006,8 @@ fn ccd_layer(b: &mut Bld, poses: &[DbgPose], ccd: &[[f32; 12]], layer_on: bool, 
         b.dot(p, 0.04 + 0.06 * t_hit, rgb, 1.0);
         b.arrow(p, [n[0] * 0.2, n[1] * 0.2, n[2] * 0.2], rgb, 1.0);
         let body = e[1];
-        if body.is_finite() && body >= 0.0 && body < 1e6 {
-            if let Some(pp) = pose_by_slot(poses, body as u32) {
+        if body.is_finite() && (0.0..1e6).contains(&body)
+            && let Some(pp) = pose_by_slot(poses, body as u32) {
                 let v = pp.vel;
                 b.line(pp.pos, [p[0], p[1], p[2]], rgb, 0.5);
                 b.line(
@@ -1017,7 +1017,6 @@ fn ccd_layer(b: &mut Bld, poses: &[DbgPose], ccd: &[[f32; 12]], layer_on: bool, 
                     0.8,
                 );
             }
-        }
     }
     ccd.len()
 }
@@ -1291,11 +1290,10 @@ pub fn draw_tick_sel_parts(
     if on(3) {
         pairs_layer(&mut b, &t.poses, &t.pairs, &sel_slots);
     }
-    if on(5) {
-        if let Some((_, pen)) = contacts_layer(&mut b, t, &sel_slots) {
+    if on(5)
+        && let Some((_, pen)) = contacts_layer(&mut b, t, &sel_slots) {
             deep_mm = pen * 1000.0;
         }
-    }
     let n_imp = impulses_layer(&mut b, t, on(6), &sel_slots);
     if on(7) {
         dep_layer(&mut b, &t.poses, &t.dep, &sel_slots);
@@ -1532,11 +1530,10 @@ pub fn pair_partner_ids(t: &TraceTick, sel: &[u64]) -> Vec<u64> {
         } else {
             continue;
         };
-        if let Some(p) = pose_by_slot(&t.poses, other) {
-            if p.alive && p.id != 0 && !sel.contains(&p.id) && !out.contains(&p.id) {
+        if let Some(p) = pose_by_slot(&t.poses, other)
+            && p.alive && p.id != 0 && !sel.contains(&p.id) && !out.contains(&p.id) {
                 out.push(p.id);
             }
-        }
     }
     out
 }
@@ -1650,7 +1647,7 @@ pub fn pick_body(poses: &[DbgPose], origin: [f32; 3], dir: [f32; 3]) -> Option<u
         if t <= 0.0 || !t.is_finite() {
             continue;
         }
-        if best.map_or(true, |(bt, _)| t < bt) {
+        if best.is_none_or(|(bt, _)| t < bt) {
             best = Some((t, p.id));
         }
     }
@@ -1782,7 +1779,7 @@ pub fn pick_body_parts(
         if t <= 0.0 || !t.is_finite() {
             continue;
         }
-        if best.map_or(true, |(bt, _)| t < bt) {
+        if best.is_none_or(|(bt, _)| t < bt) {
             best = Some((t, p.id));
         }
     }
@@ -1813,15 +1810,15 @@ fn stage_layer_empty(s: &StageSnap, poses: &[DbgPose]) -> Option<&'static str> {
 /// Альфа каждой вершины ×`k`. Приглушается уже собранный кадр, а не логика
 /// слоёв: иначе пришлось бы протаскивать множитель в каждый вызов.
 fn dimmed(mut d: DbgLines, k: f32) -> DbgLines {
-    for c in d.cols.chunks_exact_mut(4) {
+    for c in d.cols.as_chunks_mut::<4>().0 {
         c[3] *= k;
     }
     // Слой 11 — отдельная форма: приглушение подставного кадра касается и её.
-    for c in d.com_cols.chunks_exact_mut(4) {
+    for c in d.com_cols.as_chunks_mut::<4>().0 {
         c[3] *= k;
     }
     // Слой 12 — тоже отдельная форма.
-    for c in d.plane_cols.chunks_exact_mut(4) {
+    for c in d.plane_cols.as_chunks_mut::<4>().0 {
         c[3] *= k;
     }
     d
@@ -2339,7 +2336,7 @@ mod tests {
     #[test]
     fn budget_never_exceeds_max_lines() {
         let mut t = sample_tick();
-        t.pairs = (0..5000).map(|i| [0, 1]).collect();
+        t.pairs = (0..5000).map(|_i| [0, 1]).collect();
         t.contacts = vec![DbgContact::default(); 5000];
         for c in &mut t.contacts {
             c.p = [0.1, 0.2, 0.3];
@@ -2397,7 +2394,7 @@ mod tests {
         assert!(d.hud.contains("no pairs"), "{}", d.hud);
         assert!(d.hud.contains("showing tick 7"), "{}", d.hud);
         assert!(
-            d.cols.chunks_exact(4).all(|c| c[3] <= FALLBACK_DIM + 1e-6),
+            d.cols.as_chunks::<4>().0.iter().all(|c| c[3] <= FALLBACK_DIM + 1e-6),
             "подставной кадр идёт приглушённым (альфа ≤ {FALLBACK_DIM})"
         );
     }
@@ -2626,7 +2623,7 @@ mod tests {
 
     /// Есть ли в кадре линия ровно такого цвета (проверка «синих» соседей).
     fn has_color(d: &DbgLines, rgb: [f32; 3]) -> bool {
-        d.cols.chunks_exact(4).any(|c| {
+        d.cols.as_chunks::<4>().0.iter().any(|c| {
             (c[0] - rgb[0]).abs() < 1e-3 && (c[1] - rgb[1]).abs() < 1e-3 && (c[2] - rgb[2]).abs() < 1e-3
         })
     }
@@ -2846,7 +2843,7 @@ mod tests {
     /// выбора остаётся в общем буфере и сюда не попадает.
     fn magenta_segments(d: &DbgLines) -> Vec<([f32; 3], [f32; 3])> {
         d.com_pts
-            .chunks_exact(6)
+            .as_chunks::<6>().0.iter()
             .zip(d.com_cols.chunks_exact(8))
             .filter(|(_, c)| {
                 (c[0] - COM_COLOR[0]).abs() < 1e-3
@@ -2893,7 +2890,7 @@ mod tests {
         // Слой 11 живёт в СВОЁМ буфере: в общих линиях мадженты нет вовсе.
         assert!(
             d.cols
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .all(|c| (c[0] - COM_COLOR[0]).abs() > 1e-3 || (c[1] - COM_COLOR[1]).abs() > 1e-3),
             "линии ЦМ протекли в общий буфер слоёв"
         );
@@ -2938,7 +2935,7 @@ mod tests {
         // Все линии ЦМ непрозрачные — «толщина» как у контактных стрелок:
         // альфа 1 не даёт маркеру раствориться в пёстром кадре.
         assert!(
-            d.com_cols.chunks_exact(4).all(|c| (c[3] - 1.0).abs() < 1e-6),
+            d.com_cols.as_chunks::<4>().0.iter().all(|c| (c[3] - 1.0).abs() < 1e-6),
             "линии ЦМ обязаны быть непрозрачными (альфа 1)"
         );
         // Метка на полу: кольцо 8 + крест 2, обе линии креста длиной 2·R и в
@@ -3035,7 +3032,7 @@ mod tests {
         assert!(none.hud.contains("com: all 2"), "{}", none.hud);
         assert!(none.com.contains("com: все 2"), "{}", none.com);
         assert!(
-            none.com_cols.chunks_exact(4).all(|c| (c[3] - COM_ALL_ALPHA).abs() < 1e-6),
+            none.com_cols.as_chunks::<4>().0.iter().all(|c| (c[3] - COM_ALL_ALPHA).abs() < 1e-6),
             "маркер по всем телам обязан быть полупрозрачным"
         );
         // Набор «всё» включает слой 11: те же 14 линий на выбранное тело.
@@ -3061,7 +3058,7 @@ mod tests {
         assert_eq!(magenta_lines(&d), 2 * COM_PER_BODY, "по маркеру на каждое живое тело");
         assert_eq!(d.com_n, 2 * COM_PER_BODY);
         assert!(
-            d.com_cols.chunks_exact(4).all(|c| (c[3] - COM_ALL_ALPHA).abs() < 1e-6),
+            d.com_cols.as_chunks::<4>().0.iter().all(|c| (c[3] - COM_ALL_ALPHA).abs() < 1e-6),
             "без выбора маркер тонкий/тусклый: альфа {COM_ALL_ALPHA}"
         );
         assert!(d.hud.contains("com: all 2"), "{}", d.hud);
@@ -3076,7 +3073,7 @@ mod tests {
         // С выбором — только выбранное, толсто/ярко (альфа 1) и с числами.
         let sel = draw_tick_sel(&t, 4, &[500]);
         assert_eq!(magenta_lines(&sel), COM_PER_BODY);
-        assert!(sel.com_cols.chunks_exact(4).all(|c| (c[3] - 1.0).abs() < 1e-6));
+        assert!(sel.com_cols.as_chunks::<4>().0.iter().all(|c| (c[3] - 1.0).abs() < 1e-6));
         assert!(sel.hud.contains("com: sel 1"), "{}", sel.hud);
         assert!(sel.com.contains("com: выбранных 1"), "{}", sel.com);
         assert!(!sel.hud.contains("com: all"), "{}", sel.hud);
@@ -3200,11 +3197,11 @@ mod tests {
         /* Луч по X на высоте y=0.4: внутри габарита 0.5, но мимо кубика 0.05. */
         let o = [-2.0, 0.4, 0.0];
         let d = [1.0, 0.0, 0.0];
-        assert_eq!(pick_body(&[p.clone()], o, d), Some(534), "OBB ловит и пустоту");
-        assert_eq!(pick_body_parts(&[p.clone()], o, d, &parts), None, "многогранник мимо");
+        assert_eq!(pick_body(&[p], o, d), Some(534), "OBB ловит и пустоту");
+        assert_eq!(pick_body_parts(&[p], o, d, &parts), None, "многогранник мимо");
         /* Луч в центр — попадание по обоим. */
         let o2 = [-2.0, 0.0, 0.0];
-        assert_eq!(pick_body_parts(&[p.clone()], o2, d, &parts), Some(534));
+        assert_eq!(pick_body_parts(&[p], o2, d, &parts), Some(534));
     }
 
     #[test]
@@ -3213,7 +3210,7 @@ mod tests {
         let o = [-2.0, 0.4, 0.0];
         let d = [1.0, 0.0, 0.0];
         /* Геометрии частей нет (не запечено/снаряд) — как раньше, по габариту. */
-        assert_eq!(pick_body_parts(&[p.clone()], o, d, &[]), Some(7));
+        assert_eq!(pick_body_parts(&[p], o, d, &[]), Some(7));
     }
 
     #[test]
@@ -3292,7 +3289,7 @@ mod tests {
         let t = sample_tick();
         let body = cube_body(500, 0.0, 0.0487, 0.0492, 0.004);
         // Без выбора слой пуст: это не «покажи всё», как у контактов.
-        let none = draw_tick_sel_parts(&t, 100 + 12, &[], &[body.clone()]);
+        let none = draw_tick_sel_parts(&t, 100 + 12, &[], std::slice::from_ref(&body));
         assert_eq!(none.plane_n, 0, "без выбора ни одной линии слоя 12");
         assert!(none.plane_log.is_empty());
         // С выбором: 12 рёбер + 6 крестов по 3 линии = 30.
@@ -3351,7 +3348,7 @@ mod tests {
         // независимо от Tab (выбор не слой данных) и здесь служит контекстом.
         let t = sample_tick();
         let body = cube_body(500, 0.0, 0.0487, 0.0492, 0.004);
-        let d = draw_tick_sel_parts(&t, 5, &[500], &[body.clone()]);
+        let d = draw_tick_sel_parts(&t, 5, &[500], std::slice::from_ref(&body));
         assert_eq!(d.n, 24, "только рамка выбора: 24 линии, разметки слоёв нет");
         assert!(d.plane_n > 0);
         let only = draw_tick_sel_parts(&t, 100 + 12, &[500], &[body]);
@@ -3406,7 +3403,7 @@ mod tests {
         let t = sample_tick();
         let body = cube_body(500, 0.0, 0.0487, 0.0492, 0.004);
         let crosses = body.parts[0].touch.len();
-        let d = draw_tick_sel_parts(&t, 5, &[500], &[body.clone()]);
+        let d = draw_tick_sel_parts(&t, 5, &[500], std::slice::from_ref(&body));
         let (head_edges, part_edges) = logged_edges(&d.plane_log);
         assert_eq!(head_edges, 12, "лог слоя:\n{}", d.plane_log);
         assert_eq!(part_edges, head_edges, "сводка и строки кусков разошлись:\n{}", d.plane_log);

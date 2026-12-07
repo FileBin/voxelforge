@@ -185,7 +185,7 @@ mod tests {
         /* --- как стало: заявка вместе со снимком --- */
         let epoch_bind = epoch[bank];
         claim(&mut after, bank, FRAME_VALUE); /* vf_view_tick_ready */
-        let wait_new = publish(&mut after, &mut epoch, bank); /* такт публикует */
+        let wait_new = publish(&after, &mut epoch, bank); /* такт публикует */
         claim(&mut after, bank, FRAME_VALUE); /* vf_view_end, то же значение */
         assert_eq!(epoch[bank], epoch_bind + 1, "публикация в окне кадра была");
         assert!(

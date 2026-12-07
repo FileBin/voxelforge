@@ -78,9 +78,9 @@ fn main() {
     let low = cross_y(cube.sdf(), [0.0; 3], 0.0, 0.0, 0.0, -1.0);
     let c = cube.world_centroid();
     let bsh = [
-        cube.origin[0] - c[0] as f32,
-        cube.origin[1] - c[1] as f32,
-        cube.origin[2] - c[2] as f32,
+        cube.origin[0] - c[0],
+        cube.origin[1] - c[1],
+        cube.origin[2] - c[2],
     ];
     let y = plate_top as f64 - low as f64 - h - bsh[1] as f64;
     let slot = w

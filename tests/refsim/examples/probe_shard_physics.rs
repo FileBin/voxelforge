@@ -531,8 +531,8 @@ fn main() {
              * получить затравку, а значит паре быть. Здесь боксы сравниваются
              * как ОРИЕНТИРОВАННЫЕ (узел → мир → узел чужого поля), поэтому
              * диагональное пересечение габаритов за доказательство не идёт. */
-            if field_oracle && pr.has_field {
-                if let Some(fi) = w.bodies[s].sdf.as_ref() {
+            if field_oracle && pr.has_field
+                && let Some(fi) = w.bodies[s].sdf.as_ref() {
                     for o in pre.iter() {
                         if o.slot == s || !o.has_field || dev_pair[s][o.slot] > 0 {
                             continue;
@@ -616,7 +616,6 @@ fn main() {
                         }
                     }
                 }
-            }
             if !pr.has_field {
                 c.no_field += 1;
             }
@@ -635,8 +634,8 @@ fn main() {
             if missed_sphere > 0 {
                 c.missed_sphere += missed_sphere;
             }
-            if missed_me > 0 {
-                if examples.len() < 40 {
+            if missed_me > 0
+                && examples.len() < 40 {
                     examples.push(format!(
                         "  раскол {:2}: слот {:3} id {:4} · виден {} · спит {} · поле {} · частей {} · \
                          пар {} · контактов {} · ОБЯЗАНЫ быть пары с {}: {missing_desc}· parts_done {}",
@@ -653,7 +652,6 @@ fn main() {
                         b.parts_done
                     ));
                 }
-            }
             if outside > 0 {
                 c.parts_outside += 1;
             }

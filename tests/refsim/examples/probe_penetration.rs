@@ -56,9 +56,9 @@ fn penetration(w: &Live, a: usize, b: usize) -> f32 {
                 let rel = [world[0] - bb.pos[0], world[1] - bb.pos[1], world[2] - bb.pos[2]];
                 let q = rot_inv(bb.quat, rel);
                 let node = [
-                    ((q[0] as f32 - bb.sdf_shift[0]) / fb.step) as f32,
-                    ((q[1] as f32 - bb.sdf_shift[1]) / fb.step) as f32,
-                    ((q[2] as f32 - bb.sdf_shift[2]) / fb.step) as f32,
+                    (((q[0] as f32 - bb.sdf_shift[0]) / fb.step)),
+                    (((q[1] as f32 - bb.sdf_shift[1]) / fb.step)),
+                    (((q[2] as f32 - bb.sdf_shift[2]) / fb.step)),
                 ];
                 let wv = fb.sample(node) * fb.step;
                 if wv < 0.0 {

@@ -157,7 +157,7 @@ fn main() {
         w.split_disconnected_bodies();
         w.gpu.build_meshes();
         k += 1;
-        if k % every == 0 {
+        if k.is_multiple_of(every) {
             line(&w, &format!("спавн {k}"), added);
         }
     }

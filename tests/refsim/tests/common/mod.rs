@@ -89,8 +89,8 @@ fn nix_spirv() -> Option<PathBuf> {
 
 fn resolve() -> Option<PathBuf> {
     // 1. явный путь.
-    if let Ok(v) = std::env::var("VF_SHADERS") {
-        if !v.is_empty() {
+    if let Ok(v) = std::env::var("VF_SHADERS")
+        && !v.is_empty() {
             let d = PathBuf::from(&v);
             if is_shader_dir(&d) {
                 eprintln!("SPIR-V: VF_SHADERS={}", d.display());
@@ -98,7 +98,6 @@ fn resolve() -> Option<PathBuf> {
             }
             eprintln!("SPIR-V: VF_SHADERS={v}, но записи solve.spv там нет — ищу дальше");
         }
-    }
 
     // 2–3. известные каталоги: относительно cwd и относительно корня воркспейса.
     let mut roots: Vec<PathBuf> = vec![PathBuf::new()];

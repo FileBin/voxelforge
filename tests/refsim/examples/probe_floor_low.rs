@@ -173,8 +173,8 @@ fn surf_x(b: &LiveBody, pos: [f64; 3], q: [f64; 4]) -> f64 {
         if let (Some(a), Some(c)) = (
             field_world(f, b.sdf_shift, q, pos, [pos[0] + t, pos[1], pos[2]]),
             field_world(f, b.sdf_shift, q, pos, [pos[0] + t + dy, pos[1], pos[2]]),
-        ) {
-            if a < 0.0 && c >= 0.0 {
+        )
+            && a < 0.0 && c >= 0.0 {
                 let (mut lo, mut hi) = (t, t + dy);
                 for _ in 0..14 {
                     let m = 0.5 * (lo + hi);
@@ -185,7 +185,6 @@ fn surf_x(b: &LiveBody, pos: [f64; 3], q: [f64; 4]) -> f64 {
                 }
                 best = pos[0] + 0.5 * (lo + hi);
             }
-        }
         t += dy;
     }
     if best.is_nan() { pos[0] } else { best }
@@ -265,8 +264,8 @@ fn lowest_iso(b: &LiveBody, pos: [f64; 3], q: [f64; 4], cols: usize) -> Option<f
             let mut y = wlo[1] - dy;
             while y <= whi[1] + dy {
                 let v = at(x, y, z);
-                if let (Some((yp, vp)), Some(vc)) = (prev, v) {
-                    if (vp > 0.0) != (vc > 0.0) && vc.is_finite() && vp.is_finite() {
+                if let (Some((yp, vp)), Some(vc)) = (prev, v)
+                    && (vp > 0.0) != (vc > 0.0) && vc.is_finite() && vp.is_finite() {
                         let (mut a, mut c) = (yp, y);
                         let sa = vp > 0.0;
                         for _ in 0..16 {
@@ -278,7 +277,6 @@ fn lowest_iso(b: &LiveBody, pos: [f64; 3], q: [f64; 4], cols: usize) -> Option<f
                         }
                         best = best.min(0.5 * (a + c));
                     }
-                }
                 prev = Some((y, v.unwrap_or(f32::NAN)));
                 y += dy;
             }

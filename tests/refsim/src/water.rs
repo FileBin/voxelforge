@@ -178,8 +178,8 @@ impl WaterSim {
     pub fn frame(&mut self, dt: f32, substeps: u32) {
         let sub = dt / substeps as f32;
         let n = self.n as u32;
-        let g_particles = (n + BODY_WG - 1) / BODY_WG;
-        let g_buckets = (32768u32 + 255) / 256;
+        let g_particles = n.div_ceil(BODY_WG);
+        let g_buckets = 32768u32.div_ceil(256);
         let push = self.push(sub);
 
         let mut steps: Vec<Step> = Vec::new();

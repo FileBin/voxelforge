@@ -158,8 +158,8 @@ fn texparity(w: &mut Live, tag: &str) {
         if !w.bodies[i].alive {
             continue;
         }
-        if let Some((n, mx, frac, mv)) = w.gpu.sdf_tex_node_parity(i, 4000, 0x1234 + i as u32, false) {
-            if n > 0 {
+        if let Some((n, mx, frac, mv)) = w.gpu.sdf_tex_node_parity(i, 4000, 0x1234 + i as u32, false)
+            && n > 0 {
                 slots += 1;
                 if frac > 0.0 {
                     bad += 1;
@@ -170,7 +170,6 @@ fn texparity(w: &mut Live, tag: &str) {
                     w.bodies[i].id
                 );
             }
-        }
     }
     println!("TP| [{tag}] итог: слотов {slots} · с расхождением {bad} · худшая доля {worst:e}");
 }
@@ -346,7 +345,7 @@ fn main() {
         );
         /* Габарит поля против габарита части: если бокс перебора (части) на
          * порядок больше самого осколка — перебирается пустота. */
-        let bodies = w.gpu.read_bodies();
+        let _bodies = w.gpu.read_bodies();
         for i in 0..w.bodies.len().min(6) {
             let b = &w.bodies[i];
             let Some(f) = b.sdf.as_ref() else { continue };

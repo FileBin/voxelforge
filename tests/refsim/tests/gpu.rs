@@ -473,7 +473,7 @@ fn gpu_static_contacts_match_sequential_oracle() {
     let mut params = sc.params;
     params.gravity = 0.0; /* поза за такт не меняется — контакты по одной позе */
     let mut gpu = GpuSim::new(vec![base], &shaders, params);
-    gpu.upload_geometry(&[tets.clone()]);
+    gpu.upload_geometry(std::slice::from_ref(&tets));
     gpu.upload_sdf(&[Some((&field, [0.0; 3]))]);
 
     let yaw45 = std::f32::consts::FRAC_PI_8.sin_cos(); /* (sin, cos) для 45°/2 */
