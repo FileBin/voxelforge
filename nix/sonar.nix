@@ -99,6 +99,8 @@ let
       # Собираем в ./sonar-local/, потом один rename: каталог либо полный,
       # либо его нет (оборванный запуск не оставляет половину дерева).
       mkdir -p "$data"
+      # ubit: после неудачной сборки файлы/каталоги могут остаться 0444/0555.
+      chmod -R u+w "$inst" "$inst.tmp" 2>/dev/null || true
       rm -rf "$inst.tmp" "$inst"
       cp -a "$home" "$inst.tmp"
       # /nix/store файлы — 0444, owner-writable только нам: без chmod
