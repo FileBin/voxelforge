@@ -24,7 +24,9 @@
 #    SONAR_JAVA_PATH и кладёт pid в PIDDIR. Пути задаём через SONAR_APP_JAVA_OPTS.
 # 3) sonar.sh сам разрешает симлинки и переходит в «настоящий» каталог, поэтому
 #    в зеркале лежит КОПИЯ обёрнутого sonar.sh, а не симлинк: иначе home
-#    снова оказался бы в /nix/store.
+#    снова оказался бы в /nix/store. Прикладной jar копируется байтами по той
+#    же причине (Java определяет home из пути к jar, hardlink через mount
+#    /nix/store невозможен) — см. комментарий в обёртке.
 { lib, stdenv, fetchurl, jre_headless, makeWrapper, procps, gnused, gnugrep
 , gnutar, gzip, unzip, writeShellScriptBin }:
 
@@ -40,6 +42,11 @@ let
   # Тег без ведущей «v»; рядом выкладывается <jar>.sha256 — хеш ниже ему равен.
   rustPluginVersion = "1.8.1.3395";
   rustPluginUrl = "https://github.com/SonarQubeCommunity/sonar-rust/releases/download/${rustPluginVersion}/sonar-rust-plugin-${rustPluginVersion}.jar";
+
+  # Ключ зеркала: меняется вместе со сборкой сервера и плагина, поэтому старое
+  # зеркало (с симлинками в протухший /nix/store) никогда не переиспользуется.
+  instanceKey = builtins.substring 0 12
+    (builtins.hashString "sha256" "''${sonarqube}''${rustPlugin}");
 
   sonarqube = stdenv.mkDerivation {
     pname = "sonarqube-community";
@@ -96,8 +103,9 @@ let
     shopt -s nullglob dotglob
 
     home=${sonarqube}/share/sonarqube
+    plugin=${rustPlugin}
     data="''${SONAR_DATA_DIR:-$PWD/sonar-local}"
-    inst="$data/instance-''${OUT##*/}"
+    inst="$data/instance-${instanceKey}"
 
     # Зеркало дерева: каталоги настоящие, файлы — симлинки в /nix/store.
     mirror() {
@@ -109,18 +117,14 @@ let
       done
     }
 
-    # Каталог-зеркало привязан к OUT — пути деривации обёртки: он меняется,
-    # когда меняется сам скрипт, поэтому старое зеркало никогда не переиспользуется.
-    inst="$data/instance-''${OUT##*/}"
-
-    # Пересоздаём зеркало при каждой сборке обёртки: файл-маркер хранит, из
-    # какого home и какого скрипта оно собрано. Иначе install по симлинку из
-    # прошлого запуска пишет сквозь него в /nix/store.
+    # Пересобираем зеркало, если сменились сервер/плагин: файл-маркер хранит,
+    # из какого home оно собрано. Иначе install по симлинку из прошлого запуска
+    # пишет сквозь него в /nix/store.
     marker="$inst/.nix-instance"
-    if [ ! -f "$marker" ] || [ "$(cat "$marker")" != "$home $OUT" ]; then
+    if [ ! -f "$marker" ] || [ "$(cat "$marker")" != "$home $plugin" ]; then
       rm -rf "$inst"
       mirror "$home" "$inst"
-      printf '%s %s' "$home" "$OUT" > "$marker"
+      printf '%s %s' "$home" "$plugin" > "$marker"
     fi
 
     # sonar.sh разрешает симлинки и уходит в «настоящий» каталог — кладём
@@ -136,7 +140,18 @@ let
 
     # Туда же — плагин Rust (в поставки Community Build его нет).
     mkdir -p "$inst/extensions/plugins"
-    cp -f ${rustPlugin} "$inst/extensions/plugins/sonar-rust-plugin-${rustPluginVersion}.jar"
+    cp -f "$plugin" "$inst/extensions/plugins/sonar-rust-plugin-${rustPluginVersion}.jar"
+
+    # Прикладной jar — КОПИЕЙ, не симлинком. Java определяет home из
+    # расположения своего jar; симлинк она разрешает в /nix/store, и сервер
+    # начинает писать в <nix>/extensions/downloads (read-only) — «Fail to
+    # create the directory». Hardlink не годится: /nix/store — отдельный
+    # mount, ln даёт EXDEV. Это единственный файл, который дублируется
+    # байтами (~116 МБ в sonar-local/, в git не попадает).
+    for j in "$home"/lib/sonar-application-*.jar "$home"/lib/sonar-shutdowner-*.jar; do
+      rm -f "$inst/lib/$(basename "$j")"
+      cp "$j" "$inst/lib/$(basename "$j")"
+    done
 
     mkdir -p "$data/temp" "$data/logs"
     export PIDDIR="$data/temp"
