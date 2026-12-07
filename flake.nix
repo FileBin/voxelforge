@@ -26,8 +26,8 @@
       # SonarQube: сервер и плагин Rust тянутся fetchurl'ом в /nix/store.
       # Один флейк, отдельного нет; реализация — в nix/sonar.nix.
       sonarFor = system: pkgs: import ./nix/sonar.nix {
-        inherit (pkgs) lib stdenv fetchurl jre_headless makeWrapper unzip
-          writeShellScriptBin;
+        inherit (pkgs) lib stdenv fetchurl jre_headless makeWrapper procps gnused
+          gnugrep gnutar gzip unzip writeShellScriptBin;
       };
 
       toolchain = pkgs: with pkgs; [

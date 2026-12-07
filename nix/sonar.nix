@@ -25,7 +25,8 @@
 # 3) sonar.sh сам разрешает симлинки и переходит в «настоящий» каталог, поэтому
 #    в зеркале лежит КОПИЯ обёрнутого sonar.sh, а не симлинк: иначе home
 #    снова оказался бы в /nix/store.
-{ lib, stdenv, fetchurl, jre_headless, makeWrapper, unzip, writeShellScriptBin }:
+{ lib, stdenv, fetchurl, jre_headless, makeWrapper, procps, gnused, gnugrep
+, gnutar, gzip, unzip, writeShellScriptBin }:
 
 let
   # Версия и URL — со страницы https://www.sonarsource.com/products/sonarqube/downloads/
@@ -48,17 +49,34 @@ let
       # sha256 от скачанного ZIP с binaries.sonarsource.com.
       hash = "sha256-vBi/D5+u1tJ8lmiomrhshLIu3syxBQ++u50yO9UG59w=";
     };
-    nativeBuildInputs = [ unzip makeWrapper ];
+    # sonar.sh ищет ps ЖЁСТКО по /usr/bin/ps и /bin/ps (PATH не смотрит) —
+    # на хосте без FHS обоих нет, и скрипт умирает «Unable to locate 'ps'».
+    # Правим поиск на «по PATH, иначе прежний путь».
+    nativeBuildInputs = [ unzip makeWrapper gnused gnugrep ];
+
+    # sonar.sh ищет ps ЖЁСТКО по /usr/bin/ps и /bin/ps (PATH не смотрит) —
+    # на NixOS без FHS обоих нет, и скрипт умирает «Unable to locate 'ps'».
+    # Правим поиск на «по PATH, иначе прежний путь».
+    patchPhase = ''
+      runHook prePatch
+      sed -i 's@^PSEXE="/usr/bin/ps"$@PSEXE="$(command -v ps || echo /usr/bin/ps)"@' \
+        bin/linux-x86-64/sonar.sh
+      grep -q 'command -v ps' bin/linux-x86-64/sonar.sh || {
+        echo "патч sonar.sh не применился"; exit 1; }
+      runHook postPatch
+    '';
     dontConfigure = true;
     dontBuild = true;
     installPhase = ''
       runHook preInstall
       mkdir -p $out/share $out/bin
-      cp -r sonarqube-* $out/share/sonarqube
+      # unpackPhase уже зашёл в sonarqube-<ver>/ (sourceRoot), поэтому
+      # дерево берём из текущей директории, а не по глобу sonarqube-*.
+      cp -r . "$out/share/sonarqube"
       # Java и флаги JVM — в обёртку sonar.sh: пути к каталогам известны только
       # обёртке с плагином (она знает каталог данных), а SONAR_JAVA_PATH нужен всегда.
       wrapProgram $out/share/sonarqube/bin/linux-x86-64/sonar.sh \
-        --prefix PATH : ${lib.makeBinPath [ unzip ]} \
+        --prefix PATH : ${lib.makeBinPath [ procps gnugrep ]} \
         --set SONAR_JAVA_PATH ${jre_headless}/bin/java
       ln -s $out/share/sonarqube/bin/linux-x86-64/sonar.sh $out/bin/sonarqube
       runHook postInstall
@@ -79,7 +97,7 @@ let
 
     home=${sonarqube}/share/sonarqube
     data="''${SONAR_DATA_DIR:-$PWD/sonar-local}"
-    inst="$data/instance-$sonarVersion"
+    inst="$data/instance-''${OUT##*/}"
 
     # Зеркало дерева: каталоги настоящие, файлы — симлинки в /nix/store.
     mirror() {
@@ -91,16 +109,29 @@ let
       done
     }
 
-    # Пересоздаём, если сменилась сборка/дом (симлинки могли протухнуть).
-    if [ ! -e "$inst/.nix-home" ] || [ "$(cat "$inst/.nix-home")" != "$home" ]; then
+    # Каталог-зеркало привязан к OUT — пути деривации обёртки: он меняется,
+    # когда меняется сам скрипт, поэтому старое зеркало никогда не переиспользуется.
+    inst="$data/instance-''${OUT##*/}"
+
+    # Пересоздаём зеркало при каждой сборке обёртки: файл-маркер хранит, из
+    # какого home и какого скрипта оно собрано. Иначе install по симлинку из
+    # прошлого запуска пишет сквозь него в /nix/store.
+    marker="$inst/.nix-instance"
+    if [ ! -f "$marker" ] || [ "$(cat "$marker")" != "$home $OUT" ]; then
       rm -rf "$inst"
       mirror "$home" "$inst"
-      echo "$home" > "$inst/.nix-home"
+      printf '%s %s' "$home" "$OUT" > "$marker"
     fi
 
     # sonar.sh разрешает симлинки и уходит в «настоящий» каталог — кладём
     # копию обёрнутого скрипта, чтобы home остался в зеркале.
     mkdir -p "$inst/bin/linux-x86-64"
+    # Именно снять симлинк и положить копию: install по симлинку пишет
+    # сквозь него в /nix/store.
+    # homepath задаём явно: jar в зеркале — симлинк, и без флага Java
+    # разрешит его в /nix/store (read-only) и упрётся в «Fail to create
+    # .../extensions/downloads».
+    rm -f "$inst/bin/linux-x86-64/sonar.sh"
     install -m 0755 "$home/bin/linux-x86-64/sonar.sh" "$inst/bin/linux-x86-64/sonar.sh"
 
     # Туда же — плагин Rust (в поставки Community Build его нет).
@@ -110,6 +141,7 @@ let
     mkdir -p "$data/temp" "$data/logs"
     export PIDDIR="$data/temp"
     export SONAR_APP_JAVA_OPTS="''${SONAR_APP_JAVA_OPTS:-} \
+      -Dsonar.path.home=$inst \
       -Dsonar.path.data=$data/data \
       -Dsonar.path.temp=$data/temp \
       -Dsonar.path.logs=$data/logs \
