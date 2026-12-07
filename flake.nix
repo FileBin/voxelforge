@@ -259,6 +259,15 @@
           headless = { type = "app"; program = "${headless}/bin/voxelforge-headless"; };
           probe = { type = "app"; program = "${probe}/bin/voxelforge-probe"; };
           ref = { type = "app"; program = "${engine}/bin/vf-ref"; };
+          /* SONARQUBE (локально, без докера): сервер и плагин Rust тянутся
+           * Nix'ом из сети, в репозитории бинарников нет. См. `nix/sonar.nix`. */
+          sonar-server = {
+            type = "app";
+            program = "${(import ./nix/sonar.nix {
+              inherit (pkgs) lib stdenv fetchurl jre_headless makeWrapper unzip
+                writeShellScriptBin;
+            }).server}/bin/sonarqube-with-rust";
+          };
         });
 
       packages = forAll (system: pkgs: {
