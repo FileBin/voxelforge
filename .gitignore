@@ -21,3 +21,6 @@ out/
 sonar-local/
 clippy.json
 clippy-sonar.json
+
+# Рабочий каталог сканера Sonar (кэш, индекс) — локальный мусор
+.scannerwork/

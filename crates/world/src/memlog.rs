@@ -89,7 +89,11 @@ pub struct Device {
 }
 
 /// Опросить драйвер. `None` — контекста нет (или ядро не отдало таблицу).
-pub fn device(ctx: *mut c_void) -> Option<Device> {
+///
+/// # Safety
+/// `ctx` — сырой хэндл Vulkan-девайса ядра: либо null, либо живой указатель,
+/// не переживший `drop` симуляции (C-функция читает из него структуру).
+pub unsafe fn device(ctx: *mut c_void) -> Option<Device> {
     if ctx.is_null() {
         return None;
     }
@@ -335,7 +339,8 @@ pub fn window(ctx: *mut c_void, cap: usize, live: usize, our_total: u64) {
     if s.calls % s.every != 0 {
         return;
     }
-    let Some(dev) = device(ctx) else { return };
+    // SAFETY: `ctx` пришёл от живого `GpuSim` (см. док `device`).
+    let Some(dev) = (unsafe { device(ctx) }) else { return };
     if s.base_usage.len() < dev.heaps.len() {
         s.base_usage.resize(dev.heaps.len(), None);
         s.peak_delta.resize(dev.heaps.len(), 0);

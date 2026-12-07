@@ -7159,9 +7159,8 @@ impl GpuSim {
                 "shard: planes2",
             );
             for (k, _w) in keep.iter().enumerate() {
-                let raw = unsafe {
-                    std::slice::from_raw_parts(&descs[k] as *const SdfDescGpu as *const u8, 64)
-                };
+                let raw =
+                    std::slice::from_raw_parts(&descs[k] as *const SdfDescGpu as *const u8, 64);
                 if gpu_dst[k] < self.sdf_slots {
                     check_status(
                         vf_buffer_write(

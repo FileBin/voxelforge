@@ -61,7 +61,7 @@ fn main() {
 
     /* Шапка: раскладка heap и типов памяти. По ней видно, куда попадут наши
      * host-visible буферы: на дискретной карте — в GTT (host), а не в VRAM. */
-    if let Some(dev) = memlog::device(live.gpu.ctx()) {
+    if let Some(dev) = unsafe { memlog::device(live.gpu.ctx()) } {
         println!(
             "[probe] budgeting: {} · heap {} · типов {}",
             if dev.has_budget {
