@@ -16,3 +16,8 @@ shaders/spv-new/
 output.*
 dmesg.*
 out/
+
+# SonarQube: данные сервера и отчёты — локальные, в git не идут
+sonar-local/
+clippy.json
+clippy-sonar.json
